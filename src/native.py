@@ -16,6 +16,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 from time import monotonic, sleep
 
 from .artifacts import replace_output
@@ -681,27 +682,48 @@ def _lock_file(handle):
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
+_PROCESS_LOCKS = {}
+_PROCESS_LOCKS_GUARD = threading.Lock()
+
+
+def _process_cache_lock(path):
+    """Serialize cache misses between threads that share one process."""
+    key = os.path.normcase(os.path.abspath(str(path)))
+    with _PROCESS_LOCKS_GUARD:
+        lock = _PROCESS_LOCKS.get(key)
+        if lock is None:
+            lock = _PROCESS_LOCKS[key] = threading.RLock()
+        return lock
+
+
 @contextmanager
 def cache_entry_lock(path):
-    """Coordinate cache misses using a lock released when the file handle closes."""
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        lock = path.with_suffix(".lock").open("a+b")
-    except OSError:
-        yield
-        return
-    with lock:
-        deadline = monotonic() + 30
-        while True:
-            try:
-                _lock_file(lock)
-                break
-            except OSError as error:
-                remaining = deadline - monotonic()
-                if error.errno not in (EACCES, EAGAIN, EDEADLK) or remaining <= 0:
+    """Coordinate cache misses across threads and processes.
+
+    Advisory file locks are per process on Windows, so two threads of one
+    interpreter would both win the lock and compile the same object twice.
+    A process-local lock is taken first to keep single-flight inside the
+    process, then the file lock coordinates separate processes.
+    """
+    with _process_cache_lock(path):
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            lock = path.with_suffix(".lock").open("a+b")
+        except OSError:
+            yield
+            return
+        with lock:
+            deadline = monotonic() + 30
+            while True:
+                try:
+                    _lock_file(lock)
                     break
-                sleep(min(0.05, remaining))
-        yield
+                except OSError as error:
+                    remaining = deadline - monotonic()
+                    if error.errno not in (EACCES, EAGAIN, EDEADLK) or remaining <= 0:
+                        break
+                    sleep(min(0.05, remaining))
+            yield
 
 
 def cached_runtime(command, target, runtime, staging, cache_dir, *, preprocessor_flags=(),
