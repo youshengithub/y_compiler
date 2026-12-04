@@ -40,12 +40,10 @@ def reg(runner, name):
 
 def compile_and_run(source_code, capture_stdout=True):
     """编译源代码并运行，返回 (runner, stdout_text)。"""
-    from src.Construct_tree import Compiler, Compoment
+    from src.Construct_tree import Compiler
     from src.postprocesser import Postprocesser
     from src.preprocesser import Preprocesser
 
-    Compoment.Cs = {}
-    Compoment.unmatch = {}
     compiler = Compiler()
     config_path = os.path.join(ROOT, "src", "Config.txt")
     compiler.construct_componets(config_path)

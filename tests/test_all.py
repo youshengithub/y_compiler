@@ -159,11 +159,10 @@ def test_ir_not():
 
 
 def test_ir_lea():
-    """LEA: 取地址"""
-    r, _ = run_ir("ALLOC 5\nLEA $0 $3")
+    """LEA: 立即数存入，下标操作数解引用"""
+    r, _ = run_ir("ALLOC 5\nLEA $3 4\nMOV $4 99\nLEA $0 $3")
     ebp = r.memory[-3]
-    # LEA $0 $3 → memory[$0位置] = $3的地址值(即ebp+3)
-    check("LEA $0 $3", r.memory[ebp + 0] == ebp + 3)
+    check("LEA $0 $3", r.memory[ebp + 3] == 4 and r.memory[ebp] == 99)
 
 
 def test_ir_sea():

@@ -9,30 +9,7 @@
 // ── print_int: 输出一个整数（十进制）──
 // 支持正数、负数和零
 void print_int(int n){
-    if(n==0){
-        out(48);
-        return;
-    }
-    if(n<0){
-        out(45);
-        n=0-n;
-    }
-    int buf[20];
-    int len;
-    len=0;
-    while(n>0){
-        int d;
-        d=n%10;
-        buf[len]=d+48;
-        len++;
-        n=n/10;
-    }
-    int i;
-    i=len-1;
-    while(i>=0){
-        out(buf[i]);
-        i--;
-    }
+    outnum(n);
 }
 
 // ── println_int: 输出一个整数并换行 ──
@@ -52,14 +29,12 @@ void println(){
 }
 
 // ── print_str: 输出字符串数组（以0结尾）──
+void write_text_stream(int text[256], int length, int stream){
+    asm("SYS 27\n");
+}
+
 void print_str(int s[256], int len){
-    int i;
-    for(i=0;i<len;i++){
-        if(s[i]==0){
-            return;
-        }
-        out(s[i]);
-    }
+    write_text_stream(s,len,1);
 }
 
 // ── print_bool: 输出布尔值（true/false）──
@@ -73,8 +48,41 @@ void print_bool(int b){
     }
 }
 
-// ── read_int: 从键盘读取一个整数（以回车结束）──
-// 注意：需要虚拟机支持 in() 指令
+// 读取一个 Unicode 字符，换行返回 10，输入结束返回 -1。
+int read_char(){
+    int ch;
+    ch=in();
+    return ch;
+}
+
+#define STREAM_STDIN 0
+#define STREAM_STDOUT 1
+#define STREAM_STDERR 2
+
+// Return 1 for an interactive terminal, 0 for redirection, -1 for an invalid stream.
+int is_terminal(int stream){
+    asm("SYS 24\n");
+    return EAX;
+}
+
+// Return 1 for a complete line, 0 for a drained truncated line, -1 for EOF,
+// and -2 for invalid buffer arguments. On -2 no input or output is changed.
+// Store the copied code-point count in size on complete or truncated lines.
+int try_read_line(int buf[256], int capacity, int size[1]){
+    asm("SYS 26\n");
+    return EAX;
+}
+
+int read_line(int buf[256], int capacity){
+    int size[1];
+    int status;
+    status=try_read_line(buf,capacity,size);
+    if(status<0){return 0-1;}
+    return size[0];
+}
+
+// 跳过空白，读取带可选正负号的十进制整数，消费结束该整数的字符。
+// 无数字或输入结束时返回 0。
 int read_int(){
     int result;
     result=0;
@@ -82,25 +90,47 @@ int read_int(){
     neg=0;
     int ch;
     ch=in();
+    while(ch==32 || ch==9 || ch==10 || ch==13){
+        ch=in();
+    }
     if(ch==45){
         neg=1;
         ch=in();
+    }else if(ch==43){
+        ch=in();
     }
-    while(ch>=48){
-        if(ch>57){
-            // 非数字就停
-            if(neg==1){
-                return 0-result;
-            }
-            return result;
-        }
-        result=result*10+(ch-48);
+    while(ch>=48 && ch<=57){
+        result=result*10-(ch-48);
         ch=in();
     }
     if(neg==1){
-        return 0-result;
+        return result;
     }
-    return result;
+    return 0-result;
+}
+
+// Read one whitespace-delimited signed decimal token. Return 1 on success,
+// 0 on malformed input or overflow, and -1 at EOF. Leave dest unchanged on failure.
+int try_read_int(int dest[1]){
+    asm("SYS 28\n");
+    return EAX;
+}
+
+void print_error_char(int ch){
+    asm("ERR $0\n");
+}
+
+void print_error_int(int value){
+    asm("ERRNUM $0\n");
+}
+
+// Write up to len Unicode code points, stopping at the first zero.
+void print_error(int text[256], int len){
+    write_text_stream(text,len,2);
+}
+
+void flush_stdout(){
+    asm("FLUSH\n");
 }
 
 #endif

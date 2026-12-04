@@ -6,19 +6,12 @@
   cd y_compiler
   python tests/test_e2e.py
 """
-import os
+from pathlib import Path
+import subprocess
 import sys
-import io
-import traceback
-import signal
+import tempfile
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, ROOT)
-
-from src.Construct_tree import Compiler, Compoment
-from src.postprocesser import Postprocesser
-from src.preprocesser import Preprocesser
-from src.runner import Runner
+ROOT = Path(__file__).resolve().parents[1]
 
 TIMEOUT_SEC = 5  # 每个测试最多5秒
 
@@ -180,81 +173,12 @@ TEST_CASES = [
     ("t146_perf_counter.y",     ":",    False),  # 性能计数 (10+48=58=':')
 ]
 
-_devnull = open(os.devnull, 'w')
-
-def _silence():
-    sys.stdout = _devnull
-
-def _restore():
-    sys.stdout = sys.__stdout__
-
-def init_compiler():
-    Compoment.Cs = {}
-    Compoment.unmatch = {}
-    compiler = Compiler()
-    _silence()
-    compiler.construct_componets(os.path.join(ROOT, "src", "Config.txt"))
-    _restore()
-    return compiler
-
-def compile_and_run(compiler, filepath):
-    Compoment.Cs = {}
-    Compoment.unmatch = {}
-    _silence()
-    compiler.construct_componets(os.path.join(ROOT, "src", "Config.txt"))
-    _restore()
-
-    with open(filepath, 'r', encoding='utf-8') as f:
-        source = f.read()
-
-    preprocesser = Preprocesser()
-    preprocesser.set_lib_dirs([os.path.join(ROOT, "lib")])
-    preprocessed = preprocesser.process(source)
-
-    _silence()
-    try:
-        state, code = compiler.Complie_file(preprocessed)
-    except Exception as e:
-        _restore()
-        return False, "", f"编译异常: {e}"
-    _restore()
-
-    if not state:
-        return False, "", "编译失败"
-
-    postprocesser = Postprocesser()
-    code = postprocesser.process(code)
-
-    runner = Runner()
-    lines = [ln for ln in code.strip().split("\n") if ln.strip()]
-
-    output_buf = io.StringIO()
-    sys.stdout = output_buf
-    try:
-        runner.RUN(lines)
-    except Exception as e:
-        _restore()
-        return False, "", f"运行时错误: {e}"
-    _restore()
-
-    raw_output = output_buf.getvalue()
-    marker = "**********execing*********\n"
-    if marker in raw_output:
-        after_marker = raw_output.split(marker, 1)[1]
-        time_marker = "\n虚拟机执行时间:"
-        if time_marker in after_marker:
-            user_output = after_marker.split(time_marker, 1)[0]
-        else:
-            user_output = after_marker
-    else:
-        user_output = raw_output
-
-    return True, user_output, ""
-
-
 def main():
-    cases_dir = os.path.join(ROOT, "tests", "cases")
-    compiler = init_compiler()
+    with tempfile.TemporaryDirectory() as directory:
+        return run_cases(Path(directory) / "program.ir")
+
+
+def run_cases(ir_path):
     
     passed = 0
     failed = 0
@@ -266,14 +190,14 @@ def main():
     print("=" * 60)
 
     for filename, expected, skip in TEST_CASES:
-        filepath = os.path.join(cases_dir, filename)
+        filepath = ROOT / "tests" / "cases" / filename
 
         if skip:
             skipped += 1
             print(f"  ⏭️  {filename}: SKIP")
             continue
         
-        if not os.path.exists(filepath):
+        if not filepath.is_file():
             failed += 1
             msg = f"  ❌ {filename}: 文件不存在"
             print(msg)
@@ -281,19 +205,17 @@ def main():
             continue
 
         try:
-            def _timeout_handler(signum, frame):
-                raise TimeoutError("执行超时")
-            signal.signal(signal.SIGALRM, _timeout_handler)
-            signal.alarm(TIMEOUT_SEC)
-            success, output, err_msg = compile_and_run(compiler, filepath)
-            signal.alarm(0)
-        except TimeoutError:
-            signal.alarm(0)
+            result = subprocess.run(
+                [sys.executable, "-X", "utf8", str(ROOT / "main.py"), str(filepath),
+                 "-o", str(ir_path)],
+                cwd=ROOT, stdin=subprocess.DEVNULL, capture_output=True,
+                text=True, encoding="utf-8", timeout=TIMEOUT_SEC,
+            )
+        except subprocess.TimeoutExpired:
             failed += 1
             msg = f"  ❌ {filename}: 执行超时(可能死循环)"
             print(msg)
             errors.append(msg)
-            _restore()
             continue
         except Exception as e:
             failed += 1
@@ -302,13 +224,14 @@ def main():
             errors.append(msg)
             continue
 
-        if not success:
+        if result.returncode:
             failed += 1
-            msg = f"  ❌ {filename}: {err_msg}"
+            msg = f"  ❌ {filename}: {result.stderr.strip()}"
             print(msg)
             errors.append(msg)
             continue
 
+        output = result.stdout
         if output == expected:
             passed += 1
             print(f"  ✅ {filename}: '{output}' == '{expected}'")
@@ -333,9 +256,8 @@ def main():
     if failed == 0:
         print("  🎉 ALL E2E TESTS PASSED!")
     
-    _devnull.close()
-    sys.exit(0 if failed == 0 else 1)
+    return int(failed != 0)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

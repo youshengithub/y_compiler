@@ -34,24 +34,29 @@ int min(int a, int b){
 int pow_int(int base, int exp){
     int result;
     result=1;
-    int i;
-    for(i=0;i<exp;i++){
-        result=result*base;
+    while(exp>0){
+        if(exp%2==1){
+            result=result*base;
+        }
+        exp=exp/2;
+        if(exp>0){
+            base=base*base;
+        }
     }
     return result;
 }
 
 // ── gcd: 最大公约数（欧几里得算法）──
 int gcd(int a, int b){
-    if(a<0){ a=0-a; }
-    if(b<0){ b=0-b; }
+    if(a>0){ a=0-a; }
+    if(b>0){ b=0-b; }
     while(b!=0){
         int t;
         t=b;
         b=a%b;
         a=t;
     }
-    return a;
+    return 0-a;
 }
 
 // ── lcm: 最小公倍数 ──
@@ -60,7 +65,10 @@ int lcm(int a, int b){
     if(b==0){ return 0; }
     int g;
     g=gcd(a,b);
-    return a/g*b;
+    int result;
+    result=a/g*b;
+    if(result<0){return 0-result;}
+    return result;
 }
 
 // ── clamp: 将值限制在 [lo, hi] 范围内 ──
@@ -83,7 +91,7 @@ int isqrt(int n){
     int x;
     x=n;
     int y;
-    y=(x+1)/2;
+    y=x/2+x%2;
     while(y<x){
         x=y;
         y=(x+n/x)/2;

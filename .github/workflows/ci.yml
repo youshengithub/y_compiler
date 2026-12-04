@@ -1,0 +1,73 @@
+name: Compiler CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            executable: terminal
+          - os: windows-latest
+            executable: terminal.exe
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    env:
+      Y_CC: zig
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: '0.15.2'
+      - name: Run VM, front-end, and native tests
+        run: |
+          python -X utf8 tests/test_all.py
+          python -X utf8 tests/test_e2e.py
+          python -X utf8 -m unittest -v tests.test_cache tests.test_diagnostics tests.test_ir tests.test_native tests.test_remote_admin tests.test_remote_desktop
+      - name: Reuse cached GCC runtime and program objects
+        if: runner.os == 'Linux'
+        run: |
+          yc_command=(python main.py examples/terminal.y --target native --cc gcc --cache-dir output/runtime-cache)
+          "${yc_command[@]}" -o output/cached-first
+          "${yc_command[@]}" -o output/cached-second
+          test "$(find output/runtime-cache -maxdepth 1 -name '*.bin' | wc -l)" = 2
+          test "$(find output/runtime-cache/ir -maxdepth 1 -name '*.bin' | wc -l)" = 1
+          cmp output/cached-first output/cached-second
+          test "$(printf 'cache\n' | ./output/cached-second)" = 'Enter your name: Hello, cache'
+          debug_command=(python main.py examples/terminal.y --target native --native-debug --cc gcc --cache-dir output/debug-cache)
+          "${debug_command[@]}" -o output/debug-first
+          "${debug_command[@]}" -o output/debug-second
+          test "$(find output/debug-cache -maxdepth 1 -name '*.bin' | wc -l)" = 2
+          test ! -d output/debug-cache/ir
+          test "$(printf 'debug\n' | ./output/debug-second)" = 'Enter your name: Hello, debug'
+          readelf --debug-dump=decodedline output/debug-second > output/debug-lines.log
+          grep -Fq 'terminal.y' output/debug-lines.log
+      - name: Build and test the installed compiler
+        run: |
+          python -m pip wheel --no-deps --wheel-dir dist .
+          python -m pip install --no-index --no-deps dist/*.whl
+          mkdir -p output/installed-smoke
+          cd output/installed-smoke
+          yc --version
+          yc ../../examples/terminal.y --target ir -o sample.ir
+          yc --from-ir sample.ir --target native -o '${{ matrix.executable }}'
+          test "$(printf 'Y\n' | './${{ matrix.executable }}')" = 'Enter your name: Hello, Y'
+          yc ../../examples/thread_sum.y --target native -o 'threads-${{ matrix.executable }}'
+          test "$( './threads-${{ matrix.executable }}')" = '00 00 6 16 11 90'
+      - name: Cross-link the same IR for both formats
+        run: |
+          yc --from-ir output/installed-smoke/sample.ir --target x86_64-windows -o output/cross.exe
+          yc --from-ir output/installed-smoke/sample.ir --target x86_64-linux -o output/cross-linux

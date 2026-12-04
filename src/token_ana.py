@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 from typing import List, Optional, Any
 
 # ============ AST 节点 dataclass ============
-@dataclass
+@dataclass(slots=True)
 class ASTNode:
     """语法树节点，替代原始 tuple 以提高可读性和类型安全"""
     name: str           # 非终结符名（如 "ADD", "DIM", "IF" 等）
@@ -12,6 +12,7 @@ class ASTNode:
     oplist: list        # 操作数列表
     children: list      # 子节点编译后的代码列表
     source: str         # 源文本片段
+    offset: int | None = None
 
     def __getitem__(self, index):
         """兼容旧 tuple 访问方式 node[0]..node[4]"""
@@ -47,6 +48,7 @@ class y_token:
         self.size=size
         self.functions=[]
         self.vars=[]
+        self.field_initializer = None
         
     def set_as_function(self,return_types,name,paras=[]):
         self.kind=token_type.function
@@ -62,6 +64,7 @@ class y_token:
         self.start_pos=start_pos
         self.muti_dimension=muti_dimension
         self.is_param_array=False  # 是否为函数参数中的数组（指针语义）
+        self.is_param_ref=False
     def set_as_structure(self,name,size,functions=[],vars=[]):  
         self.kind=token_type.structure
         self.size=size
@@ -108,9 +111,13 @@ class varea:#用于实现 函数 变量和 结构体的 作用域 oplist仍然�
         self.father=father
         self.name=name
         self.is_top_area=is_top_area
+        self.is_structure = False
+        self.field_initializers = []
         self.current_pos=0
         self.areas=[]
         self.vars=[]
+        self._tokens_by_name = {}
+        self._block_aliases = {}
         self.level=level
     def new_area(self,is_top_area,name=""):
         if not hasattr(self,"areas"):
@@ -124,7 +131,13 @@ class varea:#用于实现 函数 变量和 结构体的 作用域 oplist仍然�
         self.current_pos+=size
     def append_var(self,var,size=0): #有的是类型，有的是函数,只有变量才需要size  注意到类型不需要大小！
         self.vars.append(var)
-        self.find_top_father().add_current_pos(size) #只在顶级域里面加入size 每一个函数都是一个顶级域,
+        self._tokens_by_name.setdefault(var.name, var)
+        frame = self.find_top_father()
+        var.frame_area = frame
+        if frame is not self:
+            # Keep names available to older source that uses a declaration after its block.
+            frame._block_aliases.setdefault(var.name, var)
+        frame.add_current_pos(size),
     def find_top_father(self):
         if(self.is_top_area) :return self
         else: return self.father.find_top_father()
@@ -155,10 +168,11 @@ class varea:#用于实现 函数 变量和 结构体的 作用域 oplist仍然�
         """沿父链向上逐层搜索变量（链式作用域查找）"""
         current = self
         while current is not None:
-            if hasattr(current, "vars"):
-                for var in current.vars:
-                    if var.name == name:
-                        return var
+            token = current._tokens_by_name.get(name)
+            if token is None:
+                token = current._block_aliases.get(name)
+            if token is not None:
+                return token
             current = current.father
         return None
 def test(area_tree):

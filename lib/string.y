@@ -49,15 +49,24 @@ void strcpy(int a[256], int b[256], int max_len){
 
 // ── strcat: 将字符串 b 追加到 a 后面 ──
 void strcat(int a[256], int b[256], int a_max, int b_max){
+    if(a_max<=0){return;}
     int a_len;
-    a_len=strlen(a, a_max);
+    a_len=strlen(a,a_max);
+    if(a_len>=a_max){
+        a[a_max-1]=0;
+        return;
+    }
+    int available;
+    available=a_max-a_len-1;
     int i;
-    for(i=0;i<b_max;i++){
+    i=0;
+    while(i<b_max && i<available){
         if(b[i]==0){
             a[a_len+i]=0;
             return;
         }
         a[a_len+i]=b[i];
+        i++;
     }
     a[a_len+i]=0;
 }
@@ -115,43 +124,119 @@ int is_space(int ch){
     return 0;
 }
 
-// ── int_to_str: 整数转字符串，存入 buf 数组 ──
-// 返回字符串长度
-int int_to_str(int n, int buf[20]){
-    if(n==0){
-        buf[0]=48;
-        buf[1]=0;
-        return 1;
-    }
-    int neg;
-    neg=0;
+// Return the printed length, or -1 without writing when capacity is too small.
+int int_to_str_checked(int n, int buf[21], int capacity){
+    int negative;
+    negative=0;
     if(n<0){
-        neg=1;
+        negative=1;
+    }else{
         n=0-n;
     }
-    int tmp[20];
-    int len;
-    len=0;
-    while(n>0){
-        tmp[len]=n%10+48;
-        len++;
-        n=n/10;
+
+    // Keep the magnitude negative so INT64_MIN remains representable.
+    int digits[19];
+    int length;
+    int remainder;
+    length=0;
+    while(n<0){
+        remainder=n%-10;
+        digits[length]=48-remainder;
+        n=(n-remainder)/10;
+        length++;
     }
-    int pos;
-    pos=0;
-    if(neg==1){
+    if(length==0){
+        digits[0]=48;
+        length=1;
+    }
+    int required;
+    required=length+negative;
+    if(capacity<=required){return 0-1;}
+
+    int out_pos;
+    out_pos=0;
+    if(negative==1){
         buf[0]=45;
-        pos=1;
+        out_pos=1;
     }
     int i;
-    i=len-1;
+    i=length-1;
     while(i>=0){
-        buf[pos]=tmp[i];
-        pos++;
+        buf[out_pos]=digits[i];
+        out_pos++;
         i--;
     }
-    buf[pos]=0;
-    return pos;
+    buf[out_pos]=0;
+    return required;
+}
+
+int int_to_str(int n, int buf[21]){
+    return int_to_str_checked(n,buf,21);
+}
+
+// Parse a complete signed decimal field. Leave the result unchanged on failure.
+int parse_int(int text[256], int count, int result[1]){
+    if(count<=0){return 0;}
+    int i;i=0;
+    int negative;negative=0;
+    int point;point=text[0];
+    if(point==45 || point==43){
+        if(point==45){negative=1;}
+        i=1;
+    }
+    if(i>=count){return 0;}
+    int value;value=0;
+    int limit;limit=7+negative;
+    int digit;
+    while(i<count){
+        point=text[i];
+        if(point<48 || point>57){return 0;}
+        digit=point-48;
+        if(value< -922337203685477580){return 0;}
+        if(value== -922337203685477580 && digit>limit){return 0;}
+        value=value*10-digit;
+        i++;
+    }
+    if(negative==0){value=0-value;}
+    result[0]=value;
+    return 1;
+}
+
+void string_prefix_table(int pattern[256], int count, int prefix[256]){
+    if(count<=0 || count>256){return;}
+    int matched;matched=0;
+    int i;prefix[0]=0;
+    for(i=1;i<count;i++){
+        while(matched>0 && pattern[i]!=pattern[matched]){
+            matched=prefix[matched-1];
+        }
+        if(pattern[i]==pattern[matched]){matched++;}
+        prefix[i]=matched;
+    }
+}
+
+int string_find_prepared(int text[256], int count, int pattern[256], int pattern_count, int prefix[256]){
+    if(count<0 || pattern_count<0 || pattern_count>256 || pattern_count>count){return -1;}
+    if(pattern_count==0){return 0;}
+    int matched;matched=0;
+    int i;
+    for(i=0;i<count;i++){
+        while(matched>0 && text[i]!=pattern[matched]){
+            matched=prefix[matched-1];
+        }
+        if(text[i]==pattern[matched]){matched++;}
+        if(matched==pattern_count){return i+1-pattern_count;}
+    }
+    return -1;
+}
+
+// Return the first matching code-point index, or -1.
+int string_find(int text[256], int count, int pattern[256], int pattern_count){
+    if(count<0 || pattern_count<0 || pattern_count>256 || pattern_count>count){return -1;}
+    if(pattern_count==0){return 0;}
+    int prefix[256];
+    string_prefix_table(pattern,pattern_count,prefix);
+    return string_find_prepared(text,count,pattern,pattern_count,prefix);
 }
 
 #endif
