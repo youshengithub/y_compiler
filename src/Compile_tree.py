@@ -1,39 +1,81 @@
 import re
-from src.token_ana import *
+from contextlib import contextmanager
+from contextvars import ContextVar
+from math import prod
+from .ir import MEMORY_SIZE
+from .token_ana import *
 
-# ============ 循环上下文栈（用于 break/continue）============
-_loop_stack = []  # 每个元素 = {"break_placeholders": [], "continue_placeholders": []}
+class _LoweringState:
+    def __init__(self):
+        self.loops = []
+        self.methods = []
+        self.parameters = False
 
-# ============ 方法上下文栈（用于成员函数中的 this 指针）============
-_method_stack = []  # 每个元素 = {"struct_vars": list, "this_pos": int}
 
-# ============ 形参声明标志（用于数组参数的指针语义）============
-_in_param_declaration = False
+_current_state = ContextVar("y_lowering_state", default=None)
+_COMPOUND_OPERATIONS = {"+": "ADD", "-": "SUB", "*": "MUL", "/": "DIV", "%": "MOD"}
 
-def _push_method(struct_vars, this_pos):
-    """进入结构体方法时压栈"""
-    _method_stack.append({"struct_vars": struct_vars, "this_pos": this_pos})
+
+def _state():
+    state = _current_state.get()
+    if state is None:
+        state = _LoweringState()
+        _current_state.set(state)
+    return state
+
+
+@contextmanager
+def compilation_context():
+    token = _current_state.set(_LoweringState())
+    try:
+        yield
+    finally:
+        _current_state.reset(token)
+
+
+@contextmanager
+def parameter_context():
+    state = _state()
+    before = state.parameters
+    state.parameters = True
+    try:
+        yield
+    finally:
+        state.parameters = before
+
+
+def in_parameters():
+    return _state().parameters
+
+
+def _push_method(struct_vars, this_pos, owner):
+    _state().methods.append({"struct_vars": struct_vars, "this_pos": this_pos, "owner": owner})
+
 
 def _pop_method():
-    """离开结构体方法时弹栈"""
-    return _method_stack.pop()
+    return _state().methods.pop()
+
 
 def _in_method():
-    """是否在结构体方法内"""
-    return len(_method_stack) > 0
+    return bool(_state().methods)
+
 
 def _current_method_info():
-    """获取当前方法的结构体信息"""
-    return _method_stack[-1] if _method_stack else None
+    methods = _state().methods
+    return methods[-1] if methods else None
+
 
 def _push_loop():
-    _loop_stack.append({"break_placeholders": [], "continue_placeholders": []})
+    _state().loops.append({"break_placeholders": [], "continue_placeholders": []})
+
 
 def _pop_loop():
-    return _loop_stack.pop()
+    return _state().loops.pop()
+
 
 def _in_loop():
-    return len(_loop_stack) > 0
+    return bool(_state().loops)
+
 
 def call_function():
     pass
@@ -44,8 +86,7 @@ def process_var(code, op):
     else:
         index = code.rfind('/')
         if index == -1:
-            print("var处理错误")
-            assert(1 == 0)
+            raise ValueError(f"could not resolve variable {op!r}")
         return code[index+1:-1], code, "$EAX"
 
 def _addr(area_tree, op):
@@ -62,129 +103,35 @@ def _addr(area_tree, op):
     if s[0] in ("$", "%", "@"):
         return s
     # 处理数组下标访问 a[0] 或 a[i]
+    if s.count("[") > 1:
+        if _dynamic_matrix(s):
+            raise ValueError("this operation requires a directly addressable array element")
+        return _matrix_address(area_tree, *y_token.trans_token(s))
     if '[' in s:
         # 解析变量名和下标
         bracket_pos = s.index('[')
         var_name = s[:bracket_pos]
         idx_str = s[bracket_pos+1:-1]  # 去掉 [ 和 ]
+        if "." in var_name:
+            return _indexed_field(area_tree, var_name, idx_str)
         tk = area_tree.find_token(var_name)
         if tk is not None and hasattr(tk, "start_pos"):
-            # 检查是否在方法内且变量是结构体成员
-            if _in_method():
-                method_info = _current_method_info()
-                struct_vars = method_info["struct_vars"]
-                is_member = False
-                for member in struct_vars:
-                    if member is tk:
-                        is_member = True
-                        break
-                if is_member:
-                    this_pos = method_info["this_pos"]
-                    # 数组成员通过 this 间接访问
-                    if idx_str.isdigit():
-                        return "@" + str(this_pos) + ":" + str(tk.start_pos + int(idx_str))
-                    elif idx_str[0] == '-' and idx_str[1:].isdigit():
-                        return "@" + str(this_pos) + ":" + str(tk.start_pos + int(idx_str))
-                    else:
-                        # 变量下标也可能是结构体成员
-                        idx_tk = area_tree.find_token(idx_str)
-                        if idx_tk is not None and hasattr(idx_tk, "start_pos"):
-                            idx_is_member = False
-                            for m in struct_vars:
-                                if m is idx_tk:
-                                    idx_is_member = True
-                                    break
-                            if idx_is_member:
-                                return "@" + str(this_pos) + ":" + str(tk.start_pos) + ":@" + str(idx_tk.start_pos)
-                            else:
-                                return "@" + str(this_pos) + ":" + str(tk.start_pos) + ":$" + str(idx_tk.start_pos)
-                    return s
-
-            # 检测是否是全局变量
-            prefix = "$"
-            current_top = area_tree.find_top_father()
-            search = area_tree
-            var_top = None
-            while search is not None:
-                if hasattr(search, "vars"):
-                    for v in search.vars:
-                        if v is tk:
-                            var_top = search.find_top_father() if hasattr(search, 'find_top_father') else search
-                            break
-                if var_top:
-                    break
-                search = search.father
-            if var_top is not None and var_top is not current_top:
-                prefix = "%"
-
-            # 检测是否是参数数组（指针语义）
-            if getattr(tk, 'is_param_array', False):
-                # 参数数组：tk.start_pos 存储的是传入的基地址
-                # 访问 arr[i] = memory[memory[EBP + tk.start_pos] + i]
-                if idx_str.isdigit():
-                    return "~" + str(tk.start_pos) + ":" + idx_str
-                elif idx_str[0] == '-' and idx_str[1:].isdigit():
-                    return "~" + str(tk.start_pos) + ":" + idx_str
-                else:
-                    idx_tk = area_tree.find_token(idx_str)
-                    if idx_tk is not None and hasattr(idx_tk, "start_pos"):
-                        return "~" + str(tk.start_pos) + ":$" + str(idx_tk.start_pos)
-                return s
-
-            if idx_str.isdigit():
-                # 常量下标：直接计算偏移
-                return prefix + str(tk.start_pos) + ":" + idx_str
-            elif idx_str[0] == '-' and idx_str[1:].isdigit():
-                return prefix + str(tk.start_pos) + ":" + idx_str
-            else:
-                # 变量下标：需要间接寻址 $base:$idx_var_pos
-                idx_tk = area_tree.find_token(idx_str)
-                if idx_tk is not None and hasattr(idx_tk, "start_pos"):
-                    return prefix + str(tk.start_pos) + ":$" + str(idx_tk.start_pos)
+            base = _addr(area_tree, var_name)
+            bound = tk.muti_dimension[0] if len(tk.muti_dimension) == 1 and not tk.is_param_array else 0
+            if tk.is_param_array:
+                base = f"~{tk.start_pos}"
+            stride = area_tree.find_token(tk.type).size
+            return _array_element_address(area_tree, var_name, base, idx_str, bound, stride)
         return s
-    # 处理结构体成员访问 a.b.c
-    if '.' in s:
-        parts = s.split('.')
-        tk = area_tree.find_token(parts[0])
-        if tk is not None and hasattr(tk, "start_pos"):
-            # 检测是否是全局变量
-            prefix = "$"
-            current_top = area_tree.find_top_father()
-            search = area_tree
-            var_top = None
-            while search is not None:
-                if hasattr(search, "vars"):
-                    for v in search.vars:
-                        if v is tk:
-                            var_top = search.find_top_father() if hasattr(search, 'find_top_father') else search
-                            break
-                if var_top:
-                    break
-                search = search.father
-            if var_top is not None and var_top is not current_top:
-                prefix = "%"
-            offset = 0
-            current_type = tk.type
-            for member_name in parts[1:]:
-                struct_def = area_tree.find_token(current_type)
-                if struct_def is None:
-                    return s  # 找不到结构体定义，返回原始
-                member_found = False
-                for var in struct_def.vars:
-                    if var.name == member_name:
-                        offset += var.start_pos
-                        current_type = var.type
-                        member_found = True
-                        break
-                if not member_found:
-                    return s
-            return prefix + str(tk.start_pos) + ":" + str(offset)
-    # 试图在符号表里找
-    try:
-        tk = area_tree.find_token(s)
-    except Exception:
-        tk = None
+    if "." in s:
+        location = _object_location(area_tree, s)
+        return s if location is None else location[1]
+    tk = area_tree.find_token(s)
     if tk is not None and hasattr(tk, "start_pos"):
+        if tk.is_param_ref:
+            return f"@{tk.start_pos}:0"
+        if area_tree.is_structure and tk.frame_area is area_tree:
+            return f"@0:{tk.start_pos}"
         # 检查是否是结构体定义中的成员（在方法内通过 this 间接访问）
         if _in_method():
             method_info = _current_method_info()
@@ -194,27 +141,85 @@ def _addr(area_tree, op):
                     # 这是结构体成员，需要通过 this 指针间接访问
                     this_pos = method_info["this_pos"]
                     return "@" + str(this_pos) + ":" + str(tk.start_pos)
-        # 判断变量是否在当前顶级域中
-        current_top = area_tree.find_top_father()
-        search = area_tree
-        var_top = None
-        while search is not None:
-            if hasattr(search, "vars"):
-                for v in search.vars:
-                    if v is tk:
-                        var_top = search.find_top_father() if hasattr(search, 'find_top_father') else search
-                        break
-            if var_top:
-                break
-            search = search.father
-        # 如果变量在不同的顶级域中（全局变量），使用绝对地址
-        if var_top is not None and var_top is not current_top:
+        if tk.frame_area is not area_tree.find_top_father():
             return "%" + str(tk.start_pos)
         return "$" + str(tk.start_pos)
-    return s
+    if s == "this" and (_in_method() or area_tree.is_structure):
+        return _object_location(area_tree, s)[1]
+    raise ValueError(f"undefined variable {s!r}")
 
 
-def _resolve_break_continue(code, loop_info, step_lines=0):
+def _matrix_layout(area_tree, name, count):
+    if "." in name:
+        location = _object_location(area_tree, name)
+        if location is None:
+            raise ValueError(f"undefined variable {name!r}")
+        _, address, token = location
+    else:
+        address = _addr(area_tree, name)
+        token = area_tree.find_token(name)
+    dimensions = token.muti_dimension
+    if count != len(dimensions):
+        raise ValueError(f"wrong number of array indices for {name!r}")
+    return address, token.is_param_array, dimensions, area_tree.find_token(token.type).size
+
+
+def _index_constant(index):
+    return re.fullmatch(r"[+-]?[0-9]+", index) is not None
+
+
+def _check_index(name, index, bound):
+    if not 0 <= index < bound:
+        raise ValueError(f"array index {index} out of range for {name!r} (dimension size {bound})")
+
+
+def _dynamic_matrix(operand):
+    return operand.count("[") > 1 and any(not _index_constant(index)
+                                          for index in y_token.trans_token(operand)[1:])
+
+
+def _matrix_address(area_tree, name, *indices):
+    address, parameter, dimensions, stride = _matrix_layout(area_tree, name, len(indices))
+    offset = 0
+    for index, bound in zip(map(int, indices), dimensions):
+        _check_index(name, index, bound)
+        offset = offset * bound + index
+    if parameter:
+        address = f"~{address[1:]}"
+    return f"{address}:{offset * stride}"
+
+
+def _matrix_index_code(area_tree, operand, expressions=()):
+    name, *prefix = y_token.trans_token(operand)
+    indices = [(index, "") for index in prefix] + list(expressions)
+    address, parameter, dimensions, stride = _matrix_layout(area_tree, name, len(indices))
+    offset = _subscript_offset(area_tree, name, indices, dimensions, stride, parameter)
+    load = "MOV" if parameter else "ADDR"
+    return offset + f"{load} EBX {address}\nADD EAX EBX\n"
+
+
+def _subscript_offset(area_tree, name, indices, dimensions, stride, parameter):
+    code = ["MOV EAX 0\n"]
+    for (index, computed), bound in zip(indices, dimensions):
+        if computed.strip() not in {"", "NOP"}:
+            code.extend(("PUSH EAX\n", computed))
+            if not parameter:
+                code.append(f"CHECKIDX EAX {bound}\n")
+            code.extend(("MOV EBX EAX\nPOP EAX\n", f"MUL EAX {bound}\nADD EAX EBX\n"))
+        else:
+            operand_address = _addr(area_tree, index)
+            if _index_constant(index):
+                if not parameter or len(dimensions) > 1:
+                    _check_index(name, int(index), bound)
+            elif not parameter:
+                code.append(f"CHECKIDX {operand_address} {bound}\n")
+            code.append(f"MUL EAX {bound}\nADD EAX {operand_address}\n")
+    if stride != 1:
+        code.append(f"MUL EAX {stride}\n")
+    return "".join(code)
+
+
+def _resolve_break_continue(code, loop_info, step_lines=0, *, resolve_continue=True):
     """回填 break/continue 的 JMP 占位符
     step_lines: 步进代码的行数（FOR循环中continue需要跳到步进代码而非末尾JMP）
     """
@@ -226,26 +231,247 @@ def _resolve_break_continue(code, loop_info, step_lines=0):
         if line == "":
             result_lines.append(line)
             continue
-        if line == "JMP BREAK_PLACEHOLDER":
+        statement, separator, comment = line.partition("//")
+        if statement == "JMP BREAK_PLACEHOLDER":
             # break 跳到循环末尾之后
             jump_offset = total_lines - line_idx
-            result_lines.append("JMP " + str(jump_offset))
-        elif line == "JMP CONTINUE_PLACEHOLDER":
+            result_lines.append(f"JMP {jump_offset}{separator}{comment}")
+        elif resolve_continue and statement == "JMP CONTINUE_PLACEHOLDER":
             # continue: 跳到步进代码开头（距末尾 step_lines + 1 行之前）
             # FOR: step_lines > 0, continue 跳到 total_lines - step_lines - 1
             # WHILE/DO: step_lines = 0, continue 跳到回跳JMP（total_lines - 1）
             target_line = total_lines - step_lines - 1
             jump_offset = target_line - line_idx
-            result_lines.append("JMP " + str(jump_offset))
+            result_lines.append(f"JMP {jump_offset}{separator}{comment}")
         else:
             result_lines.append(line)
         line_idx += 1
     return "\n".join(result_lines)
 
 
-def Complie(name, rule, oplist, codelist, area_tree):
+def _push_address(address):
+    if address.startswith("@"):
+        frame, offset = address[1:].split(":")
+        return f"MOV EAX ${frame}\nADD EAX {offset}\nPUSH EAX\n"
+    if address.startswith("%"):
+        return f"PUSH {address[1:]}\n"
+    if address.startswith("$"):
+        return f"MOV EAX EBP\nADD EAX {address[1:]}\nPUSH EAX\n"
+    return f"PUSH {address}\n"
+
+
+def _push_argument(area_tree, operand):
+    location = _object_location(area_tree, operand) if "." in operand and "[" not in operand else None
+    if location is not None:
+        _, address, token = location
+    else:
+        address = _addr(area_tree, operand)
+        token = area_tree.find_token(operand)
+    if token is None or not getattr(token, "muti_dimension", None):
+        return f"PUSH {address}\n"
+    if token.is_param_array:
+        return f"PUSH ${token.start_pos}\n"
+    return _push_address(address)
+
+
+def _object_location(area_tree, name):
+    root, *fields = name.split(".")
+    token = area_tree.find_token(root)
+    if token is not None and hasattr(token, "start_pos"):
+        kind = token.type
+        address = _addr(area_tree, root)
+    elif root == "this" and _in_method():
+        current = _current_method_info()
+        kind = current["owner"]
+        address = f"@{current['this_pos']}:0"
+    elif root == "this" and area_tree.is_structure:
+        kind = area_tree.name
+        address = "@0:0"
+    else:
+        return None
+
+    offset = 0
+    for field in fields:
+        member = _object_field(area_tree, kind, field)
+        offset += member.start_pos
+        kind = member.type
+        token = member
+    if address.startswith("@"):
+        frame, base = address[1:].split(":")
+        address = f"@{frame}:{int(base) + offset}"
+    elif offset:
+        address = f"{address[0]}{int(address[1:]) + offset}"
+    return kind, address, token
+
+
+def _object_field(area_tree, kind, field):
+    owner = area_tree.find_token(kind)
+    if owner is not None:
+        members = owner.vars
+    elif area_tree.is_structure and area_tree.name == kind:
+        members = (member for member in area_tree.vars if member.kind == token_type.variable)
+    elif _in_method() and _current_method_info()["owner"] == kind:
+        members = _current_method_info()["struct_vars"]
+    else:
+        members = ()
+    member = next((part for part in members if part.name == field), None)
+    if member is None:
+        raise ValueError(f"type {kind!r} has no field {field!r}")
+    return member
+
+
+def _object_access(area_tree, path, expressions=()):
+    root, *fields = y_token.trans_var(path)
+    location = _object_location(area_tree, root[0])
+    if location is None:
+        raise ValueError(f"undefined variable {root[0]!r}")
+    kind, address, token = location
+    parameter = token is not None and token.is_param_array
+    load = "MOV" if parameter else "ADDR"
+    code = [f"{load} EAX {address}\n"]
+    segments = [root, *fields]
+    for position, (name, *indices) in enumerate(segments):
+        if position:
+            token = _object_field(area_tree, kind, name)
+            kind = token.type
+            if token.start_pos:
+                code.append(f"ADD EAX {token.start_pos}\n")
+        final = position == len(segments) - 1
+        subscripts = [(index, "") for index in indices]
+        if final:
+            subscripts.extend(expressions)
+        dimensions = token.muti_dimension if token is not None else ()
+        if not subscripts and (final or not dimensions):
+            continue
+        if len(subscripts) != len(dimensions):
+            raise ValueError(f"wrong number of array indices for {name!r}")
+        stride = area_tree.find_token(kind).size
+        code.extend(("PUSH EAX\n",
+                     _subscript_offset(area_tree, name, subscripts, dimensions, stride, parameter and not position),
+                     "POP EBX\nADD EAX EBX\n"))
+    return kind, "".join(code)
+
+
+def _computed_address(area_tree, operand):
+    if "]." in operand:
+        return _object_access(area_tree, operand)[1]
+    if _dynamic_matrix(operand):
+        return _matrix_index_code(area_tree, operand)
+    return None
+
+
+def _indexed_field(area_tree, name, index):
+    location = _object_location(area_tree, name)
+    if location is None:
+        raise ValueError(f"undefined variable {name!r}")
+    _, address, token = location
+    if len(token.muti_dimension) != 1:
+        raise ValueError(f"wrong number of array indices for {name!r}")
+    stride = area_tree.find_token(token.type).size
+    return _array_element_address(area_tree, name, address, index, token.muti_dimension[0], stride)
+
+
+def _array_element_address(area_tree, name, base, index, bound, stride):
+    if _index_constant(index):
+        index = int(index)
+        if bound:
+            _check_index(name, index, bound)
+        return f"{base}:{index * stride}"
+    operand = f"{base}:{_index_slot(area_tree, index, base)}"
+    if bound:
+        operand += f"!{bound}"
+    if stride != 1:
+        operand += f"*{stride}"
+    return operand
+
+
+def _index_slot(area_tree, index, address):
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)*", index):
+        raise ValueError(f"invalid array index {index!r}")
+    slot = _addr(area_tree, index)
+    if slot.startswith("@"):
+        frame, offset = slot.split(":")
+        if address.startswith(frame + ":"):
+            return f"@{offset}"
+        return f"{frame}.{offset}"
+    return slot
+
+
+def _method_receiver(area_tree, name):
+    if "[" in name:
+        kind, address_code = _object_access(area_tree, name)
+        push = address_code + "PUSH EAX\n"
+    else:
+        value = _object_location(area_tree, name)
+        if value is None:
+            raise ValueError(f"undefined method receiver {name!r}")
+        kind, address, _ = value
+        push = _push_address(address)
+    structure = area_tree.find_token(kind)
+    if structure is None and area_tree.is_structure and area_tree.name == kind:
+        return kind, push
+    if structure is None and _in_method() and _current_method_info()["owner"] == kind:
+        return kind, push
+    if structure is None or structure.kind != token_type.structure:
+        raise ValueError(f"type {kind!r} has no methods")
+    return structure.name, push
+
+
+def _evaluate_pair(left_code, right_code):
+    """Keep the right subtree's value while the left subtree uses registers."""
+    return right_code + "PUSH EAX\n" + left_code + "POP EBX\n"
+
+
+def _index_operand(code):
+    if code.startswith("MOV EAX ") and code.count("\n") == 1:
+        return code.removeprefix("MOV EAX ").strip()
+    return None
+
+
+def _index_address(code):
+    if operand := _index_operand(code):
+        return f"ADDR EAX {operand}\n"
+    return code.removesuffix("LEA EAX EAX\n")
+
+
+def _call_code(label, arguments):
+    return "FRAME\n" + arguments + f"CALL @{label}\n"
+
+
+def _function_code(label, body):
+    statements = body.splitlines()
+    for index, line in enumerate(statements):
+        instruction, separator, comment = line.partition("//")
+        if instruction.split() == ["JMP", "END"]:
+            statements[index] = f"RET{separator}{comment}"
+    epilogue = "RET\n"
+    skip = len(statements) + 2
+    return (f"ALLOC @{label}\nJMP {skip}\n" +
+            "".join(statement + "\n" for statement in statements) + epilogue)
+
+
+def _initialize_fields(kind, address, count):
+    if kind.field_initializer is None:
+        return ""
+    if count == 1:
+        return _call_code(kind.field_initializer, _push_address(address))
+    arguments = f"ADDR EAX {address}\nADD EAX EBX\nPUSH EAX\n"
+    step = _call_code(kind.field_initializer, arguments)
+    step += f"ADD EBX {kind.size}\nLESS EBX {kind.size * count}\n"
+    back = -step.count("\n")
+    return "MOV EBX 0\n" + step + f"JPNIF {back}\n"
+
+
+def Complie(name, rule, oplist, codelist, area_tree, *, structure_name=False):
     code = ""
     if name == "VAR":
+        operand = oplist[0]
+        if "]." in operand:
+            return code, area_tree
+        if "." in operand and ("[" not in operand or (operand.startswith("this.") and _in_method())):
+            if not _dynamic_matrix(operand):
+                _addr(area_tree, operand)
+            return code, area_tree
         if not oplist[0] in ["EAX", "EBX", "ESP", "EBP", "EIP", "EFG", "ETP"]:
             if "[" not in oplist[0] and "." not in oplist[0]:
                 return code, area_tree
@@ -263,18 +489,15 @@ def Complie(name, rule, oplist, codelist, area_tree):
                             find_flag = True
                             break
                     if not find_flag:
-                        print(f"类型{find_type.name}不包含{i[0]}变量")
-                        assert(1 == 0)
+                        raise ValueError(f"type {find_type.name!r} has no field {i[0]!r}")
 
                 if find_var is None:
-                    print("变量未定义", oplist[0], "--->", i[0])
-                    assert(1 == 0)
+                    raise ValueError(f"undefined variable {i[0]!r}")
 
                 find_type = area_tree.find_token(find_var.type)
                 assert(find_type is not None)
                 if len(i[1:]) != len(find_var.muti_dimension):
-                    print("维度不匹配 ", oplist[0], "--->", i[0])
-                    assert(1 == 0)
+                    raise ValueError(f"wrong number of array indices for {i[0]!r}")
                 base = find_var.start_pos
                 if base != 0:
                     code += "ADD EAX " + str(base) + "\n"
@@ -287,14 +510,15 @@ def Complie(name, rule, oplist, codelist, area_tree):
                 for index in range(len(find_var.muti_dimension)):
                     if i[index+1].isdigit():
                         if int(i[index+1]) >= find_var.muti_dimension[index]:
-                            print("维度超过限制")
-                            assert(1 == 0)
+                            raise ValueError(
+                                f"array index {i[index + 1]} out of range for {i[0]!r} "
+                                f"(dimension size {find_var.muti_dimension[index]})"
+                            )
                         code += "MOV EBX " + i[index+1] + "\n"
                     else:
                         idx_var = area_tree.find_token(i[index+1])
                         if idx_var is None:
-                            print("变量未定义", oplist[0], "--->", i[index+1])
-                            assert(1 == 0)
+                            raise ValueError(f"undefined array index {i[index + 1]!r}")
                         code += "MOV EBX $" + str(idx_var.start_pos) + "\n"
                     code += "MUL EBX " + str(accumulate_demension[index]) + "\n"
                     code += "ADD EAX EBX\n"
@@ -304,7 +528,8 @@ def Complie(name, rule, oplist, codelist, area_tree):
         if rule == "$CONST$":
             pass
         elif rule == "$VAR$":
-            pass
+            if address := _computed_address(area_tree, oplist[0]):
+                code = address + "LEA EAX EAX\n"
         elif rule == "$ARRIDX$":
             for i in codelist:
                 code += i
@@ -317,17 +542,6 @@ def Complie(name, rule, oplist, codelist, area_tree):
         elif rule == "$TERNARY$":
             for i in codelist:
                 code += i
-        elif rule == "$DEREF$":
-            for i in codelist:
-                code += i
-        elif rule == "$ADDROF$":
-            for i in codelist:
-                code += i
-        elif rule == "$SIZEOF$":
-            for i in codelist:
-                code += i
-        elif rule == "$NULLPTR$":
-            pass
         pass
 
     elif name == "TERNARY":
@@ -372,94 +586,70 @@ def Complie(name, rule, oplist, codelist, area_tree):
         pass
 
     elif name == "DIM":
-        # Check if this is a passthrough rule ($PTRDIM$ or $ARRINIT$)
-        if rule == "$PTRDIM$" or rule == "$ARRINIT$":
-            for i in codelist:
-                code += i
-
-        elif rule == "$TYPE$$EMPTY$$TOKEN$":
-            type_name = oplist[0]
-            var = y_token.trans_token(oplist[1])
-            num = 1
-            for i in var[1:]:
-                num *= int(i)
-            find_type = area_tree.find_token(type_name)
-            if find_type is None:
-                print("编译出错,类型未定义:", type_name)
-                assert(1 == 0)
-            start_pos = area_tree.clac_current_pos()
-            t = y_token()
-            dimensions = [int(i) for i in var[1:]]
-            if _in_param_declaration and len(dimensions) > 0:
-                t.set_as_variable(var[0], 1, type_name, start_pos, dimensions)
-                t.is_param_array = True
-                area_tree.append_var(t, 1)
-                code = "ALLOC " + str(start_pos + 1) + "//" + type_name + "\n"
-            else:
-                t.set_as_variable(var[0], find_type.size * num, type_name, start_pos, dimensions)
-                area_tree.append_var(t, t.size)
-                code = "ALLOC " + str(start_pos + t.size) + "//" + type_name + "\n"
-
-        elif rule == "$TYPE$$EMPTY$$TOKEN$=$OPN$":
-            type_name = oplist[0]
-            var = y_token.trans_token(oplist[1])
-            num = 1
-            for i in var[1:]:
-                num *= int(i)
-            find_type = area_tree.find_token(type_name)
-            start_pos = area_tree.clac_current_pos()
-            t = y_token()
-            t.set_as_variable(var[0], find_type.size * num, type_name, start_pos, [int(i) for i in var[1:]])
-            area_tree.append_var(t, t.size)
-            code = "ALLOC " + str(start_pos + t.size) + "//" + type_name + "\n"
-            code += "MOV $" + str(start_pos) + " " + _addr(area_tree, oplist[2]) + "\n"
-
-        elif rule == "$TYPE$$EMPTY$$TOKEN$=$OP$":
-            type_name = oplist[0]
-            var = y_token.trans_token(oplist[1])
-            num = 1
-            for i in var[1:]:
-                num *= int(i)
-            find_type = area_tree.find_token(type_name)
-            start_pos = area_tree.clac_current_pos()
-            t = y_token()
-            t.set_as_variable(var[0], find_type.size * num, type_name, start_pos, [int(i) for i in var[1:]])
-            area_tree.append_var(t, t.size)
-            code = "ALLOC " + str(start_pos + t.size) + "//" + type_name + "\n"
-            real_code = codelist[-1] if codelist else ""
-            if real_code.strip() not in ("", "NOP"):
-                code += real_code
-                code += "MOV $" + str(start_pos) + " EAX\n"
-            else:
-                code += "MOV $" + str(start_pos) + " " + _addr(area_tree, oplist[2]) + "\n"
-
+        reference = rule == "$REF_TYPE$$EMPTY$$TOKEN$"
+        type_name = oplist[0].split()[-1] if reference else oplist[0]
+        var = y_token.trans_token(oplist[1])
+        dimensions = [int(i) for i in var[1:]]
+        if reference and (not in_parameters() or dimensions):
+            raise ValueError("ref requires a non-array function parameter")
+        if any(dimension <= 0 for dimension in dimensions):
+            raise ValueError(f"array {var[0]!r} requires positive dimensions")
+        num = prod(dimensions)
+        find_type = area_tree.find_token(type_name)
+        if find_type is None:
+            raise ValueError(f"undefined type {type_name!r}")
+        parameter = bool(dimensions) and in_parameters()
+        start_pos = area_tree.clac_current_pos()
+        required = find_type.size * num
+        if parameter or reference:
+            required = 1
         elif rule == "$TYPE$$EMPTY$$TOKEN$=$STRING$":
-            type_name = oplist[0]
-            var = y_token.trans_token(oplist[1])
-            num = 1
-            for i in var[1:]:
-                num *= int(i)
-            find_type = area_tree.find_token(type_name)
-            assert(type_name == "int" or type_name == "double")
-            string = oplist[2]
-            length = num
-            if length < len(string):
-                length = len(string)
-            base = area_tree.clac_current_pos()
-            t = y_token()
-            t.set_as_variable(var[0], find_type.size * num, type_name, base, [int(i) for i in var[1:]])
-            area_tree.append_var(t, length)
-            code = "ALLOC " + str(base + length) + "//" + type_name + "\n"
-            for i in range(len(string)):
-                code += "MOV $" + str(base) + ":" + str(i) + " " + str(ord(string[i])) + "\n"
-            code += "MOV $" + str(base) + ":" + str(len(string)) + " 0\n"
-        else:
-            print("DIM unhandled rule:", rule, oplist)
+            required = max(required, len(oplist[2]) + 1)
+        if start_pos + required >= MEMORY_SIZE - 1:
+            raise ValueError(f"declaration {var[0]!r} exceeds the VM frame capacity ({MEMORY_SIZE} cells)")
 
-    elif name == "OP":
+        field = area_tree.is_structure
+        address = f"@0:{start_pos}" if field else f"${start_pos}"
+        t = y_token()
+        t.set_as_variable(var[0], required, type_name, start_pos, dimensions)
+        t.is_param_array = parameter
+        t.is_param_ref = reference
+        area_tree.append_var(t, required)
+
+        initializer = ""
+        uninitialized = reference or rule == "$TYPE$$EMPTY$$TOKEN$"
+        if uninitialized:
+            if not in_parameters():
+                initializer = _initialize_fields(find_type, address, num)
+        elif rule in {"$TYPE$$EMPTY$$TOKEN$=$OPN$", "$TYPE$$EMPTY$$TOKEN$=$OP$", "$TYPE$$EMPTY$$TOKEN$=$VALUE$"}:
+            expression = codelist[-1] if codelist else ""
+            if expression.strip() not in {"", "NOP"}:
+                initializer = expression + f"MOV {address} EAX\n"
+            else:
+                initializer = f"MOV {address} {_addr(area_tree, oplist[2])}\n"
+        elif rule == "$TYPE$$EMPTY$$TOKEN$=$STRING$":
+            if type_name not in {"int", "double"}:
+                raise ValueError("a string initializer requires numeric storage")
+            initializer = "".join(f"MOV {address}:{i} {ord(character)}\n"
+                                  for i, character in enumerate(oplist[2] + "\0"))
+        else:
+            raise ValueError(f"unsupported declaration for {var[0]!r}")
+
+        if field:
+            if initializer:
+                area_tree.field_initializers.append(initializer)
+        else:
+            code = f"ALLOC {start_pos + required}//{type_name}\n"
+            if required and not in_parameters() and (uninitialized or required > 1):
+                code += f"CLEAR {address} {required}\n"
+            code += initializer
+
+    elif name in {"OP", "VALUE"}:
         for i in codelist:
             code += i
         pass
+    elif name == "PREDICATE_VALUE":
+        code = codelist[0] + "MOV EAX 0\nJPIF 2\nMOV EAX 1\n"
     elif name == "FACTOR":
         for i in codelist:
             code += i
@@ -483,9 +673,7 @@ def Complie(name, rule, oplist, codelist, area_tree):
             code = left_code
             code += "ADD EAX " + _addr(area_tree, oplist[-1]) + "\n"
         else:
-            code = right_code
-            code += "MOV EBX EAX\n"
-            code += left_code
+            code = _evaluate_pair(left_code, right_code)
             code += "ADD EAX EBX\n"
 
     elif name == "SUB":
@@ -509,10 +697,7 @@ def Complie(name, rule, oplist, codelist, area_tree):
             code = left_code
             code += "SUB EAX " + _addr(area_tree, oplist[-1]) + "\n"
         else:
-            # 两边都是表达式：先算右→EBX，再算左→EAX
-            code = right_code
-            code += "MOV EBX EAX\n"
-            code += left_code
+            code = _evaluate_pair(left_code, right_code)
             code += "SUB EAX EBX\n"
 
     elif name == "MUL":
@@ -530,9 +715,7 @@ def Complie(name, rule, oplist, codelist, area_tree):
             code = left_code
             code += "MUL EAX " + _addr(area_tree, oplist[-1]) + "\n"
         else:
-            code = right_code
-            code += "MOV EBX EAX\n"
-            code += left_code
+            code = _evaluate_pair(left_code, right_code)
             code += "MUL EAX EBX\n"
 
     elif name == "DIV":
@@ -553,9 +736,7 @@ def Complie(name, rule, oplist, codelist, area_tree):
             code = left_code
             code += "DIV EAX " + _addr(area_tree, oplist[-1]) + "\n"
         else:
-            code = right_code
-            code += "MOV EBX EAX\n"
-            code += left_code
+            code = _evaluate_pair(left_code, right_code)
             code += "DIV EAX EBX\n"
 
     elif(name=="AND" or name=="XOR" or name=="OR"):
@@ -573,9 +754,7 @@ def Complie(name, rule, oplist, codelist, area_tree):
             code=left_code
             code+=name+" EAX "+_addr(area_tree,oplist[-1])+"\n"
         else:
-            code=right_code
-            code+="MOV EBX EAX\n"
-            code+=left_code
+            code = _evaluate_pair(left_code, right_code)
             code+=name+" EAX EBX\n"
 
     elif name == "MOD":
@@ -587,6 +766,7 @@ def Complie(name, rule, oplist, codelist, area_tree):
             code = "MOV EAX " + _addr(area_tree, oplist[0]) + "\n"
             code += "MOD EAX " + _addr(area_tree, oplist[1]) + "\n"
         elif not left_has and right_has:
+            # 左叶子 % 右表达式(EAX)
             code = right_code
             code += "MOV EBX EAX\n"
             code += "MOV EAX " + _addr(area_tree, oplist[0]) + "\n"
@@ -595,274 +775,100 @@ def Complie(name, rule, oplist, codelist, area_tree):
             code = left_code
             code += "MOD EAX " + _addr(area_tree, oplist[-1]) + "\n"
         else:
-            code = right_code
-            code += "MOV EBX EAX\n"
-            code += left_code
+            code = _evaluate_pair(left_code, right_code)
             code += "MOD EAX EBX\n"
 
-    elif name == "SHL":
-        left_code = codelist[0] if len(codelist) > 0 else ""
-        right_code = codelist[1] if len(codelist) > 1 else ""
-        left_has = left_code.strip() not in ("", "NOP")
-        right_has = right_code.strip() not in ("", "NOP")
-        if not left_has and not right_has:
-            code = "MOV EAX " + _addr(area_tree, oplist[0]) + "\n"
-            code += "SHL EAX " + _addr(area_tree, oplist[1]) + "\n"
-        elif not left_has and right_has:
-            code = right_code
-            code += "MOV EBX EAX\n"
-            code += "MOV EAX " + _addr(area_tree, oplist[0]) + "\n"
-            code += "SHL EAX EBX\n"
-        elif left_has and not right_has:
-            code = left_code
-            code += "SHL EAX " + _addr(area_tree, oplist[-1]) + "\n"
+    elif name == "NEG":
+        operand = "".join(codelist)
+        if operand.strip() not in {"", "NOP"}:
+            code = operand + "MOV EBX EAX\n"
         else:
-            code = right_code
-            code += "MOV EBX EAX\n"
-            code += left_code
-            code += "SHL EAX EBX\n"
-
-    elif name == "SHR":
-        left_code = codelist[0] if len(codelist) > 0 else ""
-        right_code = codelist[1] if len(codelist) > 1 else ""
-        left_has = left_code.strip() not in ("", "NOP")
-        right_has = right_code.strip() not in ("", "NOP")
-        if not left_has and not right_has:
-            code = "MOV EAX " + _addr(area_tree, oplist[0]) + "\n"
-            code += "SHR EAX " + _addr(area_tree, oplist[1]) + "\n"
-        elif not left_has and right_has:
-            code = right_code
-            code += "MOV EBX EAX\n"
-            code += "MOV EAX " + _addr(area_tree, oplist[0]) + "\n"
-            code += "SHR EAX EBX\n"
-        elif left_has and not right_has:
-            code = left_code
-            code += "SHR EAX " + _addr(area_tree, oplist[-1]) + "\n"
-        else:
-            code = right_code
-            code += "MOV EBX EAX\n"
-            code += left_code
-            code += "SHR EAX EBX\n"
+            code = f"MOV EBX {_addr(area_tree, oplist[0])}\n"
+        code += "MOV EAX 0\nSUB EAX EBX\n"
 
     elif name == "NOT":
-        if rule == "!$OPN$":
+        operand = "".join(codelist)
+        if operand.strip() in {"", "NOP"}:
             code = "NOT EAX " + _addr(area_tree, oplist[0]) + "\n"
-        elif rule == "!$OP$":
-            code = codelist[0]
-            code += "MOV EBX EAX\n"
-            code += "NOT EAX EBX\n"
-        pass
-
-    elif name == "NULLPTR":
-        # NULL → 0
-        code = "MOV EAX 0\n"
-
-    elif name == "SIZEOF":
-        # sizeof(type) → 返回类型大小
-        type_name = oplist[0]
-        find_type = area_tree.find_token(type_name)
-        if find_type is not None:
-            code = "MOV EAX " + str(find_type.size) + "\n"
         else:
-            code = "MOV EAX 1\n"  # 默认大小为1
-
-    elif name == "DEREF":
-        # *ptr → 读取指针指向的值: memory[ptr_value]
-        if rule == "*$OPN$":
-            addr = _addr(area_tree, oplist[0])
-            code = "MOV EAX " + addr + "\n"
-            code += "LEA EAX EAX\n"  # EAX = memory[EAX]
-        elif rule == "*$OP$":
-            inner_code = codelist[0] if codelist else ""
-            if inner_code.strip() and inner_code.strip() != "NOP":
-                code = inner_code
-                code += "LEA EAX EAX\n"
-            else:
-                # OP with no code (simple variable/constant)
-                addr = _addr(area_tree, oplist[0])
-                code = "MOV EAX " + addr + "\n"
-                code += "LEA EAX EAX\n"
-
-    elif name == "ADDROF":
-        # &var → 获取变量的绝对地址
-        var_name = oplist[0]
-        tk = area_tree.find_token(var_name)
-        if tk is not None and hasattr(tk, "start_pos"):
-            # 检查是否全局变量
-            current_top = area_tree.find_top_father()
-            search = area_tree
-            var_top = None
-            while search is not None:
-                if hasattr(search, "vars"):
-                    for v in search.vars:
-                        if v is tk:
-                            var_top = search.find_top_father() if hasattr(search, 'find_top_father') else search
-                            break
-                if var_top: break
-                search = search.father
-            is_global = (var_top is not None and var_top is not current_top)
-            if is_global:
-                code = "MOV EAX " + str(tk.start_pos) + "\n"
-            else:
-                code = "MOV EAX EBP\n"
-                code += "ADD EAX " + str(tk.start_pos) + "\n"
-        else:
-            code = "MOV EAX 0\n"
+            code = operand + "MOV EBX EAX\nNOT EAX EBX\n"
 
     elif name == "GETP":
-        # &var → 获取变量的绝对地址（等同于 ADDROF）
-        var_name = oplist[0]
-        tk = area_tree.find_token(var_name)
-        if tk is not None and hasattr(tk, "start_pos"):
-            # 检查是否全局变量
-            current_top = area_tree.find_top_father()
-            search = area_tree
-            var_top = None
-            while search is not None:
-                if hasattr(search, "vars"):
-                    for v in search.vars:
-                        if v is tk:
-                            var_top = search.find_top_father() if hasattr(search, 'find_top_father') else search
-                            break
-                if var_top: break
-                search = search.father
-            is_global = (var_top is not None and var_top is not current_top)
-            if is_global:
-                code = "MOV EAX " + str(tk.start_pos) + "\n"
+        if rule == "&$VAR$":
+            function = area_tree.find_token(oplist[0])
+            if function is not None and function.kind == token_type.function:
+                code = f"MOV EAX @{oplist[0]}\n"
             else:
-                code = "MOV EAX EBP\n"
-                code += "ADD EAX " + str(tk.start_pos) + "\n"
+                code = _computed_address(area_tree, oplist[0]) or f"ADDR EAX {_addr(area_tree, oplist[0])}\n"
         else:
-            code = "MOV EAX 0\n"
+            index_code = "".join(codelist)
+            code = _index_address(index_code)
+
+    elif name == "DEREF":
+        expression = "".join(codelist)
+        pointer = "EAX" if expression.strip() not in ("", "NOP") else _addr(area_tree, oplist[0])
+        code = expression + f"LEA EAX {pointer}\n"
 
     elif name == "SETP":
-        if rule == "*$OPN$":
-            code += "PUSH " + _addr(area_tree, oplist[0]) + "\n"
-        elif rule == "*$OP$":
-            inner_code = ""
-            for i in codelist:
-                inner_code += i
-            if inner_code.strip() and inner_code.strip() != "NOP":
-                code = inner_code
-                code += "PUSH EAX\n"
-            else:
-                # Simple variable through OP path
-                code = "PUSH " + _addr(area_tree, oplist[0]) + "\n"
-        pass
+        expression = "".join(codelist)
+        pointer = "EAX" if expression.strip() not in ("", "NOP") else _addr(area_tree, oplist[0])
+        code = expression + f"PUSH {pointer}\n"
 
     elif name == "EQUAL":
-        # 获取右值代码（codelist的最后一个元素对应右侧表达式）
         rhs_code = codelist[-1] if codelist else ""
         rhs_has_code = rhs_code.strip() not in ("", "NOP")
+        lhs, _, _ = rule.partition("=")
+        operation = _COMPOUND_OPERATIONS.get(lhs[-1:])
+        target = lhs[:-1] if operation else lhs
+        if target == "$VAR$":
+            address = _computed_address(area_tree, oplist[0])
+        elif target == "$ARRIDX$" and operation:
+            address = _index_address(codelist[0])
+        else:
+            address = None
 
-        # 复合赋值运算符
-        if "+=" in rule:
-            if rhs_has_code:
-                code = rhs_code
-                code += "ADD EAX " + _addr(area_tree, oplist[0]) + "\n"
-                code += "MOV " + _addr(area_tree, oplist[0]) + " EAX\n"
+        if address is not None:
+            if operation:
+                value = rhs_code if rhs_has_code else f"MOV EAX {_addr(area_tree, oplist[-1])}\n"
+                code = (value + "PUSH EAX\n" + address + "POP EBX\nPUSH EAX\n"
+                        + f"LEA EAX EAX\n{operation} EAX EBX\nPOP EBX\nSEA EBX EAX\n")
+            elif rhs_has_code:
+                code = rhs_code + "PUSH EAX\n" + address + "POP EBX\nSEA EAX EBX\n"
             else:
-                code = "MOV EAX " + _addr(area_tree, oplist[0]) + "\n"
-                code += "ADD EAX " + _addr(area_tree, oplist[-1]) + "\n"
-                code += "MOV " + _addr(area_tree, oplist[0]) + " EAX\n"
-        elif "-=" in rule:
-            if rhs_has_code:
-                code = rhs_code
-                code += "MOV EBX EAX\n"
-                code += "MOV EAX " + _addr(area_tree, oplist[0]) + "\n"
-                code += "SUB EAX EBX\n"
-                code += "MOV " + _addr(area_tree, oplist[0]) + " EAX\n"
+                code = address + f"SEA EAX {_addr(area_tree, oplist[-1])}\n"
+        elif operation:
+            destination = _addr(area_tree, oplist[0])
+            if not rhs_has_code:
+                value = _addr(area_tree, oplist[-1])
+                code = f"MOV EAX {destination}\n{operation} EAX {value}\n"
+            elif operation in {"ADD", "MUL"}:
+                code = rhs_code + f"{operation} EAX {destination}\n"
             else:
-                code = "MOV EAX " + _addr(area_tree, oplist[0]) + "\n"
-                code += "SUB EAX " + _addr(area_tree, oplist[-1]) + "\n"
-                code += "MOV " + _addr(area_tree, oplist[0]) + " EAX\n"
-        elif "*=" in rule:
-            if rhs_has_code:
-                code = rhs_code
-                code += "MUL EAX " + _addr(area_tree, oplist[0]) + "\n"
-                code += "MOV " + _addr(area_tree, oplist[0]) + " EAX\n"
-            else:
-                code = "MOV EAX " + _addr(area_tree, oplist[0]) + "\n"
-                code += "MUL EAX " + _addr(area_tree, oplist[-1]) + "\n"
-                code += "MOV " + _addr(area_tree, oplist[0]) + " EAX\n"
-        elif "/=" in rule:
-            if rhs_has_code:
-                code = rhs_code
-                code += "MOV EBX EAX\n"
-                code += "MOV EAX " + _addr(area_tree, oplist[0]) + "\n"
-                code += "DIV EAX EBX\n"
-                code += "MOV " + _addr(area_tree, oplist[0]) + " EAX\n"
-            else:
-                code = "MOV EAX " + _addr(area_tree, oplist[0]) + "\n"
-                code += "DIV EAX " + _addr(area_tree, oplist[-1]) + "\n"
-                code += "MOV " + _addr(area_tree, oplist[0]) + " EAX\n"
-        elif "%=" in rule:
-            if rhs_has_code:
-                code = rhs_code
-                code += "MOV EBX EAX\n"
-                code += "MOV EAX " + _addr(area_tree, oplist[0]) + "\n"
-                code += "MOD EAX EBX\n"
-                code += "MOV " + _addr(area_tree, oplist[0]) + " EAX\n"
-            else:
-                code = "MOV EAX " + _addr(area_tree, oplist[0]) + "\n"
-                code += "MOD EAX " + _addr(area_tree, oplist[-1]) + "\n"
-                code += "MOV " + _addr(area_tree, oplist[0]) + " EAX\n"
-        elif "~shla~" in rule:
-            if rhs_has_code:
-                code = rhs_code
-                code += "MOV EBX EAX\n"
-                code += "MOV EAX " + _addr(area_tree, oplist[0]) + "\n"
-                code += "SHL EAX EBX\n"
-                code += "MOV " + _addr(area_tree, oplist[0]) + " EAX\n"
-            else:
-                code = "MOV EAX " + _addr(area_tree, oplist[0]) + "\n"
-                code += "SHL EAX " + _addr(area_tree, oplist[-1]) + "\n"
-                code += "MOV " + _addr(area_tree, oplist[0]) + " EAX\n"
-        elif "~shra~" in rule:
-            if rhs_has_code:
-                code = rhs_code
-                code += "MOV EBX EAX\n"
-                code += "MOV EAX " + _addr(area_tree, oplist[0]) + "\n"
-                code += "SHR EAX EBX\n"
-                code += "MOV " + _addr(area_tree, oplist[0]) + " EAX\n"
-            else:
-                code = "MOV EAX " + _addr(area_tree, oplist[0]) + "\n"
-                code += "SHR EAX " + _addr(area_tree, oplist[-1]) + "\n"
-                code += "MOV " + _addr(area_tree, oplist[0]) + " EAX\n"
-        elif "=$OPN$" in rule or (not rhs_has_code and "$SETP$" not in rule and "$ARRIDX$" not in rule):
+                code = rhs_code + f"MOV EBX EAX\nMOV EAX {destination}\n{operation} EAX EBX\n"
+            code += f"MOV {destination} EAX\n"
+        elif ("=$OPN$" in rule or not rhs_has_code) and "$SETP$" not in rule and "$ARRIDX$" not in rule:
             code = "MOV " + _addr(area_tree, oplist[0]) + " " + _addr(area_tree, oplist[-1]) + "\n"
         elif "$ARRIDX$" in rule.split('=')[0]:
             # 数组表达式下标赋值: a[expr] = rhs
             arr_name = oplist[0]
-            tk = area_tree.find_token(arr_name)
-            base_pos = tk.start_pos if tk and hasattr(tk, "start_pos") else 0
-            # 检查全局
-            current_top = area_tree.find_top_father()
-            search = area_tree
-            var_top = None
-            while search is not None:
-                if hasattr(search, "vars"):
-                    for v in search.vars:
-                        if v is tk:
-                            var_top = search.find_top_father() if hasattr(search, 'find_top_father') else search
-                            break
-                if var_top: break
-                search = search.father
-            is_global = (var_top is not None and var_top is not current_top)
-            
             # ARRIDX 的索引表达式代码在 codelist[0] 中（ARRIDX 编译结果）
             # 但 ARRIDX 编译结果包含 LEA（读取值），我们需要的是地址
             # 直接从 codelist 获取索引代码
             idx_code = codelist[0] if len(codelist) > 0 else ""
             rhs_code_part = codelist[-1] if len(codelist) > 1 else ""
             rhs_has = rhs_code_part.strip() not in ("", "NOP")
-            # 只有当 ARRIDX 代码包含 LEA（表达式下标地址计算）时才走地址模式
-            # 简单下标的 ARRIDX 代码只是 "MOV EAX value"，不含 LEA
-            idx_has_addr = idx_code.strip() not in ("", "NOP") and "LEA EAX EAX" in idx_code
+            idx_has = idx_code.strip() not in ("", "NOP")
             
-            if idx_has_addr:
+            if idx_has and (destination := _index_operand(idx_code)):
+                # ARRIDX reads a simple indexed cell with one MOV. Its operand
+                # is already the writable cell, not a value containing an address.
+                if rhs_has:
+                    code = rhs_code_part + f"MOV {destination} EAX\n"
+                else:
+                    code = f"MOV {destination} {_addr(area_tree, oplist[-1])}\n"
+            elif idx_has:
                 # 去掉 ARRIDX 生成的 LEA（获取地址而非值）
-                addr_code = idx_code.replace("LEA EAX EAX\n", "")
+                addr_code = idx_code.removesuffix("LEA EAX EAX\n")
                 if rhs_has:
                     # 先算右值
                     code = rhs_code_part
@@ -906,19 +912,17 @@ def Complie(name, rule, oplist, codelist, area_tree):
                 code += "SEA EBX EAX\n"
         pass
 
-    elif name == "INCR":
-        # i++ → 变量值 +1
-        addr = _addr(area_tree, oplist[0])
-        code = "MOV EAX " + addr + "\n"
-        code += "ADD EAX 1\n"
-        code += "MOV " + addr + " EAX\n"
-
-    elif name == "DECR":
-        # i-- → 变量值 -1
-        addr = _addr(area_tree, oplist[0])
-        code = "MOV EAX " + addr + "\n"
-        code += "SUB EAX 1\n"
-        code += "MOV " + addr + " EAX\n"
+    elif name in {"INCR", "DECR"}:
+        operation = "ADD" if name == "INCR" else "SUB"
+        if "$ARRIDX$" in rule:
+            code = _index_address(codelist[0])
+        else:
+            code = _computed_address(area_tree, oplist[0]) or ""
+        if code:
+            code += f"MOV EBX EAX\nLEA EAX EAX\n{operation} EAX 1\nSEA EBX EAX\n"
+        else:
+            address = _addr(area_tree, oplist[0])
+            code = f"MOV EAX {address}\n{operation} EAX 1\nMOV {address} EAX\n"
 
     elif name == "BREAK":
         code = "JMP BREAK_PLACEHOLDER\n"
@@ -929,133 +933,30 @@ def Complie(name, rule, oplist, codelist, area_tree):
     elif name == "SENTENCE":
         for i in codelist:
             code += i
-    elif name == "PTRDIM":
-        # 指针变量声明：int *p = expr; 或 int *p;
-        type_name = oplist[0]
-        var_name = oplist[1] if len(oplist) > 1 else oplist[0]
-        # 在 oplist 中找到变量名（TYPE 之后的 TOKEN）
-        # oplist: [type, var_name] 或 [type, var_name, init_value]
-        # 指针只占 1 个内存单元（存储地址）
-        start_pos = area_tree.clac_current_pos()
-        t = y_token()
-        t.set_as_variable(var_name, 1, type_name + "*", start_pos, [])
-        t.is_pointer = True
-        area_tree.append_var(t, 1)
-        code = "ALLOC " + str(start_pos + 1) + "//" + type_name + "*\n"
-        # 如果有初始化表达式
-        if len(codelist) > 0:
-            init_code = codelist[-1] if codelist else ""
-            if init_code.strip() and init_code.strip() != "NOP":
-                code += init_code
-                code += "MOV $" + str(start_pos) + " EAX\n"
-            elif len(oplist) > 2:
-                code += "MOV $" + str(start_pos) + " " + _addr(area_tree, oplist[-1]) + "\n"
-
-    elif name == "ARRINIT":
-        # 数组字面量初始化：int a[] = {1, 2, 3};
-        type_name = oplist[0]
-        var = y_token.trans_token(oplist[1])
-        var_name = var[0]
-        find_type = area_tree.find_token(type_name)
-        if find_type is None:
-            print("编译出错,类型未定义:", type_name)
-            assert(1 == 0)
-        # 收集初始化列表中的值
-        init_vals = oplist[2:]  # INITLIST 中的值
-        arr_size = len(init_vals)
-        if len(var) > 1 and var[1].isdigit():
-            declared_size = int(var[1])
-            arr_size = max(arr_size, declared_size)
-        start_pos = area_tree.clac_current_pos()
-        t = y_token()
-        t.set_as_variable(var_name, arr_size, type_name, start_pos, [arr_size])
-        area_tree.append_var(t, arr_size)
-        code = "ALLOC " + str(start_pos + arr_size) + "//" + type_name + "\n"
-        # 逐个初始化
-        for idx, val in enumerate(init_vals):
-            # 检查是否有对应的代码（表达式初始化）
-            if idx < len(codelist) and codelist[idx].strip() and codelist[idx].strip() != "NOP":
-                code += codelist[idx]
-                code += "MOV $" + str(start_pos) + ":" + str(idx) + " EAX\n"
-            else:
-                code += "MOV $" + str(start_pos) + ":" + str(idx) + " " + _addr(area_tree, val) + "\n"
-
-    elif name == "INITLIST":
-        # 透传初始化列表中的表达式代码
-        for i in codelist:
-            code += i
-
-    elif name == "FREESTMT":
-        # free(ptr) — 释放指针指向的内存
-        if len(codelist) > 0 and codelist[0].strip() and codelist[0].strip() != "NOP":
-            code = codelist[0]
-            code += "FREE EAX\n"
-        else:
-            code = "FREE " + _addr(area_tree, oplist[0]) + "\n"
-
-    elif name == "FUNCDECL":
-        # 函数前置声明：只注册签名到符号表，不生成代码
-        t = y_token()
-        par = []
-        for i in codelist[0].split("\n") if codelist else []:
-            if i != "" and len(i.split("//")) == 2:
-                par.append(i.split("//")[1])
-        t.set_as_function(oplist[0], oplist[1], par)
-        area_tree.append_var(t)
-
     elif name == "ARRIDX":
-        # $VAR$[$OP$] — oplist[0] = 数组名, codelist[1] = 索引表达式代码
-        arr_name = oplist[0]
-        idx_code = codelist[1] if len(codelist) > 1 else ""
-        idx_has = idx_code.strip() not in ("", "NOP")
-        
-        # 获取数组基地址信息
-        tk = area_tree.find_token(arr_name)
-        if tk is not None and hasattr(tk, "start_pos"):
-            base_pos = tk.start_pos
-            # 检查是否全局变量
-            current_top = area_tree.find_top_father()
-            search = area_tree
-            var_top = None
-            while search is not None:
-                if hasattr(search, "vars"):
-                    for v in search.vars:
-                        if v is tk:
-                            var_top = search.find_top_father() if hasattr(search, 'find_top_father') else search
-                            break
-                if var_top: break
-                search = search.father
-            is_global = (var_top is not None and var_top is not current_top)
-            is_param_arr = getattr(tk, 'is_param_array', False)
+        array = oplist[0]
+        index_code = codelist[0]
+        if "]." in array:
+            _, address = _object_access(area_tree, array, zip(oplist[1:], codelist))
+            code = address + "LEA EAX EAX\n"
+        elif "[" in array or len(codelist) > 1 or "[" in oplist[1]:
+            indices = zip(oplist[1:], codelist)
+            code = _matrix_index_code(area_tree, array, indices) + "LEA EAX EAX\n"
+        elif index_code.strip() in {"", "NOP"}:
+            address = _addr(area_tree, f"{array}[{oplist[1]}]")
+            code = f"MOV EAX {address}\n"
         else:
-            base_pos = 0
-            is_global = False
-            is_param_arr = False
-        
-        if idx_has:
-            if is_param_arr:
-                # 参数数组+表达式下标：EAX = memory[memory[EBP+base_pos] + idx_expr]
-                code = idx_code  # EAX = 索引表达式的值
-                code += "MOV EBX $" + str(base_pos) + "\n"  # EBX = 传入的基地址
-                code += "ADD EAX EBX\n"  # EAX = 基地址 + 索引
-                code += "LEA EAX EAX\n"  # EAX = memory[EAX]
-            elif is_global:
-                # 全局数组+表达式下标
-                code = idx_code
-                code += "ADD EAX " + str(base_pos) + "\n"
-                code += "LEA EAX EAX\n"
+            code = _matrix_index_code(area_tree, array, [(oplist[1], index_code)]) + "LEA EAX EAX\n"
+    elif name == "COND_ATOM":
+        if rule == "$JUDGE$":
+            code = codelist[0]
+        else:
+            expr_code = codelist[0] if codelist else ""
+            if expr_code.strip() not in ("", "NOP"):
+                code = expr_code + "EQUAL EAX 0\nRF\n"
             else:
-                # 局部数组+表达式下标：EAX = memory[EBP + base_pos + idx_expr]
-                code = idx_code  # EAX = 索引表达式的值
-                code += "ADD EAX EBP\n"
-                if base_pos != 0:
-                    code += "ADD EAX " + str(base_pos) + "\n"
-                code += "LEA EAX EAX\n"
-        else:
-            # 索引是简单变量/常量：直接用 _addr 格式
-            idx_val = oplist[1] if len(oplist) > 1 else "0"
-            arr_ref = _addr(area_tree, arr_name + "[" + idx_val + "]")
-            code = "MOV EAX " + arr_ref + "\n"
+                code = "EQUAL " + _addr(area_tree, oplist[0]) + " 0\nRF\n"
+
     elif name == "JUDGE":
         # JUDGE 的子规则: $OP$==$OP$ / $OP$>=$OP$ / ($COND$) 等
         if rule.find("<=") != -1 or rule.find(">=") != -1 or rule.find("==") != -1 or rule.find("!=") != -1 or rule.find("<") != -1 or rule.find(">") != -1:
@@ -1077,9 +978,7 @@ def Complie(name, rule, oplist, codelist, area_tree):
                 left_addr = _addr(area_tree, oplist[0])
                 right_addr = "EAX"
             else:
-                code = right_code
-                code += "MOV EBX EAX\n"
-                code += left_code
+                code = _evaluate_pair(left_code, right_code)
                 left_addr = "EAX"
                 right_addr = "EBX"
 
@@ -1099,27 +998,20 @@ def Complie(name, rule, oplist, codelist, area_tree):
             else:
                 cmp_code = ""
             code += cmp_code
+        elif "$COND$" in rule:
+            code = "".join(codelist)
+            if rule.startswith("!"):
+                code += "RF\n"
         else:
-            # 检查是否是逻辑非 !$<OP|OPN>$
-            if "!" in rule and "$COND$" not in rule:
-                # !expr → EQUAL expr 0 (expr == 0 时 EFG=False, JPIF 不跳 = 条件真)
-                # 但 JPIF 在 EFG==True 时跳转... 
-                # 实际上：EQUAL $x 0 → EFG = not (x == 0) → 如果 x==0 则 EFG=False（不跳转）
-                # 我们需要：!x 为真（x==0）时 EFG=False（不跳转）→ EQUAL x 0 正好
-                expr_code = codelist[0] if len(codelist) > 0 else ""
-                expr_has = expr_code.strip() not in ("", "NOP")
-                if expr_has:
-                    code = expr_code
-                    code += "EQUAL EAX 0\n"
-                else:
-                    code = "EQUAL " + _addr(area_tree, oplist[0]) + " 0\n"
+            # The scalar negation is true when its operand is zero.
+            expr_code = codelist[0] if codelist else ""
+            if expr_code.strip() not in ("", "NOP"):
+                code = expr_code + "EQUAL EAX 0\n"
             else:
-                # ($COND$) — 括号条件，透传
-                for i in codelist:
-                    code += i
+                code = "EQUAL " + _addr(area_tree, oplist[0]) + " 0\n"
 
-    elif name == "COND":
-        # COND: $JUDGE$~and~$COND$ / $JUDGE$~or~$COND$ / $JUDGE$
+    elif name in {"COND", "LOGICAL_AND"}:
+        # Both operators retain left-to-right short-circuit evaluation.
         if rule.find("~and~") != -1:
             code = codelist[0]
             code += "JPIF " + str((codelist[1]).count("\n") + 1) + "\n"
@@ -1213,70 +1105,24 @@ def Complie(name, rule, oplist, codelist, area_tree):
         code = "IN EAX\n"
 
     elif name == "FUNCNAME":
-        sub_area = area_tree.new_area(True, oplist[0])
-        area_tree = sub_area
-        # 检查是否在结构体定义内
-        # 结构体AREA子域中定义的FUNC，其parent是结构体的AREA子域
-        parent = sub_area.father
-        if parent is not None:
-            is_in_struct = False
-            struct_name_found = ""
-            if parent.name != "Main" and parent.name != " ":
-                for v in parent.vars:
-                    if v.kind == token_type.variable:
-                        is_in_struct = True
-                        struct_name_found = parent.name
-                        break
-            if is_in_struct:
-                # 在结构体方法内，注入隐式 _this 参数
-                this_pos = sub_area.clac_current_pos()
-                this_token = y_token()
-                this_token.set_as_variable("_this", 1, "int", this_pos, [])
-                sub_area.append_var(this_token, 1)
-                # 收集结构体成员变量（排除函数）
-                struct_member_vars = [v for v in parent.vars if v.kind == token_type.variable]
-                _push_method(struct_member_vars, this_pos)
-        pass
+        parent = area_tree
+        area_tree = parent.new_area(True, oplist[0])
+        area_tree.is_structure = structure_name
+        if parent.is_structure and not structure_name:
+            this_pos = area_tree.clac_current_pos()
+            this_token = y_token()
+            this_token.set_as_variable("_this", 1, "int", this_pos, [])
+            area_tree.append_var(this_token, 1)
+            fields = [member for member in parent.vars if member.kind == token_type.variable]
+            _push_method(fields, this_pos, parent.name)
 
     elif name == "FUNC":
-        # 检查当前函数是否在结构体内定义（方法）
-        # 通过检查 area_tree.father 是否有结构体的特征来判断
-        is_method = False
-        struct_name = ""
-        parent_area = area_tree.father
-        if parent_area is not None:
-            # 检查父域中是否有结构体类型（即我们在结构体定义的 AREA 中）
-            # 结构体的 AREA 不是 top_area
-            if not parent_area.is_top_area or (parent_area.father is not None and hasattr(parent_area, 'name')):
-                # 更可靠的检测：检查 area_tree 的 name 是否被注册为某个结构体的方法
-                # 简化方案：如果 STRUCTURE 规则正在处理，那么 FUNC 在其子域中
-                # 我们通过检查 grandparent 是否正在构建结构体来判断
-                # 实际上用 area_tree.father 的 vars 里是否有结构体定义来判断
-                pass
-
-        for i in codelist:
-            code += i
-
-        # 如果是方法，弹出方法上下文
-        if _in_method():
+        owner = area_tree.father
+        label = oplist[1]
+        if owner.is_structure:
+            label = f"{owner.name}.{label}"
             _pop_method()
-
-        revise_code = code.split("\n")[:-1]
-        code = ""
-        for i in range(len(revise_code)):
-            toend = len(revise_code) - i
-            revise_code[i] = revise_code[i].replace("END", str(toend))
-            code = code + revise_code[i] + "\n"
-        # 函数尾声：恢复寄存器
-        # 保存区布局 [-7]:ESP [-6]:EBP [-5]:EAX [-4]:EBX [-3]:EFG [-2]:ETP [-1]:返回地址
-        code += "MOV ESP $0:-7\n"   # 恢复 ESP
-        code += "MOV EBX $0:-4\n"   # 恢复 EBX
-        code += "MOV EFG $0:-1\n"   # 暂存返回地址到 EFG（EFG旧值不重要）
-        code += "MOV ETP $0:-2\n"   # 恢复 ETP
-        code += "MOV EBP $0:-6\n"   # 恢复 EBP
-        code += "MOV EIP EFG\n"     # 绝对跳转到返回地址
-        code = "JMP " + str(code.count("\n") + 1) + "\n" + code
-        code = "ALLOC @" + oplist[1] + "\n" + code
+        code = _function_code(label, "".join(codelist))
         area_tree = area_tree.father
         # 解析形参
         t = y_token()
@@ -1289,142 +1135,20 @@ def Complie(name, rule, oplist, codelist, area_tree):
         pass
 
     elif name == "CALL":
-        # 检测指针方法调用 ptr->method()
-        if rule == "$TOKEN$~arrow~$CALL$":
-            # ptr->method() — 解引用指针然后调用方法
-            ptr_name = oplist[0]
-            ptr_tk = area_tree.find_token(ptr_name)
-            if ptr_tk is not None:
-                # 获取指针指向的结构体类型
-                ptr_type = getattr(ptr_tk, 'type', '')
-                struct_type_name = ptr_type.replace('*', '') if ptr_type else ''
-                struct_tk = area_tree.find_token(struct_type_name)
-                if struct_tk is not None and struct_tk.kind == token_type.structure:
-                    inner_code = ""
-                    for i in codelist:
-                        inner_code += i
-                    marker = "MOV ETP ESP\n"
-                    if marker in inner_code:
-                        idx = inner_code.index(marker) + len(marker)
-                        ptr_addr = _addr(area_tree, ptr_name)
-                        this_push = "PUSH " + ptr_addr + "\n"
-                        code = inner_code[:idx] + this_push + inner_code[idx:]
-                    else:
-                        code = inner_code
-                else:
-                    for i in codelist:
-                        code += i
-            else:
-                for i in codelist:
-                    code += i
-        # 检测方法调用 obj.method()
-        elif rule == "$TOKEN$.$CALL$":
-            # 成员方法调用 — obj.method(args)
-            # oplist[0] 是对象名（外层TOKEN）
-            # codelist 中包含内层 CALL 已经完整生成的调用代码
-            obj_name = oplist[0]
-            obj_tk = area_tree.find_token(obj_name)
-            if obj_tk is not None:
-                struct_tk = area_tree.find_token(obj_tk.type)
-                if struct_tk is not None and struct_tk.kind == token_type.structure:
-                    # 内层 CALL 已经生成了完整的函数调用代码
-                    # 我们需要在保存区建立之后、参数压栈之前，插入隐式 this (对象基地址)
-                    inner_code = ""
-                    for i in codelist:
-                        inner_code += i
-                    # 找到 "MOV ETP ESP\n" 的位置，在其后插入 PUSH 对象地址
-                    marker = "MOV ETP ESP\n"
-                    if marker in inner_code:
-                        idx = inner_code.index(marker) + len(marker)
-                        obj_addr = _addr(area_tree, obj_name)
-                        # 如果对象是相对地址($N)，我们需要传递实际地址 = EBP + N
-                        if obj_addr.startswith("$"):
-                            this_push = "MOV EAX EBP\nADD EAX " + obj_addr[1:] + "\nPUSH EAX\n"
-                        elif obj_addr.startswith("%"):
-                            this_push = "PUSH " + obj_addr[1:] + "\n"
-                        else:
-                            this_push = "PUSH " + obj_addr + "\n"
-                        code = inner_code[:idx] + this_push + inner_code[idx:]
-                    else:
-                        code = inner_code
-                else:
-                    for i in codelist:
-                        code += i
-            else:
-                for i in codelist:
-                    code += i
+        if rule == "$TOKEN$.$CALL$":
+            code = "".join(codelist)
+            receiver = _method_receiver(area_tree, oplist[0])
+            if receiver is not None:
+                owner, push = receiver
+                method = oplist[1]
+                prefix, marker, arguments = code.partition("FRAME\n")
+                plain_jump = f"CALL @{method}\n"
+                if marker and arguments.endswith(plain_jump):
+                    target = f"CALL @{owner}.{method}\n"
+                    code = prefix + marker + push + arguments[:-len(plain_jump)] + target
         else:
-            # 检查是否为内置函数
-            func_name = oplist[0]
-            if func_name == "malloc":
-                # malloc(size) — 内置堆分配，返回地址在EAX
-                # tARG 生成的代码是 PUSH xxx，我们需要提取参数值
-                arg_code = ""
-                for c_item in codelist:
-                    if c_item.strip() and c_item.strip() != "NOP":
-                        arg_code += c_item
-                # 把 PUSH 替换为 MOV EBX（我们需要参数值而非压栈）
-                if arg_code:
-                    # 将所有 PUSH xxx\n 改为 MOV EBX xxx\n
-                    import re
-                    code = re.sub(r'PUSH (.+)\n', r'MOV EBX \1\n', arg_code)
-                    code += "MALLOC EAX EBX\n"
-                else:
-                    code = "MALLOC EAX " + _addr(area_tree, oplist[-1]) + "\n"
-            elif func_name == "free":
-                # free(ptr)
-                arg_code = ""
-                for c_item in codelist:
-                    if c_item.strip() and c_item.strip() != "NOP":
-                        arg_code += c_item
-                if arg_code:
-                    import re
-                    code = re.sub(r'PUSH (.+)\n', r'MOV EAX \1\n', arg_code)
-                    code += "FREE EAX\n"
-                else:
-                    code = "MOV EAX " + _addr(area_tree, oplist[-1]) + "\n"
-                    code += "FREE EAX\n"
-            elif func_name == "printf":
-                # printf(fmt, args...) — 格式化输出
-                # 这里简化处理：将所有参数压栈后调用 PRINTF
-                # 实际上 printf 的第一个参数是格式字符串地址
-                arg_code = ""
-                for c_item in codelist:
-                    if c_item.strip() and c_item.strip() != "NOP":
-                        arg_code += c_item
-                # 计算参数个数（通过 PUSH 指令数量）
-                push_count = arg_code.count("PUSH ")
-                # 格式字符串地址在第一个参数
-                code = arg_code
-                # 用简化的 OUTNUM/OUT 序列代替（因为我们无法在编译期解析格式串）
-                # 实际 printf 支持需要运行时解析，此处直接透传参数
-                code += "PRINTF EAX " + str(push_count) + "\n"
-            else:
-                # 普通函数调用
-                # 保存区布局（相对 EBP 的负偏移）：
-                # [-7]: ESP, [-6]: EBP, [-5]: EAX, [-4]: EBX, [-3]: EFG, [-2]: ETP, [-1]: 返回地址
-                code = "PUSH ESP\n"       # [-7]
-                code += "PUSH EBP\n"      # [-6]
-                code += "PUSH EAX\n"      # [-5]
-                code += "PUSH EBX\n"      # [-4]
-                code += "PUSH EFG\n"      # [-3]
-                code += "PUSH ETP\n"      # [-2]
-                code += "ADD ESP 1\n"     # [-1] 为返回地址预留
-                code += "MOV ETP ESP\n"   # ETP = 新栈帧基址
-                # 压入参数
-                for c_item in codelist:
-                    if c_item.strip() and c_item.strip() != "NOP":
-                        code += c_item
-
-                # 保存返回地址
-                code += "MOV EAX EIP\n"
-                code += "ADD EAX 7\n"
-                code += "MOV EBX ETP\n"
-                code += "SUB EBX 1\n"
-                code += "SEA EBX EAX\n"
-
-                code += "MOV EBP ETP\n"
-                code += "JMP @" + func_name + "\n"
+            arguments = "".join(item for item in codelist if item.strip() not in {"", "NOP"})
+            code = _call_code(oplist[0], arguments)
         pass
 
     elif name == "tPAR":
@@ -1458,204 +1182,43 @@ def Complie(name, rule, oplist, codelist, area_tree):
         pass
 
     elif name == "tARG":
-        # tARG 递归处理参数列表 — 用 PUSH 压栈
-        if rule == "$OPN$":
-            addr = _addr(area_tree, oplist[0])
-            # 检查是否是数组名（传引用）
-            tk = area_tree.find_token(oplist[0])
-            if tk is not None and hasattr(tk, 'muti_dimension') and len(tk.muti_dimension) > 0:
-                # 数组参数：传递绝对地址 = EBP + start_pos
-                # 检查是否是全局变量
-                current_top = area_tree.find_top_father()
-                search = area_tree
-                var_top = None
-                while search is not None:
-                    if hasattr(search, "vars"):
-                        for v in search.vars:
-                            if v is tk:
-                                var_top = search.find_top_father() if hasattr(search, 'find_top_father') else search
-                                break
-                    if var_top: break
-                    search = search.father
-                is_global = (var_top is not None and var_top is not current_top)
-                if is_global:
-                    # 全局数组：直接传绝对地址
-                    code = "PUSH " + str(tk.start_pos) + "\n"
-                elif getattr(tk, 'is_param_array', False):
-                    # 参数数组再次传递：直接传存储的基地址值
-                    code = "PUSH $" + str(tk.start_pos) + "\n"
-                else:
-                    # 局部数组：计算绝对地址 = EBP + start_pos
-                    code = "MOV EAX EBP\n"
-                    code += "ADD EAX " + str(tk.start_pos) + "\n"
-                    code += "PUSH EAX\n"
+        if rule in ("$VALUE$", "$VALUE$,$tARG$", "$OP$", "$OPN$", "$OP$,$tARG$", "$OPN$,$tARG$"):
+            expression = codelist[0] if codelist else ""
+            if expression.strip() not in ("", "NOP"):
+                code = expression + "PUSH EAX\n"
             else:
-                code = "PUSH " + addr + "\n"
-        elif rule == "$OP$":
-            # 表达式参数：先计算（结果在EAX），然后PUSH
-            real_code = codelist[0] if codelist else ""
-            if real_code.strip() and real_code.strip() != "NOP":
-                code = real_code
-                code += "PUSH EAX\n"
-            else:
-                # 简单常量/变量 — 检查是否是数组名
-                tk = area_tree.find_token(oplist[0])
-                if tk is not None and hasattr(tk, 'muti_dimension') and len(tk.muti_dimension) > 0:
-                    # 数组参数：传递绝对地址
-                    current_top = area_tree.find_top_father()
-                    search = area_tree
-                    var_top = None
-                    while search is not None:
-                        if hasattr(search, "vars"):
-                            for v in search.vars:
-                                if v is tk:
-                                    var_top = search.find_top_father() if hasattr(search, 'find_top_father') else search
-                                    break
-                        if var_top: break
-                        search = search.father
-                    is_global = (var_top is not None and var_top is not current_top)
-                    if is_global:
-                        code = "PUSH " + str(tk.start_pos) + "\n"
-                    elif getattr(tk, 'is_param_array', False):
-                        code = "PUSH $" + str(tk.start_pos) + "\n"
-                    else:
-                        code = "MOV EAX EBP\n"
-                        code += "ADD EAX " + str(tk.start_pos) + "\n"
-                        code += "PUSH EAX\n"
-                else:
-                    addr = _addr(area_tree, oplist[0])
-                    code = "PUSH " + addr + "\n"
-        elif "$OPN$,$tARG$" in rule:
-            # 先处理当前参数（OPN），再递归处理剩余参数
-            # 检查是否是数组名（传引用）
-            tk = area_tree.find_token(oplist[0])
-            if tk is not None and hasattr(tk, 'muti_dimension') and len(tk.muti_dimension) > 0:
-                # 数组参数：传递绝对地址
-                current_top = area_tree.find_top_father()
-                search = area_tree
-                var_top = None
-                while search is not None:
-                    if hasattr(search, "vars"):
-                        for v in search.vars:
-                            if v is tk:
-                                var_top = search.find_top_father() if hasattr(search, 'find_top_father') else search
-                                break
-                    if var_top: break
-                    search = search.father
-                is_global = (var_top is not None and var_top is not current_top)
-                if is_global:
-                    code = "PUSH " + str(tk.start_pos) + "\n"
-                elif getattr(tk, 'is_param_array', False):
-                    code = "PUSH $" + str(tk.start_pos) + "\n"
-                else:
-                    code = "MOV EAX EBP\n"
-                    code += "ADD EAX " + str(tk.start_pos) + "\n"
-                    code += "PUSH EAX\n"
-            else:
-                addr = _addr(area_tree, oplist[0])
-                code = "PUSH " + addr + "\n"
-            # 递归部分
-            if codelist:
-                code += codelist[0]
-        elif "$OP$,$tARG$" in rule:
-            # 先计算表达式参数
-            real_code = codelist[0] if codelist else ""
-            if real_code.strip() and real_code.strip() != "NOP":
-                # 可能是数组名通过 OP→FACTOR→UNARY→OPN→VAR 路径（无实际代码）
-                # 但此处 real_code 非空，说明是真正的表达式
-                code = real_code
-                code += "PUSH EAX\n"
-            else:
-                # 简单常量/变量 — 检查是否是数组名
-                tk = area_tree.find_token(oplist[0])
-                if tk is not None and hasattr(tk, 'muti_dimension') and len(tk.muti_dimension) > 0:
-                    # 数组参数：传递绝对地址
-                    current_top = area_tree.find_top_father()
-                    search = area_tree
-                    var_top = None
-                    while search is not None:
-                        if hasattr(search, "vars"):
-                            for v in search.vars:
-                                if v is tk:
-                                    var_top = search.find_top_father() if hasattr(search, 'find_top_father') else search
-                                    break
-                        if var_top: break
-                        search = search.father
-                    is_global = (var_top is not None and var_top is not current_top)
-                    if is_global:
-                        code = "PUSH " + str(tk.start_pos) + "\n"
-                    elif getattr(tk, 'is_param_array', False):
-                        code = "PUSH $" + str(tk.start_pos) + "\n"
-                    else:
-                        code = "MOV EAX EBP\n"
-                        code += "ADD EAX " + str(tk.start_pos) + "\n"
-                        code += "PUSH EAX\n"
-                else:
-                    addr = _addr(area_tree, oplist[0])
-                    code = "PUSH " + addr + "\n"
-            # 递归部分
+                code = _push_argument(area_tree, oplist[0])
             if len(codelist) > 1:
                 code += codelist[1]
         else:
-            for i in codelist:
-                code += i
-        pass
+            code = "".join(codelist)
 
     elif name == "SWITCH":
-        # switch(expr) { case ... }
-        # oplist[0] = 被比较的变量
-        # codelist: [OPN_code(空), CASELIST_code]，CASELIST在最后
-        switch_var = _addr(area_tree, oplist[0])
-        case_code = codelist[-1] if codelist else ""
-        # 替换占位符为实际变量地址
-        case_code = case_code.replace("SWITCH_VAR", switch_var)
-        code = case_code
+        expression, cases = codelist
+        if expression.strip() and expression.strip() != "NOP":
+            # Preserve the selector across case bodies that use EAX or call functions.
+            frame = area_tree.find_top_father()
+            slot = frame.current_pos
+            frame.add_current_pos(1)
+            switch_var = f"${slot}"
+            code = expression + f"ALLOC {slot}\nMOV {switch_var} EAX\n"
+        else:
+            switch_var = _addr(area_tree, oplist[0])
+        cases = cases.replace("SWITCH_VAR", switch_var)
+        code += _resolve_break_continue(cases, None, resolve_continue=False)
 
     elif name == "CASELIST":
-        if "case" in rule and "$CASELIST$" in rule:
-            # case EMPTY CONST : SENTENCE CASELIST → 链式递归
-            # codelist: [EMPTY_code, CONST_code, SENTENCE_code, CASELIST_code]
-            # 由于保留空占位符，SENTENCE和CASELIST分别在最后两个位置
-            case_val = oplist[0]
-            # 找到有效的 SENTENCE 和 CASELIST 代码
-            # SENTENCE 是倒数第二个，CASELIST 是倒数第一个
-            body_code = codelist[-2] if len(codelist) >= 2 else ""
-            rest_code = codelist[-1] if len(codelist) >= 1 else ""
-            body_lines = len([l for l in body_code.split("\n") if l.strip()])
-            rest_lines = len([l for l in rest_code.split("\n") if l.strip()])
-            has_break = "JMP BREAK_PLACEHOLDER" in body_code
-            if has_break:
-                body_code_clean = body_code.replace("JMP BREAK_PLACEHOLDER\n", "")
-                body_lines_clean = len([l for l in body_code_clean.split("\n") if l.strip()])
-                code = "EQUAL SWITCH_VAR " + case_val + "\n"
-                code += "JPIF " + str(body_lines_clean + 2) + "\n"
-                code += body_code_clean
-                code += "JMP " + str(rest_lines + 1) + "\n"
-                code += rest_code
-            else:
-                code = "EQUAL SWITCH_VAR " + case_val + "\n"
-                code += "JPIF " + str(body_lines + 1) + "\n"
-                code += body_code
-                code += rest_code
-        elif "case" in rule and "$CASELIST$" not in rule:
-            # case EMPTY CONST : SENTENCE → 最后一个 case
-            case_val = oplist[0]
-            body_code = codelist[-1] if codelist else ""
-            body_code = body_code.replace("JMP BREAK_PLACEHOLDER\n", "")
-            body_lines = len([l for l in body_code.split("\n") if l.strip()])
-            code = "EQUAL SWITCH_VAR " + case_val + "\n"
-            code += "JPIF " + str(body_lines + 1) + "\n"
-            code += body_code
-        elif "default" in rule:
-            body_code = codelist[-1] if codelist else ""
-            body_code = body_code.replace("JMP BREAK_PLACEHOLDER\n", "")
-            code = body_code
+        if rule.startswith("default"):
+            code = codelist[-1]
         else:
-            for i in codelist:
-                code += i
+            body = codelist[2]
+            following = codelist[3] if len(codelist) == 4 else ""
+            body_lines = sum(bool(line.strip()) for line in body.splitlines())
+            code = f"EQUAL SWITCH_VAR {oplist[0]}\nJPIF {body_lines + 1}\n"
+            code += body + following
 
     elif name == "RETURN":
-        if "$OP$" in rule:
+        if "$VALUE$" in rule or "$OP$" in rule:
             real_codes = [c_item for c_item in codelist if c_item.strip() and c_item.strip() != "NOP"]
             if real_codes:
                 for c_item in real_codes:
@@ -1692,10 +1255,12 @@ def Complie(name, rule, oplist, codelist, area_tree):
             else:
                 vars_list.append(i)
         t.set_as_structure(oplist[0], area_tree.clac_current_pos(), func, vars_list)
+        if area_tree.field_initializers:
+            t.field_initializer = f"{t.name}.$fields"
+            code += _function_code(t.field_initializer, "".join(area_tree.field_initializers))
         area_tree = area_tree.father
         if area_tree.find_token(t.name) is not None:
-            print(t.name, "结构体已经被定义")
-            assert(1 == 0)
+            raise ValueError(f"type {t.name!r} is already defined")
         area_tree.append_var(t)
 
     elif name == "ASM":

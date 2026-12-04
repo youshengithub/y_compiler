@@ -1,1 +1,3 @@
-# y_compiler 核心包
+"""The Y compiler and runtime."""
+
+__version__ = "0.1.309"

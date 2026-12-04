@@ -1,14 +1,194 @@
+from bisect import bisect_right
 import re
 import os
+import sys
+
+
+_QUOTED_TEXT = (
+    r'(?P<string>"(?:\\[^\r\n]|[^"\\\r\n])*")'
+    r"|'(?:\\[^\r\n]|[^'\\\r\n])*'"
+)
+_LITERALS = re.compile(_QUOTED_TEXT)
+_SOURCE_TOKENS = re.compile(
+    r'^[^\S\r\n]*#include[^\S\r\n]*<[^>\r\n]*>|'
+    + _QUOTED_TEXT
+    + r'|(?P<comment>//[^\r\n]*|/\*[\s\S]*?(?:\*/|(?P<unclosed>\Z)))',
+    re.MULTILINE,
+)
+_NON_NEWLINE = re.compile(r"[^\r\n]")
+
+_MACRO_WORDS = re.compile(_QUOTED_TEXT + r"|(?P<word>\b\w+\b)")
+_MACRO_WORD_NAME = re.compile(r"\w+")
+_MACRO_DELIMITERS = re.compile(_QUOTED_TEXT + r"|(?P<delimiter>[()[\]{},])")
+_ARGUMENT_CLOSERS = {"(": ")", "[": "]", "{": "}"}
+_ENUM_DECLARATION = re.compile(r"^[^\S\r\n]*enum\b[^{};]*\{([^}]*)\}[^\S\r\n]*;?", re.MULTILINE)
+_TYPEDEF_DECLARATION = re.compile(r"^\s*typedef\s+([^;]+?)\s+(\w+)\s*(?:;|$)")
+_CONST_DECLARATION = re.compile(r"^\s*const\s+\w+\s+(\w+)\s*=\s*")
+_STATEMENT_END = re.compile(_QUOTED_TEXT + r"|(?P<end>;)")
+
+
+def _substitute_macro_words(text, replacements):
+    return _MACRO_WORDS.sub(lambda token: replacements.get(token.group("word"), token.group()), text)
+
+
+def _code_words(text):
+    return {word for token in _MACRO_WORDS.finditer(text)
+            if (word := token.group("word")) is not None}
+
+
+def _replace_word(text, word, replacement):
+    pattern = re.compile(_QUOTED_TEXT + r"|(?P<word>\b" + re.escape(word) + r"\b)")
+    return pattern.sub(lambda token: replacement if token.lastgroup == "word" else token.group(), text)
+
+
+def _macro_arguments(line, start):
+    """Find the arguments and closing position of an invocation."""
+    closers = [")"]
+    args = []
+    for token in _MACRO_DELIMITERS.finditer(line, start):
+        delimiter = token.group("delimiter")
+        if delimiter is None:
+            continue
+        if delimiter in _ARGUMENT_CLOSERS:
+            closers.append(_ARGUMENT_CLOSERS[delimiter])
+        elif delimiter == ",":
+            if len(closers) == 1:
+                args.append(line[start:token.start()].strip())
+                start = token.end()
+        elif delimiter != closers.pop():
+            return None
+        elif not closers:
+            args.append(line[start:token.start()].strip())
+            return args, token.end()
+    return None
+
+
+def _expand_function_macro(line, name, params, body, pattern):
+    parts = []
+    start = 0
+    for call in pattern.finditer(line):
+        if call.lastgroup != "call" or call.start() < start:
+            continue
+        invocation = _macro_arguments(line, call.end())
+        if invocation is None:
+            break
+        args, end = invocation
+        arguments = {
+            param: _expand_function_macro(arg, name, params, body, pattern)
+            for param, arg in zip(params, args)
+        }
+        expanded = _substitute_macro_words(body, arguments)
+        if any(token.lastgroup == "call" for token in pattern.finditer(expanded)):
+            raise ValueError(f"recursive function macro: {name}")
+        parts.extend((line[start:call.start()], expanded))
+        start = end
+    if not parts:
+        return line
+    parts.append(line[start:])
+    return "".join(parts)
+
+
+class SourceError(ValueError):
+    """A diagnostic located in the original source or an included file."""
+
+    def __init__(self, path, line, column, detail):
+        self.path = path
+        self.line = line
+        self.column = column
+        self.detail = detail
+        location = f"{path or '<input>'}:{line}"
+        if column is not None:
+            location += f":{column}"
+        super().__init__(f"{location}: error: {detail}")
+
+
+def read_utf8_source(path):
+    try:
+        with open(path, encoding="utf-8-sig") as source:
+            return source.read()
+    except UnicodeDecodeError as error:
+        prefix = error.object[:error.start].decode("utf-8")
+        prefix = prefix.replace("\r\n", "\n").replace("\r", "\n")
+        line = prefix.count("\n") + 1
+        column = len(prefix) - prefix.rfind("\n")
+        raise SourceError(path, line, column, "invalid UTF-8") from error
+
+
+class _ConditionalDirectives:
+    """Share definitions across files while keeping each file's branches local."""
+
+    def __init__(self, source_path=None, defined=None):
+        self.active = True
+        self.continued_define = False
+        self._source_path = source_path
+        self._branches = []
+        self._defined = set() if defined is None else defined
+
+    def child(self, source_path):
+        return _ConditionalDirectives(source_path, self._defined)
+
+    def finish(self):
+        if self._branches:
+            _, opening_line, opening_column, _ = self._branches[-1]
+            raise SourceError(self._source_path, opening_line, opening_column,
+                              "conditional directive has no matching #endif")
+
+    def keep(self, stripped, line_number, column):
+        if self.continued_define:
+            self.continued_define = stripped.endswith("\\")
+            return self.active
+        if stripped.startswith(("#ifdef", "#ifndef")):
+            directive = "#ifdef" if stripped.startswith("#ifdef") else "#ifndef"
+            name = stripped[len(directive):].strip()
+            if not re.fullmatch(r"\w+", name):
+                raise SourceError(self._source_path, line_number, column,
+                                  f"{directive} expects a macro name")
+            self._branches.append((self.active, line_number, column, False))
+            self.active = self.active and (name in self._defined) == (directive == "#ifdef")
+            return False
+        if stripped in ("#else", "#endif"):
+            if not self._branches:
+                raise SourceError(self._source_path, line_number, column,
+                                  f"{stripped} has no matching #ifdef or #ifndef")
+            parent_active, opening_line, opening_column, saw_else = self._branches[-1]
+            if stripped == "#else":
+                if saw_else:
+                    raise SourceError(self._source_path, line_number, column,
+                                      "duplicate #else in conditional block")
+                self._branches[-1] = (parent_active, opening_line, opening_column, True)
+                self.active = parent_active and not self.active
+            else:
+                self._branches.pop()
+                self.active = parent_active
+            return False
+        if stripped.startswith("#define"):
+            self.continued_define = stripped.endswith("\\")
+            fields = stripped[len("#define"):].split(None, 1)
+            if self.active and fields:
+                self._defined.add(fields[0].split("(", 1)[0])
+        elif self.active and stripped.startswith("#undef"):
+            directive = "#undefine" if stripped.startswith("#undefine") else "#undef"
+            self._defined.discard(stripped[len(directive):].strip())
+        return self.active
 
 
 class Preprocesser:
     """预处理器 —— 处理 #include / #define / #ifdef / 注释 / 空格"""
 
-    def __init__(self):
+    def __init__(self, *, strict_includes=False, include_dirs=(), warning_handler=None):
+        self.strict_includes = strict_includes
+        self._include_dirs = tuple(include_dirs)
+        self._warning_handler = warning_handler
+        self._diagnostic_source = None
         # 标准库搜索路径（相对于项目根目录）
         self._lib_dirs = []
         self._included_files = set()  # 防止重复 include
+
+    def _warn(self, path, line, column, detail):
+        if self._warning_handler is not None:
+            self._warning_handler(path, line, column, detail)
+        else:
+            print(f"{path or '<input>'}:{line}:{column}: warning: {detail}", file=sys.stderr)
 
     def set_lib_dirs(self, dirs):
         """设置标准库搜索路径列表"""
@@ -17,37 +197,113 @@ class Preprocesser:
     # ─────────────────────────────────────────────
     #  注释处理
     # ─────────────────────────────────────────────
-    def process_note(self, text):
-        # 先处理多行注释 /* ... */
-        while '/*' in text:
-            start = text.find('/*')
-            end = text.find('*/', start + 2)
-            if end == -1:
-                text = text[:start]  # 未闭合则删到末尾
-            else:
-                text = text[:start] + text[end + 2:]
-        # 再处理单行注释 //
-        content = ""
-        file = text.split("\n")
-        for line in file:
-            pos = line.find("//")
-            if pos != -1:
-                content += line[0:pos] + "\n"
-            else:
-                content += line + "\n"
-        return content
+    def process_note(self, text, *, source_path=None):
+        """Blank comments while preserving quoted text and source positions."""
+        def replace(match):
+            if match.group("unclosed") is not None:
+                index = match.start()
+                line = text.count("\n", 0, index) + 1
+                column = index - text.rfind("\n", 0, index)
+                raise SourceError(source_path, line, column, "unterminated block comment")
+            comment = match.group("comment")
+            return _NON_NEWLINE.sub(" ", comment) if comment is not None else match.group(0)
+
+        return _SOURCE_TOKENS.sub(replace, text)
+
+    def plain_source_location(self, source, normalized, offset):
+        """Map a syntax position when the source changed only through removed whitespace."""
+        original = self.process_note(source)
+        position = 0
+        location = None
+        for current, char in enumerate(normalized):
+            while (position < len(original) and original[position].isspace()
+                   and original[position] != char):
+                position += 1
+            if position == len(original) or original[position] != char:
+                return None
+            if current == offset:
+                location = position
+            position += 1
+        if original[position:].strip():
+            return None
+        if offset == len(normalized):
+            location = len(original.rstrip())
+        if location is None:
+            return None
+        return source.count("\n", 0, location) + 1, location - source.rfind("\n", 0, location)
+
+    def _source_segments(self, normalized):
+        if self._diagnostic_source is None:
+            return None
+        text, origins = self._diagnostic_source
+        lines = text.split("\n")
+        segments = [self.normalize_code(line) for line in lines]
+        # Segments must recreate the parser input before using line provenance.
+        if "".join(segments) != normalized:
+            return None
+        return segments, lines, origins
+
+    def statement_locations(self, normalized, offsets):
+        resolved = self._source_segments(normalized)
+        if resolved is None:
+            return {}
+        segments, _, origins = resolved
+        candidates = iter(sorted(set(offsets)))
+        offset = next(candidates, None)
+        positions = {}
+        end = 0
+        for segment, origin in zip(segments, origins):
+            end += len(segment)
+            while offset is not None and offset < end:
+                if origin is not None:
+                    path, line, _ = origin
+                    positions[offset] = str(path), line
+                offset = next(candidates, None)
+        return positions
+
+    def source_location(self, normalized, offset):
+        """Locate a diagnostic, omitting columns altered by preprocessing."""
+        resolved = self._source_segments(normalized)
+        if resolved is None:
+            return None
+        segments, lines, origins = resolved
+        start = 0
+        for segment, original, origin in zip(segments, lines, origins):
+            end = start + len(segment)
+            if start <= offset < end or (segment and offset == end == len(normalized)):
+                if origin is None:
+                    return None
+                path, line, unchanged = origin
+                match = self.plain_source_location(original, segment, offset - start) if unchanged else None
+                return path, line, match[1] if match is not None else None
+            start = end
+        return None
+
+    def normalize_code(self, text):
+        """Apply expression rewrites only to code outside string literals."""
+        def rewrite(code):
+            return self.process_space(self.process_char_literals(code))
+
+        parts = []
+        start = 0
+        for literal in _LITERALS.finditer(text):
+            if literal.lastgroup == "string":
+                parts.extend((rewrite(text[start:literal.start()]), literal.group()))
+                start = literal.end()
+        parts.append(rewrite(text[start:]))
+        return "".join(parts)
 
     # ─────────────────────────────────────────────
     #  #include 处理（支持 <lib> 和 "path" 两种形式）
     # ─────────────────────────────────────────────
-    def _resolve_include_path(self, raw_path):
+    def _resolve_include_path(self, raw_path, source_dir=None):
         """解析 include 路径，支持 <lib> 和 "path" 格式"""
         raw_path = raw_path.strip()
 
         if raw_path.startswith('<') and raw_path.endswith('>'):
             # 标准库路径 <stdio.y> → 在 lib_dirs 中搜索
             lib_name = raw_path[1:-1]
-            for lib_dir in self._lib_dirs:
+            for lib_dir in (*self._include_dirs, *self._lib_dirs):
                 full_path = os.path.join(lib_dir, lib_name)
                 if os.path.exists(full_path):
                     return full_path
@@ -58,8 +314,16 @@ class Preprocesser:
         elif raw_path.startswith('"') and raw_path.endswith('"'):
             # 用户路径 "path/to/file.y"
             path = raw_path[1:-1]
+            if source_dir is not None:
+                relative = os.path.join(source_dir, path)
+                if os.path.isfile(relative):
+                    return relative
             if os.path.exists(path):
                 return path
+            for directory in self._include_dirs:
+                candidate = os.path.join(directory, path)
+                if os.path.isfile(candidate):
+                    return candidate
             return None
         else:
             # 兼容旧格式：#include<lib/lib.txt> 没有空格
@@ -67,17 +331,31 @@ class Preprocesser:
                 return raw_path
             return None
 
-    def process_include(self, text):
-        lines = text.split("\n")
-        code = ""
-        for line in lines:
+    def process_include(self, text, source_dir=None, *, source_path=None, _conditions=None, _origins=None):
+        lines = self.process_note(text, source_path=source_path).split("\n")
+        code = []
+        for line_number, line in enumerate(lines, 1):
             stripped = line.strip()
-            if stripped.startswith("#include"):
-                raw_path = stripped[len("#include"):]
-                file_path = self._resolve_include_path(raw_path)
+            include = stripped.startswith("#include")
+            column = len(line) - len(line.lstrip()) + 1 if stripped.startswith("#") else 1
+            if _conditions is not None:
+                directive = not _conditions.continued_define
+                include = include and directive
+                if not _conditions.keep(stripped, line_number, column):
+                    continue
+                if directive and stripped.startswith("#error") and (error := re.fullmatch(r"#error(?:\s+(.*))?", stripped)):
+                    detail = error.group(1) or "explicit #error directive"
+                    raise SourceError(source_path, line_number, column, detail)
+            if include:
+                raw_path = stripped[len("#include"):].strip()
+                file_path = self._resolve_include_path(raw_path, source_dir)
+                location = f"{source_path or '<input>'}:{line_number}:{column}"
 
                 if file_path is None:
-                    print(f"错误：文件未找到。请检查文件路径是否正确: {raw_path}")
+                    detail = f"include file not found: {raw_path}"
+                    if self.strict_includes:
+                        raise SourceError(source_path, line_number, column, detail)
+                    self._warn(source_path, line_number, column, detail)
                     continue
 
                 # 防止重复包含
@@ -87,21 +365,34 @@ class Preprocesser:
                 self._included_files.add(abs_path)
 
                 try:
-                    with open(file_path, 'r', encoding='utf-8') as f:
-                        content = f.read()
-                except (FileNotFoundError, IOError) as e:
-                    print(f"错误：无法读取文件: {file_path} ({e})")
+                    content = read_utf8_source(abs_path)
+                except SourceError as error:
+                    raise ValueError(f"{location}: include file is not UTF-8: {abs_path}\n{error}") from error
+                except OSError as error:
+                    detail = f"could not read include file {abs_path}: {error}"
+                    if self.strict_includes:
+                        raise SourceError(source_path, line_number, column, detail) from error
+                    self._warn(source_path, line_number, column, detail)
                     continue
-                code += self.process_include(content)
+                code.append(self.process_include(
+                    content, os.path.dirname(abs_path), source_path=abs_path,
+                    _conditions=None if _conditions is None else _conditions.child(abs_path),
+                    _origins=_origins,
+                ))
             else:
-                code += line + "\n"
-        return code
+                code.append(line + "\n")
+                if _origins is not None:
+                    _origins.append((source_path, line_number, True))
+        if _conditions is not None:
+            _conditions.finish()
+        return "".join(code)
 
     # ─────────────────────────────────────────────
     #  #define 处理（支持函数式宏、多行宏、#undef）
     # ─────────────────────────────────────────────
-    def process_define(self, text):
+    def process_define(self, text, *, _include_origins=None, _output_origins=None):
         simple_macros = {}  # name → replacement_text
+        ordered_macros = None
         func_macros = {}    # name → (param_list, body_template)
         lines = text.split("\n")
         code = ""
@@ -133,9 +424,11 @@ class Preprocesser:
                     parts = define_body.split(None, 1)
                     if len(parts) >= 2:
                         simple_macros[parts[0]] = parts[1]
+                        ordered_macros = None
                     elif len(parts) == 1:
                         # #define FLAG （无值，用于 #ifdef 检查）
                         simple_macros[parts[0]] = ""
+                        ordered_macros = None
 
             # ── #undef / #undefine ──
             elif stripped.startswith("#undef") or stripped.startswith("#undefine"):
@@ -144,128 +437,58 @@ class Preprocesser:
                 else:
                     name = stripped[len("#undef"):].strip()
                 simple_macros.pop(name, None)
+                ordered_macros = None
                 func_macros.pop(name, None)
 
             # ── 普通代码行：执行宏替换 ──
             else:
-                line = self._expand_macros(line, simple_macros, func_macros)
-                code += line + "\n"
+                if ordered_macros is None:
+                    ordered_macros = [
+                        (name, simple_macros[name], _MACRO_WORD_NAME.fullmatch(name) is not None)
+                        for name in sorted(simple_macros, key=len, reverse=True) if simple_macros[name]
+                    ]
+                origin = _include_origins[i] if _include_origins is not None and i < len(_include_origins) else None
+                try:
+                    expanded = self._expand_macros(line, ordered_macros, func_macros)
+                except ValueError as error:
+                    if origin is None:
+                        raise
+                    path, line_number, _ = origin
+                    raise SourceError(path, line_number, None, str(error)) from error
+                code += expanded + "\n"
+                if _output_origins is not None:
+                    _output_origins.append(self._preserve_origin(origin, line == expanded))
 
             i += 1
         return code
 
     def _expand_macros(self, line, simple_macros, func_macros):
-        """在一行代码中展开所有宏（函数式宏优先，然后简单宏）"""
-        # 展开函数式宏
         for name, (params, body) in func_macros.items():
-            pattern = re.compile(r'\b' + re.escape(name) + r'\(')
-            while True:
-                m = pattern.search(line)
-                if not m:
-                    break
-                start = m.start()
-                # 找到匹配的右括号
-                paren_depth = 1
-                pos = m.end()
-                args_start = pos
-                args = []
-                current_arg_start = pos
-                while pos < len(line) and paren_depth > 0:
-                    if line[pos] == '(':
-                        paren_depth += 1
-                    elif line[pos] == ')':
-                        paren_depth -= 1
-                        if paren_depth == 0:
-                            args.append(line[current_arg_start:pos].strip())
-                            break
-                    elif line[pos] == ',' and paren_depth == 1:
-                        args.append(line[current_arg_start:pos].strip())
-                        current_arg_start = pos + 1
-                    pos += 1
-
-                if paren_depth != 0:
-                    break  # 括号不匹配，跳过
-
-                end = pos + 1  # 右括号之后
-                # 参数替换
-                expanded = body
-                for j, param in enumerate(params):
-                    if j < len(args):
-                        expanded = re.sub(r'\b' + re.escape(param) + r'\b', args[j], expanded)
-                line = line[:start] + expanded + line[end:]
-
-        # 展开简单宏（按长度从长到短，避免短宏误替换长宏的前缀）
-        for name in sorted(simple_macros.keys(), key=len, reverse=True):
-            value = simple_macros[name]
-            if value:  # 只替换有值的宏
-                line = re.sub(r'\b' + re.escape(name) + r'\b', value, line)
-
+            pattern = re.compile(_QUOTED_TEXT + r"|(?P<call>\b" + re.escape(name) + r"\()")
+            line = _expand_function_macro(line, name, params, body, pattern)
+        words = _code_words(line) if len(simple_macros) > 1 else None
+        for name, value, whole_word in simple_macros:
+            if words is not None and whole_word and name not in words:
+                continue
+            expanded = _replace_word(line, name, value)
+            if words is not None and expanded != line:
+                # Earlier substitutions can add a later macro name or change quoting.
+                words = _code_words(expanded)
+            line = expanded
         return line
 
     # ─────────────────────────────────────────────
     #  条件编译 #ifdef / #ifndef / #else / #endif
     # ─────────────────────────────────────────────
     def process_conditional(self, text):
-        """处理条件编译指令（按顺序逐行处理）"""
-        defined_names = set()
-        lines = text.split("\n")
+        """Apply conditionals to source whose includes have already been resolved."""
+        conditions = _ConditionalDirectives()
         result = []
-        condition_stack = []  # [(active, seen_else)]
-
-        for line in lines:
-            stripped = line.strip()
-
-            # 始终跟踪 #define / #undef（即使在非活跃块中也要跟踪顶层的）
-            # 但只在活跃块中记录
-            all_active = all(c[0] for c in condition_stack) if condition_stack else True
-
-            if stripped.startswith("#ifdef"):
-                name = stripped[len("#ifdef"):].strip()
-                parent_active = all_active
-                is_defined = name in defined_names
-                condition_stack.append((parent_active and is_defined, False))
-                continue
-
-            elif stripped.startswith("#ifndef"):
-                name = stripped[len("#ifndef"):].strip()
-                parent_active = all_active
-                is_defined = name in defined_names
-                condition_stack.append((parent_active and not is_defined, False))
-                continue
-
-            elif stripped == "#else":
-                if condition_stack:
-                    active, seen_else = condition_stack[-1]
-                    parent_active = all(c[0] for c in condition_stack[:-1]) if len(condition_stack) > 1 else True
-                    condition_stack[-1] = (parent_active and not active, True)
-                continue
-
-            elif stripped == "#endif":
-                if condition_stack:
-                    condition_stack.pop()
-                continue
-
-            # 检查当前是否在活跃块中
-            all_active = all(c[0] for c in condition_stack) if condition_stack else True
-
-            if not all_active:
-                continue
-
-            # 在活跃块中跟踪 #define / #undef
-            if stripped.startswith("#define"):
-                parts = stripped[len("#define"):].strip().split(None, 1)
-                if parts:
-                    name = parts[0].split("(")[0]
-                    defined_names.add(name)
-            elif stripped.startswith("#undef") or stripped.startswith("#undefine"):
-                if stripped.startswith("#undefine"):
-                    name = stripped[len("#undefine"):].strip()
-                else:
-                    name = stripped[len("#undef"):].strip()
-                defined_names.discard(name)
-
-            result.append(line)
-
+        for number, line in enumerate(text.split("\n"), 1):
+            clean = line.lstrip()
+            if conditions.keep(clean.rstrip(), number, len(line) - len(clean) + 1):
+                result.append(line)
+        conditions.finish()
         return "\n".join(result)
 
     # ─────────────────────────────────────────────
@@ -313,18 +536,6 @@ class Preprocesser:
         # 将 && || 替换为特殊 token，避免与位运算 & | 冲突
         ans = ans.replace('&&', '~and~')
         ans = ans.replace('||', '~or~')
-        # 将 <<= >>= << >> 替换为特殊 token，避免与 <> 分组冲突
-        ans = ans.replace('<<=', '~shla~')
-        ans = ans.replace('>>=', '~shra~')
-        ans = ans.replace('<<', '~shl~')
-        ans = ans.replace('>>', '~shr~')
-        # 处理 -> 运算符
-        ans = ans.replace('->', '~arrow~')
-        # 修复指针声明：在类型关键字后的 * 前保留空格
-        import re
-        ans = re.sub(r'\b(int|double|float|void|struct|class)\*', r'\1 *', ans)
-        # 修复数组初始化：将 name[]={ 转为 name ={ (去掉空括号)
-        ans = re.sub(r'(\w+)\[\]=\{', r'\1={', ans)
         return ans
 
     # ─────────────────────────────────────────────
@@ -423,135 +634,118 @@ class Preprocesser:
     # ─────────────────────────────────────────────
     #  enum 枚举类型（预处理展开为 #define）
     # ─────────────────────────────────────────────
-    def process_enum(self, text):
-        """将 enum { A, B=5, C } 展开为一系列 #define"""
-        result = []
-        lines = text.split("\n")
-        i = 0
-        while i < len(lines):
-            line = lines[i]
-            stripped = line.strip()
-            if stripped.startswith("enum"):
-                # 收集完整的 enum 声明（可能跨多行）
-                enum_text = stripped
-                while '{' not in enum_text or '}' not in enum_text:
-                    i += 1
-                    if i < len(lines):
-                        enum_text += " " + lines[i].strip()
-                    else:
-                        break
-                # 解析 enum { A, B=5, C };
-                body_match = re.search(r'\{([^}]*)\}', enum_text)
-                if body_match:
-                    body = body_match.group(1)
-                    members = [m.strip() for m in body.split(",") if m.strip()]
-                    value = 0
-                    for member in members:
-                        if '=' in member:
-                            name, val = member.split('=', 1)
-                            name = name.strip()
-                            value = int(val.strip())
-                        else:
-                            name = member.strip()
-                        # 生成 #define
-                        result.append(f"#define {name} {value}")
-                        value += 1
-            else:
-                result.append(line)
-            i += 1
-        return "\n".join(result)
+    def process_enum(self, text, *, _origins=None):
+        """Expand enum members into definitions and preserve following code."""
+        def definitions(declaration):
+            value = 0
+            result = []
+            for member in declaration.group(1).split(","):
+                if not member.strip():
+                    continue
+                name, separator, assigned = member.partition("=")
+                if separator:
+                    value = int(assigned.strip())
+                result.append(f"#define {name.strip()} {value}\n")
+                value += 1
+            return "".join(result)
 
-    # ─────────────────────────────────────────────
-    #  typedef（预处理展开为类型别名替换）
-    # ─────────────────────────────────────────────
-    def process_typedef(self, text):
-        """处理 typedef old_type new_name; → 文本替换"""
-        typedefs = {}  # new_name → old_type
+        if _origins is None:
+            return _ENUM_DECLARATION.sub(definitions, text)
+        declarations = tuple(_ENUM_DECLARATION.finditer(text))
+        if not declarations:
+            return text
+        line_starts = [0, *(match.end() for match in re.finditer("\n", text))]
+        records = list(_origins) + [None] * (len(line_starts) - len(_origins))
+        chunks = []
+        mapped = []
+        cursor = source_line = 0
+        for declaration in declarations:
+            line = bisect_right(line_starts, declaration.start()) - 1
+            replacement = definitions(declaration)
+            unchanged = records[source_line:line]
+            if unchanged and cursor != line_starts[source_line]:
+                unchanged[0] = self._preserve_origin(unchanged[0], False)
+            mapped.extend(unchanged)
+            enum_line = self._preserve_origin(records[line], False)
+            mapped.extend([enum_line] * replacement.count("\n"))
+            chunks.extend((text[cursor:declaration.start()], replacement))
+            cursor = declaration.end()
+            source_line = bisect_right(line_starts, cursor) - 1
+        suffix = records[source_line:]
+        if suffix and cursor != line_starts[source_line]:
+            suffix[0] = self._preserve_origin(suffix[0], False)
+        mapped.extend(suffix)
+        _origins[:] = mapped
+        chunks.append(text[cursor:])
+        return "".join(chunks)
+
+    @staticmethod
+    def _preserve_origin(origin, identical):
+        if origin is None:
+            return None
+        path, line, exact = origin
+        return path, line, exact and identical
+
+    def process_typedef(self, text, *, _origins=None):
+        """Resolve declared aliases without changing quoted text."""
+        typedefs = {}
         result = []
-        for line in text.split("\n"):
-            stripped = line.strip()
-            if stripped.startswith("typedef"):
-                # typedef int size_t;
-                parts = stripped[len("typedef"):].strip().rstrip(";").rsplit(None, 1)
-                if len(parts) == 2:
-                    old_type, new_name = parts
-                    typedefs[new_name.strip()] = old_type.strip()
-                continue
-            # 对代码行做类型别名替换
-            for new_name, old_type in typedefs.items():
-                line = re.sub(r'\b' + re.escape(new_name) + r'\b', old_type, line)
+        for i, original in enumerate(text.split("\n")):
+            line = original
+            while declaration := _TYPEDEF_DECLARATION.match(line):
+                type_name, alias = declaration.groups()
+                typedefs[alias] = _substitute_macro_words(type_name.strip(), typedefs)
+                line = line[declaration.end():]
+            for alias, type_name in typedefs.items():
+                line = _replace_word(line, alias, type_name)
             result.append(line)
+            if _origins is not None and i < len(_origins):
+                _origins[i] = self._preserve_origin(_origins[i], line == original)
         return "\n".join(result)
 
-    # ─────────────────────────────────────────────
-    #  const 常量声明（预处理展开为 #define）
-    # ─────────────────────────────────────────────
-    def process_const(self, text):
-        """将 const int X = 100; 转换为 #define X 100"""
+    def process_const(self, text, *, _origins=None):
+        """Expand scalar constants while preserving the next statement."""
         result = []
-        for line in text.split("\n"):
-            stripped = line.strip()
-            # const int NAME = VALUE;
-            m = re.match(r'^const\s+\w+\s+(\w+)\s*=\s*(.+?)\s*;', stripped)
-            if m:
-                name = m.group(1)
-                value = m.group(2)
-                result.append(f"#define {name} {value}")
-            else:
-                result.append(line)
+        mapped = [] if _origins is not None else None
+        for i, original in enumerate(text.split("\n")):
+            line = original
+            origin = _origins[i] if _origins is not None and i < len(_origins) else None
+            while declaration := _CONST_DECLARATION.match(line):
+                start = declaration.end()
+                end = next((token for token in _STATEMENT_END.finditer(line, start)
+                            if token.lastgroup == "end"), None)
+                if end is None or not line[start:end.start()].strip():
+                    break
+                result.append(f"#define {declaration.group(1)} {line[start:end.start()].strip()}")
+                if mapped is not None:
+                    mapped.append(self._preserve_origin(origin, False))
+                line = line[end.end():]
+            result.append(line)
+            if mapped is not None:
+                mapped.append(self._preserve_origin(origin, line == original))
+        if mapped is not None:
+            _origins[:] = mapped
         return "\n".join(result)
 
-
-    # ─────────────────────────────────────────────
-    #  printf 格式化输出预处理
-    # ─────────────────────────────────────────────
-    def process_printf(self, text):
-        """将 printf("fmt", args...) 转为内部 __printf__ 调用格式。
-        格式：__printf__(fmt_string, arg1, arg2, ...) 
-        在编译阶段处理为 PRINTF 指令。
-        """
-        # printf 在编译层面直接支持，预处理阶段不做特殊处理
-        # 但需要处理 printf 中的转义字符
-        return text
-
-    # ─────────────────────────────────────────────
-    #  指针声明语法糖预处理
-    # ─────────────────────────────────────────────
-    def process_pointer_syntax(self, text):
-        """处理 -> 运算符：将 p->x 转为 (*p).x 
-        但实际上我们直接在 Config.txt 中支持 -> 语法，所以这里不做转换。
-        """
-        return text
-
-    # ─────────────────────────────────────────────
-    #  函数前置声明收集
-    # ─────────────────────────────────────────────
-    def process_forward_declarations(self, text):
-        """两遍编译支持：
-        第一遍扫描所有函数定义（不含函数体），收集签名。
-        将函数体挪到文件末尾前面，使得调用点之前总能找到定义。
-        """
-        import re
-        # 简单方案：将所有函数定义提取出来，放到全局代码之前
-        # 识别模式：type name(params) { ... }
-        lines = text.split('\n')
-        result = '\n'.join(lines)
-        return result
-
-    # ─────────────────────────────────────────────
-    #  主入口
-    # ─────────────────────────────────────────────
-    def process(self, text):
+    def process(self, text, source_path=None, *, track_locations=False):
         """完整预处理流水线"""
-        text = self.process_include(text)
-        text = self.process_conditional(text)   # 条件编译（#ifdef 等）
-        text = self.process_enum(text)          # enum 展开
-        text = self.process_typedef(text)       # typedef 替换
-        text = self.process_const(text)         # const → #define
-        text = self.process_define(text)        # #define 宏替换
-        text = self.process_note(text)          # 注释删除
-        text = self.process_char_literals(text) # 'A' → 65
-        text = self.process_chain_ops(text)     # a-b-c → (a-b)-c 左结合化
-        text = self.process_forward_declarations(text)  # 函数前置声明
-        text = self.process_space(text)         # 空格处理
-        return text
+        self._included_files.clear()
+        self._diagnostic_source = None
+        include_origins = [] if track_locations else None
+        source_dir = os.path.dirname(os.path.abspath(source_path)) if source_path is not None else None
+        if source_path is not None:
+            self._included_files.add(os.path.abspath(source_path))
+        included = self.process_include(
+            text, source_dir, source_path=source_path, _conditions=_ConditionalDirectives(source_path),
+            _origins=include_origins,
+        )
+        text = self.process_enum(included, _origins=include_origins)
+        text = self.process_typedef(text, _origins=include_origins)
+        text = self.process_const(text, _origins=include_origins)
+        if include_origins is not None:
+            origins = []
+            text = self.process_define(text, _include_origins=include_origins, _output_origins=origins)
+            self._diagnostic_source = text, origins
+        else:
+            text = self.process_define(text)    # #define 宏替换
+        return self.normalize_code(text)

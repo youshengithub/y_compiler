@@ -5,3 +5,6 @@ __pycache__
 *.json
 *.zip
 output/
+build/
+dist/
+*.egg-info/

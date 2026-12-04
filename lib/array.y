@@ -6,6 +6,8 @@
 #ifndef __ARRAY_Y__
 #define __ARRAY_Y__
 
+#include <memory.y>
+
 // ── array_fill: 用指定值填充数组 ──
 void array_fill(int arr[256], int n, int val){
     int i;
