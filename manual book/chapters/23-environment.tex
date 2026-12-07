@@ -17,6 +17,10 @@ yc doctor --check-native --json
 
 先看 \cmd{host} 与 \cmd{target} 是否符合预期。选择 MSVC 时查看 Windows SDK 和 x64 工具安装情况。选择 Linux 上的 GCC 时，还需准备同家族的 \cmd{g++} 给使用 C++ 的项目。工具链探针通过后，再用项目检查验证实际预处理设置和链接依赖。
 
+实测 JSON 中 \cmd{host} 与 \cmd{target} 相同，所以该机可以启动本次探针生成的程序。模式为 \cmd{compile-link-run}，两项 \cmd{ok} 分别覆盖一个 C 与一个 C++ 小程序。目标与宿主不同时，工具只能验证该目标能否编译和链接；部署后还应到目标平台启动应用。先读模式，再解释成功状态，能避免将一次交叉链接通过误写成目标系统已实测。
+
+探针只依赖构成工具链的基本部件。项目的 SQLite 包配置、C++23 头文件或绑定需要的 libclang 可能仍不可用。探针通过后，以 \cmd{yc check --native} 打开目标项目核对这层输入。探针自身失败时，先把命令缩到同一工具链的最小程序，免去同时查应用逻辑和环境安装。
+
 \section{演练一个没有工具链的诊断}
 
 用显然不存在的编译器名称进行探针实验，可以验证当前工具流程遇到该问题时的返回状态。这一步不更改本机编译器或环境变量。
@@ -47,6 +51,8 @@ yc env run --locked -- test --locked
 \source{observations/env-wheel.txt}
 
 \cmd{--python-minor} 允许团队机器使用同一大、次版本的不同稳定补丁版本。使用严格锁时不加该选项。无论 Python 锁定粒度如何，Y 的 wheel 校验值与版本仍需匹配。更新同一版本号的 wheel 后，也应更新环境锁。\cmd{yc env use --default} 可暂时回到终端默认的编译器。
+
+恢复环境时，依次检查项目的活动 Python、装在里面的 Y wheel 和供后端调用的原生工具。实测中 \cmd{stable} 指第一、二层组合的命名环境。\cmd{env run --locked} 用锁约束前两层，由它运行的 \cmd{test --locked} 另外核对项目库锁。若两个人都说自己用 Y 0.1.309，wheel 摘要仍能分辨是否安装了同一文件。第三层的版本与路径可另外在探针记录中确认。
 
 \section{诊断没有项目时的锁命令}
 

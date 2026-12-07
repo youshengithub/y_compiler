@@ -23,6 +23,8 @@ yc build native_small.y -o output/native-small.exe
 
 第四条命令的文件名按 Windows 示例写成 \cmd{.exe}。Linux 下可用 \cmd{output/native-small}，并以 \cmd{./output/native-small} 运行。若改用不同编译器，检查 \cmd{yc doctor --cc} 是否报告了预期工具。
 
+Windows 例子生成 PE 可执行文件，Linux 例子生成对应架构的 ELF。这两个文件即使来自同一份 Y 源码，也各自遵循目标系统的加载和链接约定。更可靠的识别依据是构建输出中的目标，以及目标机器和 ABI。在 CI 中保留不同目标的产物名称，防止解压时用一个版本覆盖另一个版本。
+
 \section{配置隐式入口和发布资产}
 
 应用读取随包交付的一段文本。开发目录中的资源以 fixture 路径保存，交付目录通过 \cmd{[assets]} 将它放在程序预期位置。用 \cmd{yc run --staged} 在临时的发布布局中验证。
@@ -55,6 +57,10 @@ yc test
 \source{observations/staged-release.txt}
 
 普通运行使用项目目录作为工作目录，按发布布局运行时资产才映射到 \cmd{report.txt}。把 \cmd{application.json}、可执行文件和资源一起提供给接收者。若接收者的工作目录需要独立配置，可在启动脚本、服务配置或安装文档中注明。
+
+随附清单将 \cmd{fixtures/source.txt} 放到交付目录根的 \cmd{report.txt}。程序读取的是后者，测试用的 \cmd{smoke.y} 负责另一条快速路径。因此出现 \cmd{PASS smoke} 时，还需要留意前面 \cmd{run --staged} 输出的 \cmd{ready}。后者才覆盖了本次要验收的资产映射。在 IDE 里直接启动隔离的可执行文件时，工作目录若仍指向项目源码，程序会按这个目录解释相对路径。
+
+本例的 \cmd{cache_dir} 保存可复用的构建中间资料。\cmd{release} 配置选择不同优化方式，发布目录也可以因配置不同而改变。复查异常时可用 \cmd{--no-cache} 做一次对照，并保持源文件、编译器和目标一致。缓存用来缩短构建时间。清单和锁负责说明允许使用的项目输入。要分发的是本次发布目录及其记录。
 
 \section{观察发布清单并检查路径依赖}
 
