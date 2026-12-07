@@ -1,0 +1,87 @@
+\chapter{模块、库与项目清单}\label{ch:modules}
+
+\section{从一个文件拆成模块}
+模块的公开接口由 \cmd{export} 指定。应用依赖库时可调用这些接口。模块的内部函数、C/C++ 声明和兼容头文件可以留在库内。用标准库时也采用同样的 \cmd{import} 形式。
+
+下面是一个两文件项目。在 \cmd{yproject.toml} 中登记模块路径，路径相对清单目录。应用项目也可以登记自己内部的模块。
+
+\begin{terminal}
+[project]
+name = "report"
+source = "src/main.y"
+target = "vm"
+strict_includes = true
+
+[modules]
+numbers = "lib/numbers.y"
+
+[tests.smoke]
+source = "src/main.y"
+stdout = "42\n"
+\end{terminal}
+
+\begin{terminal}
+export int twice(int value) {
+    return value * 2;
+}
+\end{terminal}
+
+将上段保存为 \cmd{lib/numbers.y}，下段保存为 \cmd{src/main.y}。
+
+\begin{terminal}
+import numbers as nums;
+import std.io as io;
+
+int main() {
+    io::println(nums::twice(21));
+    return 0;
+}
+\end{terminal}
+
+\begin{terminal}
+yc check
+yc run
+yc test
+\end{terminal}
+
+\expect{运行输出 42，冒烟用例通过。}
+
+\Verb|#include <stdio.y>| 和 \Verb|#include "local.y"| 用于包含已有 Y 源码。用 \cmd{include_dirs} 或 \cmd{-I} 设置 Y 文件搜索路径。模块通过 \cmd{export} 公开接口，内部可以继续使用文本包含。两个依赖公开了同名模块时，可用 \cmd{import "package-name"::numbers as nums;} 指明来源。
+
+\section{把代码发布为本地 Y 库}
+在应用目录执行下列命令，在旁边生成带公开模块和冒烟用例的库。
+
+\begin{terminal}
+yc init ../measure --library
+yc lib add ../measure
+yc lib tree
+yc lib why measure
+yc lib lock
+yc check --locked
+\end{terminal}
+
+\cmd{[dependencies]} 保存直接依赖，Y 在构建时读取传递依赖。将库打成 \cmd{.ylib} 后即可按包添加。包可携带模块源码、本地依赖及原生资料。
+
+\begin{terminal}
+yc lib pack --project ../measure -o measure.ylib
+yc lib add measure.ylib --update
+yc lib lock
+yc lib check
+\end{terminal}
+
+提交清单和 \cmd{y.lock.json}，接收方用 \cmd{yc lib sync --bundle measure.ylib} 恢复。来自本机路径的依赖也需要随项目提供。
+
+\section{版本选择和冲突}
+用 \cmd{1.2.0} 指定精确版本，或用 \cmd{^1.2.0} 和 \cmd{~1.2.0} 指定范围，分别允许同一主版本和 1.2 系列的兼容发布。逗号连接的条件都须满足。范围默认使用稳定版，显式写下 \cmd{>=1.2.0-rc.2, <1.2.0} 才会纳入对应 1.2.0 的预发行版。
+
+Y 一起求解同名库的直接和传递要求，选择能共存的版本并优先沿用满足条件的锁。用 \cmd{yc lib tree} 查看依赖，用 \cmd{yc lib why 库名} 查看引入路径。升级后用 \cmd{yc lib lock} 记录精确版本与内容摘要。
+
+\begin{terminal}
+[registry]
+index = "https://packages.example.org/y"
+
+[dependencies]
+measure = { version = "~1.2.0" }
+\end{terminal}
+
+将上面的地址换成团队镜像。\cmd{yc lib index} 可为已有包生成静态目录。\cmd{yc lib outdated} 列出直接依赖的更新候选，\cmd{yc lib lock --update} 重新选择允许的版本。

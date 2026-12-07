@@ -1,0 +1,19 @@
+
+[project]
+name = "metric"
+source = "src/main.y"
+entry = "launch"
+target = "vm"
+strict_includes = true
+include_dirs = ["include"]
+
+[modules]
+math_helpers = "lib/numbers.y"
+
+[profiles.ir.project]
+target = "ir"
+output = "output/metric.ir"
+
+[tests.smoke]
+source = "src/main.y"
+stdout = "42\n"

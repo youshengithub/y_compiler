@@ -1,0 +1,4 @@
+yc check main.y
+[退出状态 0]
+yc run --vm main.y
+42 42

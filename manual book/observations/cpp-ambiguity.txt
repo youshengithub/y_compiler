@@ -1,0 +1,3 @@
+ambiguous.y:3:1: error: C++ overloads for 'manual::measure::score' have the same Y par
+    ameter types; give them distinct names with 'as'
+[退出状态 1]

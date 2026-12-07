@@ -1,0 +1,5 @@
+Native target x86_64-windows
+c compile-link-run probe compiler unavailable
+cpp compile-link-run probe compiler unavailable
+C compiler 'manual-missing-cc' was not found
+[退出状态 1]

@@ -1,0 +1,7 @@
+yc check c_abs_too_large.y
+[退出状态 0]
+yc run --native c_abs_too_large.y
+y runtime: IR instruction 2: foreign argument 1 out of range for i32
+  c_abs_too_large.y:4
+  called from c_abs_too_large.y:8
+[退出状态 1]

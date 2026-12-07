@@ -1,0 +1,6 @@
+yc check --native
+[退出状态 0]
+yc run --native
+21
+error 4
+error 8

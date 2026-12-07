@@ -1,0 +1,69 @@
+\chapter{离线恢复与上游交接}\label{ch:restore-lab}
+
+交接的验收主体是一台从未构建这个项目的机器或一个干净目录。它应能从发行包、环境锁和库锁恢复开发环境，再直接运行测试。这个流程也可以按平台分成两个 CI 任务，确认同一输入在 Windows 和 Linux 上得到预期行为。
+
+\section{决定交接包应该包含什么}
+
+下方是一个离线交接目录的结构示意。项目源码与锁文件可以来自同一个提交。将需要的 wheel 和 Y 库包放在一个目录中，工具按摘要匹配内容。系统 C++ 工具链和本机系统库由对应机器提供。
+
+\begin{terminal}
+project/
+  yproject.toml
+  y.lock.json
+  y.env.lock.json
+  src/main.y
+  fixtures/
+dist/
+  y_compiler-0.1.309-py3-none-any.whl
+  multiplier.ylib
+\end{terminal}
+
+如果库锁还记录了共同依赖的独立包，离线目录也需要这些包。镜像项目可先运行 \cmd{yc lib fetch -o dist} 收集锁定包。每个交接包的版本号适合人读，实际恢复应核对内容摘要，否则同名文件无法区分不同构建。
+
+\section{从干净目录恢复两份锁}
+
+进入只包含源码与清单的新项目目录，确保没有上次构建的 \cmd{.y} 缓存。运行以下命令，先恢复，再用锁定的环境执行代码检查与测试。测得输出中的系统工具路径因机器而异，这里列出本次恢复的关键状态。
+
+\begin{terminal}
+yc sync --from-directory ../dist --check-native
+yc env run --locked -- check --native --locked
+yc env run --locked -- test --locked --junit output/junit.xml
+\end{terminal}
+
+{\small\color{ymuted}Linux 实测摘录}
+
+\source{observations/offline-clean.txt}
+
+这里 C/C++ 探针针对 Linux 主机并执行了结果确认。第三条命令输出项目用例结果，并生成测试报告。若依赖包的 SHA-256 不匹配，恢复时会拒绝该包。从团队镜像重新取得与锁一致的文件再继续。
+
+另一组跨平台检查用同一份正式 wheel，在 Windows 的 Python 3.12.4 下生成锁，再把清单、入口与两份锁交给 Linux 的 Python 3.12.3。由于选择了 \cmd{--python-minor}，在没有原有 \cmd{.y} 的目录恢复成功，C/C++ 探针及冒烟测试通过，随后原生运行输出 \cmd{Hello, Y!}。
+
+\section{恢复后的程序还要独立启动}
+
+真实交接要验证已构建的应用。按项目清单运行 \cmd{build}，再从它报告的目录启动程序。用户可复制应用目录，随后运行该平台的程序入口。下面以 Linux 上的手册冒烟应用为例。
+
+\begin{terminal}
+yc env run --locked -- build --locked -o output/release
+# 进入 build 报告的目录后
+./handbook-smoke
+\end{terminal}
+
+{\small\color{ymuted}Linux 实测摘录}
+
+\source{observations/offline-native.txt}
+
+独立运行的工作目录影响相对路径。发布资产放在清单的 \cmd{[assets]} 中，测试根据它运行。依赖本地动态库时，发布目录中应能找到需要随程序携带的库。系统库依旧由目标环境提供。
+
+\section{上游变动时的再交接步骤}
+
+先用本机更新包与版本，明确需要升级的依赖，然后更新锁。接收方依旧从干净目录恢复。下方是推荐的升级顺序，库名和确切版本应向实际镜像求证。
+
+\begin{terminal}
+yc lib outdated
+yc lib upgrade multiplier@1.3.0
+yc lib lock
+yc lib fetch -o dist
+yc doctor --check-locks
+\end{terminal}
+
+版本选择和交接恢复分为两个阶段，便于代码审查分别确认清单变化、锁文件变化和测试结果。需要回滚时应恢复上一份能对应的源码和锁，再使用它记录的发行包。不要用手工改摘要的方式让不一致文件通过。

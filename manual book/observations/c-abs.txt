@@ -1,0 +1,4 @@
+yc check --native c_abs.y
+[退出状态 0]
+yc run --native c_abs.y
+42

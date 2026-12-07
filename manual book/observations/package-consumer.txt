@@ -1,0 +1,12 @@
+yc lib pack --project ../multiplier -o ../multiplier.ylib
+<示例工作簿>\packages\multiplier.ylib
+yc lib add ../multiplier.ylib
+multiplier 1.2.0
+yc lib lock
+y.lock.json
+yc lib tree
+multiplier 1.2.0
+yc lib why multiplier
+multiplier 1.2.0
+yc run --locked
+42

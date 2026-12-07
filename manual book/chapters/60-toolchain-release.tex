@@ -1,0 +1,55 @@
+\chapter{发布编译器与编辑器工具本身}\label{ch:tools-release}
+
+应用交付发布可执行文件，工具链交付发布 Python wheel 和 VS Code 扩展。新用户用 wheel 安装编译器，编辑器使用对应 VSIX。两者的版本与来源应清楚，避免已发布扩展在没有对应工具的工作区中尝试加载。
+
+\section{从源码构建正式 wheel}
+
+在编译器源码目录，按 PEP 517 构建 Python 发行物。构建机需要项目声明的构建依赖，用户从 wheel 安装时读取相应发行文件。下方命令适于团队的发布脚本。
+
+\begin{terminal}
+python -m pip wheel --no-deps --wheel-dir dist .
+python -m pip install --no-deps dist/y_compiler-0.1.309-py3-none-any.whl
+yc --version
+\end{terminal}
+
+{\small\color{ymuted}Windows 和 Linux 安装检查的版本输出}
+
+\source{observations/wheel-version-evidence.txt}
+
+团队可以将 wheel 作为离线发行目录的一部分。锁文件以 SHA-256 区分内容，即便两个 wheel 的可见版本相同，也应在替换时更新环境锁。验证时在不同工作目录运行，避免意外从源检出导入同名 Python 模块。
+
+\section{打包编辑器扩展并校对版本}
+
+配置项目依赖的 Y 编译器后，用库中现有脚本生成 VSIX。安装分发时，将扩展与同一版编译器放在一致的下载位置。团队可在干净 VS Code 配置中确认定义跳转、补全、VM 调试和原生启动。
+
+\begin{terminal}
+python editors/vscode/package_vsix.py -o output/y-language-tools.vsix
+\end{terminal}
+
+扩展安装操作由 VS Code 的 Install from VSIX 完成。工作区安全策略、原生调试器和 C/C++ 工具安装可能各自阻挡某些功能，应记录独立的验证状态。若无法实测图形窗口，可先用语言服务或调试适配器的协议入口核对响应。
+
+\section{检查 wheel、VSIX 和应用的三个层次}
+
+安装完轮子后，从客户端目录核对 \cmd{yc --version}、源码编译、一个 VM 用例和一个实际原生启动。随后独立验收编辑器的功能。最后用这套工具生成应用发布目录，让应用在无开发工具的目标环境中运行。
+
+\begin{terminal}
+yc --version
+yc doctor --check-native
+yc init smoke-tool --native --vscode
+cd smoke-tool
+yc check
+yc test
+yc build -o output/application
+\end{terminal}
+
+{\small\color{ymuted}正式 wheel 恢复后原生用例实测}
+
+\source{observations/wheel-smoke-evidence.txt}
+
+这三层的报告可以分开保存。wheel 证明 Y CLI 能安装，VSIX 验证用户交互入口，应用目录验证下游交付。任一层失败时保留完整安装来源和实际选用的工具，缩小到相应边界。
+
+\section{将发布信息反馈到维护流程}
+
+每次发行保留用到的 Python、构建依赖、原生工具链和应用测试。测试矩阵应覆盖工具承诺的平台。若同名版本需要更新，制作新发行目录并记录确切摘要，同时提醒使用环境锁的团队同步更新。
+
+源码问题由编译器回归测试处理，应用问题由真实调用场景处理，编辑器问题由相应的交互或协议用例复验。把修复和对应证据放在同一变更，可以让下一轮回归直接利用已有的最小案例。

@@ -1,0 +1,5 @@
+y runtime: IR instruction 4: division by zero (runtime_fault.y:3)
+  #0 IR instruction 4 [quotient] (runtime_fault.y:3)
+  #1 return to IR instruction 15 [main] (runtime_fault.y:8)
+  #2 return to IR instruction 21
+[退出状态 1]

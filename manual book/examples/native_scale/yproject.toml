@@ -1,0 +1,19 @@
+[project]
+name = "native-scale"
+source = "main.y"
+target = "native"
+strict_includes = true
+
+[native]
+sources = ["scale.c", "scale.cpp"]
+cpp_standard = 20
+cache_dir = ".y/cache"
+
+[profiles.debug.native]
+debug = true
+optimization = 0
+
+[tests.smoke]
+source = "main.y"
+target = "native"
+stdout = "C/C++: 42, 2\n"

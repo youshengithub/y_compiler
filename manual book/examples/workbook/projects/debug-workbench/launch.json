@@ -1,0 +1,24 @@
+
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Debug Y in VM",
+      "type": "y",
+      "request": "launch",
+      "program": "${workspaceFolder}/main.y",
+      "cwd": "${workspaceFolder}",
+      "stopOnEntry": false,
+      "args": ["input.txt"]
+    },
+    {
+      "name": "Debug Y native",
+      "type": "y-native",
+      "request": "launch",
+      "program": "${workspaceFolder}/main.y",
+      "cwd": "${workspaceFolder}",
+      "buildProfile": "debug",
+      "windows": { "backend": "visualStudio" }
+    }
+  ]
+}

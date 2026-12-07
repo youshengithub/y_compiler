@@ -1,0 +1,68 @@
+\chapter{逐行计算文本账单的案例}\label{ch:bill-lab}
+
+这个纯 Y 工具读取包含十进制整数的小文本文件，把有效输入累加，并给出准确的坏行位置。案例串联命令行参数、UTF-8 行读取、整数解析、错误处理、测试清单与输出格式。它无需第三方原生库，适合在 VM 上修改迭代后再构建成本机程序。
+
+\section{约定输入与期望输出}
+
+一行包含一项金额。空行可跳过。坏行应以非零状态结束，并在诊断里标出行号及解析原因。案例提供一份正常样本和一份坏行样本，内容很小，可直接看出正确结果。
+
+\noindent\cmd{projects/bill/fixtures/good.txt}
+
+\source{examples/workbook/projects/bill/fixtures/good.txt}
+
+\noindent\cmd{projects/bill/fixtures/bad.txt}
+
+\source{examples/workbook/projects/bill/fixtures/bad.txt}
+
+正常样本有三项，空行不计入，零是合法一项。坏行样本的第二行无法解析。程序不应把空行和零金额混淆，也不应把坏行擅自改成零。
+
+\section{分开解析、聚合与错误定位}
+
+将从文件读取和结果累加留在一个函数中，入口只负责取得路径。循环内保留实际行号，不随是否跳过空文本而变化。解析失败时直接在当前有效作用域内写诊断，返回业务失败状态。
+
+\noindent\cmd{projects/bill/main.y}
+
+\source{examples/workbook/projects/bill/main.y}
+
+\begin{terminal}
+cd projects/bill
+yc run --vm -- fixtures/good.txt
+yc run --vm -- fixtures/bad.txt
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/bill-two-outcomes.txt}
+
+在每次循环的 \cmd{using} 退出时分别清理已读取行和修剪后的复制。错误消息使用字面量，返回时保持有效。实际金额系统通常还应明确单位、金额范围和累加溢出策略。本例关注文本读取及错误位置。
+
+\section{固定可供自动回归的样本}
+
+为同一入口记录两个测试，每个测试指定应用真正收到的参数，以及可观察的输出和状态。代码正常但期望失败的用例同样可以通过。
+
+\noindent\cmd{projects/bill/yproject.toml}
+
+\source{examples/workbook/projects/bill/yproject.toml}
+
+\begin{terminal}
+cd projects/bill
+yc test
+yc test --target both
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/bill-project-regression.txt}
+
+两种执行方式都应按同一个测试契约出现成功与可解释的失败。日志输出若要转给其他工具，可把用户诊断完全放在标准错误。当前样本保留两路观察项，便于演示如何测试各自作用。
+
+\section{发布时怎样交付程序和输入}
+
+真实使用时输入文件可以由调用者提供。发布只带程序、说明和可选的合成样本，不应附带开发机上的私人数据。若要把测试样本随应用发布，在清单用 \cmd{[assets]} 映射明确路径。
+
+\begin{terminal}
+yc build main.y --project . -o output/bill.exe
+.\output\bill.exe fixtures/good.txt
+\end{terminal}
+
+Linux 使用对应名称与执行方式。应用在什么路径查找相对输入，取决于它的当前工作目录。交付说明应示范从干净目录如何给出文件参数并解读失败状态。

@@ -1,0 +1,3 @@
+missing_type.y:8:21: error: cannot infer type arguments T for 'initial'; supply them e
+    xplicitly
+[退出状态 1]

@@ -1,0 +1,59 @@
+\chapter{对象、构造和引用}\label{ch:objects-lab}
+
+对象的状态由其字段保存，方法组织与状态有关的操作。这个实验用一个小计数器检查构造、访问权限、值复制和只读观察。程序设计时可先选择调用者需要的行为，再决定哪些字段保持私有。
+
+\section{构造顺序、公开方法和私有字段}
+
+\cmd{init} 可以接收调用者的初始值。下面的 \cmd{limit} 在字段初始值处设置默认上限，构造方法只修改当前值。调用者通过 \cmd{increase} 更新状态，并通过 \cmd{reading} 获得快照。
+
+\noindent\cmd{counter_object.y}
+
+\source{examples/workbook/counter_object.y}
+
+\begin{terminal}
+yc run --vm counter_object.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/counter-object.txt}
+
+调用方能看到经过上限规则处理后的读数。类内部可以通过 \cmd{this.value} 或直接字段名访问状态。字段声明顺序决定初始化顺序。需要依赖其他字段的表达式时，把被依赖的字段放前面。
+
+\section{按值传递与显式可写引用}
+
+下面有两条修改路径。一条接收对象的值，另一条接收显式的 \cmd{ref}。只读观察侧接收 \cmd{const ref}，可以读公开字段或调用对象的只读方法。对需要改变调用方状态的函数，调用处的 \cmd{&} 有助于提醒读者。
+
+\noindent\cmd{object_refs.y}
+
+\source{examples/workbook/object_refs.y}
+
+\begin{terminal}
+yc run --vm object_refs.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/object-refs.txt}
+
+第一次修改作用于本次调用的值副本，所以中间读数仍为 2。最后通过引用得到 22。对于包含资源句柄的对象，按值复制的语言规则本身不会创建第二份外部资源。应按接口提供的拥有与借用规则传递资源，尤其要辨认什么时候能够调用 \cmd{close()}。
+
+\section{从返回值取字段并解构定长记录}
+
+小型记录的独立值适合做查询结果。按声明顺序解构时，绑定数量与公开的结构形状一致。用 \cmd{_} 跳过不需要的项。
+
+\noindent\cmd{records.y}
+
+\source{examples/workbook/records.y}
+
+\begin{terminal}
+yc run --vm records.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/record-destructure.txt}
+
+所有解构源都是一次求值。记录的接口若需要支持字段增减，调用者使用具名字段可能更稳定。当固定位置就是协议的一部分时，解构可直接展示所取的字段。把通用组合放进独立的类或模块，还可为读者提供方法名和签名提示。
+
+练习可以把 \cmd{reading.read()} 中的修饰词 \cmd{const} 删除，再运行 \cmd{yc check object_refs.y}。观察只读接收者如何约束可调用的方法。

@@ -1,0 +1,4 @@
+yc run --project .
+42
+yc run --project . --entry alternate
+30

@@ -1,0 +1,68 @@
+\chapter{Windows/MSVC 构建、DLL 和可交付目录}\label{ch:windows-lab}
+
+Windows 的构建和运行有两个独立检查。构建时需要兼容的编译器、头文件与导入库。运行时动态加载器要看得到 DLL。两者配合能让上游库与 Y 应用在用户电脑中工作。
+
+\section{确认普通终端和开发者终端使用同一工具}
+
+先在终端查看 Y 检测结果。若已经安装 Visual Studio Build Tools 的 C++ x64 和 Windows SDK，指定 \cmd{--cc cl} 可以要求使用 MSVC。清单可以保存该选择。
+
+\begin{terminal}
+yc doctor --cc cl --check-native --json
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/windows-msvc.txt}
+
+普通终端与开发者终端可能提供不同的搜索路径。优先同时核对检测到的编译器、Windows SDK 及导入库架构。构建能完成后，再用 \cmd{yc check --native} 验证项目中的真实调用边界。
+
+\section{用 MSVC 构建简单程序并验证类型大小}
+
+这段程序查询平台上的 C \cmd{long} 有多少比特。Y 的 \cmd{int} 保留 64 位，而 C 的 \cmd{long} 由平台决定。不要从 Y 的数值类型宽度推导外部函数的原生类型。
+
+\noindent\cmd{abi_width/platform.h}
+
+\source{examples/workbook/abi_width/platform.h}
+
+\noindent\cmd{abi_width/platform.c}
+
+\source{examples/workbook/abi_width/platform.c}
+
+\noindent\cmd{abi_width/main.y}
+
+\source{examples/workbook/abi_width/main.y}
+
+\begin{terminal}
+cd abi_width
+yc run --native --cc cl --native-source platform.c main.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/msvc-long-width.txt}
+
+在 Windows x64/MSVC 上此值为 32。同一个 C 源码在同一架构的 Linux 环境可得到 64，见下一章。为头文件中原生 \cmd{long} 选择 Y 的 \cmd{long} 绑定类型，适配层可以根据目标做范围检查。
+
+\section{声明链接库和运行库的区别}
+
+以下是使用某个 Windows SDK 包的项目配置结构，实际库名和文件路径由 SDK 提供。用 ABI 限定表明确该版本供 MSVC 目标选择。
+
+\begin{terminal}
+[native.targets.x86_64-windows-msvc]
+compiler = "cl"
+include_dirs = ["vendor/include"]
+libraries = ["vendor/windows-x64/example.lib"]
+runtime_libraries = ["vendor/windows-x64/example.dll"]
+\end{terminal}
+
+导入库提供链接时需要的符号，DLL 提供程序运行时需要的实现。构建报缺少符号时，先核对导入库和链接步骤。能构建但无法启动时，应验证要随应用分发的动态库是否在发布目录及其依赖是否完整。
+
+\section{在干净的目录里验证生成的 EXE}
+
+用 \cmd{yc build} 发布带资源的应用，将生成的应用目录作为一个整体复制到一个临时位置。可先用 \cmd{yc run --staged} 验证布局。运行结果应与开发时输入一致。下面是前面的笔记工程从临时目录启动的正常输出。
+
+{\small\color{ymuted}Windows/MSVC 独立目录输出}
+
+\source{observations/windows-notes-dist.txt}
+
+不要只移动 exe，又让已有开发机环境碰巧找到遗漏的 DLL。给接收者完整的应用目录与启动路径说明。文件缺失和目标 ABI 不匹配是不同问题，应针对本次实际发布目录验证。

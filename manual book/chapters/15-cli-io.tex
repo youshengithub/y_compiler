@@ -1,0 +1,71 @@
+\chapter{命令行、标准输入和退出状态}\label{ch:cli-io-lab}
+
+命令行程序有三条不同的信息来源。参数标识工作模式和文件，标准输入承载正文，退出状态传回执行结果。将运行命令和对应输出保留在项目测试，可帮助检查交付版与开发版是否一致。
+
+\section{选项解析与两个双横线}
+
+下面练习长选项、短选项和位置参数。第一个 \cmd{--} 交给 \cmd{yc}，后面的 \cmd{--} 交给程序，用来表示后续单元都按位置参数理解。读到一个选项需要值时，用 \cmd{take_value()?}。它可以处理等号附带值或单个后续实参。
+
+\noindent\cmd{command_options.y}
+
+\source{examples/workbook/command_options.y}
+
+\begin{terminal}
+yc run --vm command_options.y -- --title=记录 -n 3 -- --input
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/command-options.txt}
+
+\cmd{options.name()} 产生借用视图。读取选项的值会改变读取器的当前状态，所以例子在调用 \cmd{take_value()} 之前完成对选项名的比较。后续的 \cmd{--input} 已在程序自己的参数终止符之后，读作一个普通路径。
+
+\section{检查缺少参数和输入格式}
+
+同一程序缺少 \cmd{-n} 的值时应以失败退出。使用非法整数也需要报告清楚的错误。下列记录实际运行了缺少值的情形，单元测试可以检查非零退出状态，并核对与问题有关的诊断片段。
+
+\begin{terminal}
+yc run --vm command_options.y -- -n
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/missing-option-value.txt}
+
+参数错误可由命令行层报告。需要友好提示时，在解析函数里把 \cmd{Result} 转成应用的使用方式说明。若工具管道只消费输出，把错误保留在标准错误，可以让调用方同时区分数据和诊断。
+
+\section{空行与标准输入结束}
+
+标准输入的行读取返回 \cmd{Result<OptionalText>}，使成功读到空行、读到 EOF 和遇到错误可分开处理。下面将一行的文本与码点数一起打印，再对行数做汇总。
+
+\noindent\cmd{standard_input.y}
+
+\source{examples/workbook/standard_input.y}
+
+\begin{terminal}
+yc run --vm standard_input.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/standard-input.txt}
+
+实验以重定向方式喂入“中文”、一个空行和“Y”，混用 CRLF 与 LF。第二项成功读到空字符串。循环直到 EOF 才结束。读取失败会返回诊断，使用 \cmd{maximum=} 可根据应用设置更小的单行字节上限。
+
+\section{整数解析与结构化错误值}
+
+\cmd{std.text.parse_int} 可从 2 至 36 的有效进制解析，\cmd{base=0} 识别输入前缀。它返回结果，因此调用处既能传播错误，也能收集错误码再继续检查。下面把最大范围内的数据与格式错误分开显示。
+
+\noindent\cmd{parse_integers.y}
+
+\source{examples/workbook/parse_integers.y}
+
+\begin{terminal}
+yc run --vm parse_integers.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/parse-integers.txt}
+
+先按接口约定确认结果状态，再读 \cmd{.value()} 或 \cmd{.error()}。示例输入已知，用输出对照具体的错误码。外部输入中的进制前缀要和字段规范一致。例如一个端口字段通常适用十进制，设备寄存器地址可能容许十六进制。

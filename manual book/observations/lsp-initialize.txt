@@ -1,0 +1,5 @@
+completionProvider=True
+signatureHelpProvider=True
+definitionProvider=True
+documentFormattingProvider=True
+inlayHintProvider=True

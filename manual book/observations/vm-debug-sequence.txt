@@ -1,0 +1,13 @@
+42
+  Break at instruction 3: ALLOC (2,) [compute] (debug_calc.y:3)
+  Break at instruction 4: MOV (Address(mode='$', base=1, offset=0, index_mode='', inde
+    x=0, index_frame=None, index_bound=0, index_scale=1, fixed=None), Address(mode='$'
+    , base=0, offset=0, index_mode='', index=0, index_frame=None, index_bound=0, index
+    _scale=1, fixed=None)) [compute]
+  debug>   before [15] = 0
+  total [16] = 0
+  Break at instruction 5: ALLOC (3,) [compute] (debug_calc.y:4)
+  debug>   total [16] = 0
+  debug>   #0 IR instruction 5 [compute] (debug_calc.y:4)
+  #1 return to IR instruction 18 [main] (debug_calc.y:9)
+  #2 return to IR instruction 26

@@ -1,0 +1,45 @@
+\chapter{搭一个可独立验证的本地库镜像}\label{ch:registry-lab}
+
+库镜像可以由静态文件服务提供。这个实验用仅绑定本机的临时服务，创建同一接口的两个版本，再让共享依赖需要一个不同的版本，以验证求解器是否会找到共存的组合。外部发布时只需要服务相同的静态目录。
+
+\section{准备带版本约束的真实包}
+
+脚本以库名、版本和源代码创建独立目录，随后通过 \cmd{yc lib pack} 和 \cmd{lib index} 发布到临时文件镜像。镜像中的核心库有 1.1.0 与 2.0.0，桥接库的较新版本要求核心 2.0.0。根项目还直接要求核心 1.x。
+
+\noindent\cmd{registry_workshop.py}
+
+\source{examples/workbook/registry_workshop.py}
+
+\begin{terminal}
+python registry_workshop.py yc ./scratch
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/registry-backtrack.txt}
+
+包版本较新的 \cmd{bridge} 1.1.0 与根项目对核心版本的要求冲突。求解回到 1.0.0，并安装核心 1.1.0。脚本所用服务只在本机实验端口监听，结束后关闭。Windows 遇到长路径限制时，把第二个参数换成一个更短的工作目录。
+
+\section{保持一次失败的升级可理解}
+
+在这个图中，若手工强制指定 \cmd{bridge} 为 1.1.0，同时留住核心 1.x 的要求，就形成无解组合。实际镜像可在升级前通过两条命令了解当前已锁版本及共享依赖的来源。
+
+\begin{terminal}
+yc lib tree
+yc lib why core
+yc lib outdated
+\end{terminal}
+
+确定升级需要放宽的是哪一个业务依赖，并在业务测试完成后才更新锁。范围放宽可能引入原生接口的主版本变化，应联合上游验证 ABI 与运行布局。若冲突来自 PATH 中不止一套工具或本地镜像指针，先确认脚本读取了同一份清单。
+
+\section{从实验镜像走向正式交接}
+
+团队镜像的目录内容可由发布任务产出。静态 HTTP 或 HTTPS 以摘要命名提供包，客户端按锁读取。用 \cmd{yc lib fetch} 将冻结版本保存到离线目录，再在干净项目验证恢复与构建。
+
+\begin{terminal}
+yc lib index catalog --bundle multiplier.ylib
+yc lib fetch -o dist --index https://packages.example.org/y
+yc lib sync --bundle-dir dist
+\end{terminal}
+
+例子中的地址应替换为团队实际维护的镜像。在 CI 保存每次发布的目录结构、包摘要与测试记录。对有保密要求的项目，把真实镜像配置和认证按团队环境提供，源码和手册中的命令用可替换的地址。

@@ -1,0 +1,5 @@
+yc test --junit output/results.xml
+PASS valid
+PASS invalid
+python ../../junit_summary.py output/results.xml
+tests=2; failures=0

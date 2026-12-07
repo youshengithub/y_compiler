@@ -1,0 +1,2 @@
+wrong_signature.y:8:12: error: function value 'callable' expects 1 arguments, got 2
+[退出状态 1]

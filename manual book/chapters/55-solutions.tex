@@ -1,0 +1,66 @@
+\chapter{练习与核对答案}\label{ch:worked-solutions}
+
+下面的练习把分散的知识组合起来。先根据需求写出能工作的版本，再与参考代码比较。每题的检测记录来自完整运行，并明确指出成功状态、边界输入或错误处理。
+
+\section{练习一：在数组中只读保留原位置}
+
+需求是统计大于阈值的样本数量，并输出它们的原始索引。原数组保持不变。用带下标的按值遍历，词汇上保留 \cmd{selected} 的意义。给测试选择一个恰好等于阈值的样本，观察应否计入。
+
+\noindent\cmd{exercise_select.y}
+
+\source{examples/workbook/exercise_select.y}
+
+\begin{terminal}
+yc run --vm exercise_select.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/exercise-selection.txt}
+
+唯一超过阈值的项位于下标 4。若业务改成包含阈值，条件应变成 \cmd{sample < threshold} 时跳过，并更新预期输出。这里用按值遍历避免给只读统计引入写回能力。
+
+\section{练习二：将输入选项映射为稳定结果}
+
+需求是处理一个十进制值，可用默认备用结果处理缺省输入。对已有但格式错误的输入则报告错误。这样可以区别用户没有给值，和用户提交了不合法的值。
+
+\noindent\cmd{exercise_config.y}
+
+\source{examples/workbook/exercise_config.y}
+
+\begin{terminal}
+yc run --vm exercise_config.y
+yc run --vm exercise_config.y -- 0
+yc run --vm exercise_config.y -- abc
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/exercise-config.txt}
+
+缺省、合法零和非法格式是三个状态。可把上面三次调用作为 \cmd{yc test} 的独立条目。若强调上游调用者能恢复错误，在错误结果里添加更具体的字段约定或应用消息。
+
+\section{练习三：比对函数签名、输出和工具链}
+
+需求是把已存在的 C 数值函数暴露给 Y，先确认头文件，再验证通过和失败路径。以第~\ref{ch:c-ffi-lab}~章的 \cmd{absolute} 绑定为基线。先检查能编译，再在目标平台运行正常值和范围超出的值。
+
+\begin{terminal}
+yc check --native c_abs.y
+yc run --native c_abs.y
+yc run --native c_abs_too_large.y
+\end{terminal}
+
+正常值输出 42，超范围测试报告参数无法表示为 \cmd{i32}。记录这个契约后，在移植时可将测试按平台恢复。若库本身还有其它业务前置条件，也要在真正调用成功或失败的路径上建立独立样本。
+
+\section{练习四：整理一个可离线交接的项目}
+
+假定上游模块和原生库已经确定。创建项目目录和清单，准备版本固定的 wheel 与库包。再用新目录恢复、测试和发布。把命令、输出、生成文件的名字和运行目录放进交接记录。
+
+\begin{terminal}
+yc sync --from-directory ../dist --check-native
+yc env run --locked -- check --locked
+yc env run --locked -- test --locked
+yc env run --locked -- build --locked
+\end{terminal}
+
+核对两份锁分别约束什么，找到一条共享依赖的路径。如果应用使用资源，在复制发布目录后执行正常入口，并验证资源缺失时报的状态。第~\ref{ch:restore-lab}~章和笔记案例提供了一组完整对照。

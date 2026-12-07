@@ -1,0 +1,4 @@
+
+MOV EAX 3
+DIV EAX 0
+EXIT 0

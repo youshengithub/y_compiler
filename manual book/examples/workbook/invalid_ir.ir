@@ -1,0 +1,4 @@
+
+MOV EAX 3
+ADD EAX
+EXIT 0

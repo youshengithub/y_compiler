@@ -1,0 +1,18 @@
+
+[project]
+name = "bill"
+source = "main.y"
+target = "vm"
+strict_includes = true
+
+[tests.valid]
+source = "main.y"
+args = ["fixtures/good.txt"]
+stdout = "items=3; total=42\n"
+
+[tests.invalid]
+source = "main.y"
+args = ["fixtures/bad.txt"]
+status = 1
+stdout = "invalid line 2\n"
+stderr = "Y error 3: 金额不是有效整数\n"

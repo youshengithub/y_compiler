@@ -1,0 +1,22 @@
+yc fmt --check style_unformatted.y
+style_unformatted.y
+[退出状态 1]
+yc fmt --write style_unformatted.y
+文件 style_unformatted.y
+int calculate(int left, int right) {
+    if (right != 0) {
+        return left + right;
+    }
+    return left;
+}
+
+int main() {
+    int value = calculate(
+        6,
+        36);
+    outnum(value);
+    out("\n");
+    return 0;
+}
+yc run --vm style_unformatted.y
+42

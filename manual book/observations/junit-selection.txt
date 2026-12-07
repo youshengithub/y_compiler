@@ -1,0 +1,7 @@
+yc test invalid --exact --junit output/invalid.xml
+PASS invalid
+文件 output/invalid.xml
+<?xml version='1.0' encoding='utf-8'?>
+<testsuite name="test-report" tests="1" failures="0" errors="0" skipped="0">
+  <testcase name="invalid" classname="test-report" />
+</testsuite>

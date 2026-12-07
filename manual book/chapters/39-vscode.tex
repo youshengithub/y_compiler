@@ -1,0 +1,52 @@
+\chapter{VS Code 的调试配置与真实停点}\label{ch:vscode-lab}
+
+调试配置把应用入口、工作目录、参数和后端联系起来。VM 会话适合观察纯 Y 逻辑，原生会话适合观察实际链接、原生库调用和按目标编译的程序。建议在相同源文件上先确认普通运行路径，然后保存一个可重复启动的调试配置。
+
+\section{同一项目保留 VM 与原生调试入口}
+
+在应用目录建立以下配置。第一项用 Y VM，第二项使用原生调试器。Windows 需要 Microsoft C/C++ 扩展和 MSVC。Linux 可以在配置中指定已经安装的 \cmd{lldb-dap}。启动时 \cmd{cwd} 应与实际资源目录相同。
+
+\noindent\cmd{projects/debug-workbench/launch.json}
+
+\source{examples/workbook/projects/debug-workbench/launch.json}
+
+将文件复制成项目的 \cmd{.vscode/launch.json}，然后替换实际入口和参数。编辑器打开项目根目录，配置指向该目录里的清单。命令行也可以用 \cmd{yc init 项目目录 --native --vscode} 生成最小配置，再按项目裁剪。
+
+\section{理解跨源码文件的停点实测记录}
+
+以下是 Windows 原生调试器的停点事件摘录。程序从主文件进入另一个文件，之后回到调用方。观察源码路径与行号随控制流变化，可以判断源码级单步是否覆盖了调用边界。
+
+{\small\color{ymuted}Windows VS Code 原生会话停点摘录}
+
+\source{observations/windows-vscode-trace.txt}
+
+日常使用时，在调用所在行停下，依序尝试进入函数、跨过语句与跳出。Windows Y 原生会话用 F11、F10 和 Shift+F11，或在命令面板调用对应的 Y 源码单步操作。若源码未保存，先保存并重启调试，使编译产物的调试元数据对应当前文件。
+
+\section{在 Y Locals 观察对象与拥有者}
+
+暂停后切换不同调用帧，再展开当前帧的数组和对象。Y Locals 对标准结果值、字节和文本可显示更易读的预览，也允许查看其组成字段。下方是调试时可复制的活动修订版最小可执行程序。
+
+\noindent\cmd{projects/debug-workbench/main.y}
+
+\source{examples/workbook/projects/debug-workbench/main.y}
+
+\noindent\cmd{projects/debug-workbench/yproject.toml}
+
+\source{examples/workbook/projects/debug-workbench/yproject.toml}
+
+\begin{terminal}
+cd projects/debug-workbench
+yc run --vm
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/debug-workbench-output.txt}
+
+在 \cmd{io::println} 前停住，可以检查 \cmd{owner}、\cmd{preview} 和搜索结果。值的可用性与当前帧和作用域有关，跨过 \cmd{using} 对象的有效范围后，借用视图不再适合读取。新功能的编辑器界面验收应单独记录实际 VS Code 安装与调试器版本。
+
+\section{排查断点没有命中}
+
+先确认这个文件由当前配置构建并运行。再把断点移到一个明确会执行的声明或调用行。原生运行时如需稳定源码位置，选择调试配置并关闭更高的优化。应用若依赖运行目录，优先验证同一条命令的正常业务输出。
+
+若语言服务可用而原生调试启动失败，应分别检查扩展、调试器、编译器和安全策略。若能进入 VM， 可以先复验纯 Y 逻辑，再通过日志重现原生调试故障。装有 Python 支持的 GDB 或 LLDB 时也可用终端的 \cmd{yc debug-native --y-frames}。

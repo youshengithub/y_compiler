@@ -1,0 +1,2 @@
+expired_error.y:9:9: error: borrowed view from 'detail' has left its owner's scope
+[退出状态 1]
