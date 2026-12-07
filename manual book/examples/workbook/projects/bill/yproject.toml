@@ -16,3 +16,27 @@ args = ["fixtures/bad.txt"]
 status = 1
 stdout = "invalid line 2\n"
 stderr = "Y error 3: 金额不是有效整数\n"
+
+[tests.upper_limit]
+source = "main.y"
+args = ["fixtures/upper-limit.txt"]
+stdout = "items=2; total=9223372036854775807\n"
+
+[tests.lower_limit]
+source = "main.y"
+args = ["fixtures/lower-limit.txt"]
+stdout = "items=2; total=-9223372036854775808\n"
+
+[tests.overflow]
+source = "main.y"
+args = ["fixtures/overflow.txt"]
+status = 1
+stdout = "overflow at line 3\n"
+stderr = "Y error 4: 累计金额超出整数范围\n"
+
+[tests.underflow]
+source = "main.y"
+args = ["fixtures/underflow.txt"]
+status = 1
+stdout = "overflow at line 2\n"
+stderr = "Y error 4: 累计金额超出整数范围\n"

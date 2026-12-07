@@ -1,8 +1,8 @@
 # Y 语言开发者手册
 
-[阅读 206 页扩写版 PDF](Y-Developer-Manual.pdf) · [LaTeX 入口](manual.tex)
+[阅读 208 页扩写版 PDF](Y-Developer-Manual.pdf) · [LaTeX 入口](manual.tex)
 
-手册包含 59 章，覆盖 Y 语言、C/C++ 接入、调试、构建、环境与库锁定，以及应用发布。随书代码在 `examples/`，运行记录在 `observations/`。扩写版补充了代码的执行过程、输出来源、错误处理路径与构建诊断。
+手册包含 59 章，覆盖 Y 语言、C/C++ 接入、调试、构建、环境与库锁定，以及应用发布。随书代码在 `examples/`，运行记录在 `observations/`。扩写版补充了代码的执行过程、输出来源、错误处理路径与构建诊断。账单案例另有整数合计的上下界及溢出测试。
 
 示例以本轮验证的 Y 0.1.309 预览版为准。部分功能依赖更新后的编译器，例如 `try/catch` 和 `yc check`。
 
