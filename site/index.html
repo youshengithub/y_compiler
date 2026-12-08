@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#101421">
+  <meta name="description" content="Y 是一门面向原生应用开发的 C 风格实验语言，提供类型推导、常用数据结构、C/C++ 接入、虚拟机和原生构建工具链。">
+  <title>Y — 更轻松地构建原生程序</title>
+  <link rel="icon" href="mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="#top" aria-label="Y 语言首页">
+      <img src="mark.svg" alt="" width="38" height="38">
+      <span>Y <small>LANGUAGE</small></span>
+    </a>
+    <nav aria-label="主导航">
+      <a href="#features">语言特点</a>
+      <a href="#architecture">工作方式</a>
+      <a href="#toolchain">开发工具</a>
+      <a href="#start">快速开始</a>
+    </nav>
+    <a class="nav-github" href="https://github.com/youshengithub/y_compiler/tree/add_struct" target="_blank" rel="noreferrer">GitHub <span aria-hidden="true">↗</span></a>
+  </header>
+
+  <main id="top">
+    <section class="hero wrap">
+      <div class="hero-copy">
+        <p class="eyebrow"><span class="pulse"></span> Y 编译器 <span class="eyebrow-divider">/</span> 0.1.309 preview</p>
+        <h1>原生开发，<br><span>少一点负担。</span></h1>
+        <p class="hero-lede">保留 C 风格的直接与可控，把类型推导、常用数据结构、C/C++ 接入和完整开发工具链放到一门更容易上手的语言里。</p>
+        <div class="hero-actions">
+          <a class="button button-primary" href="#start">开始体验 <span aria-hidden="true">→</span></a>
+          <a class="button button-quiet" href="manual.pdf">阅读 238 页手册 <span aria-hidden="true">↗</span></a>
+        </div>
+        <div class="platform-row" aria-label="支持的目标平台">
+          <span>Windows x64</span><i></i><span>Linux x64</span><i></i><span>Linux ARM64</span><i></i><span>Python VM</span>
+        </div>
+      </div>
+
+      <div class="code-window" aria-label="Y 语言代码示例">
+        <div class="window-bar"><span class="window-dots"><i></i><i></i><i></i></span><span>hello.y</span><span class="window-language">Y</span></div>
+        <div class="code-body">
+          <div class="code-note"># 简洁的循环与输出</div>
+          <pre><code><span class="kw">for</span> (<span class="type">auto</span> i <span class="kw">in</span> <span class="fn">range</span>(<span class="num">3</span>)) {
+    <span class="fn">println</span>(i);
+}</code></pre>
+          <div class="code-output"><span class="output-label">OUTPUT</span><span>0　1　2</span><span class="run-check">✓ VM</span></div>
+        </div>
+        <div class="window-foot"><span><b></b> 类型由上下文推导</span><span>同一 IR 可运行于 VM 或原生后端</span></div>
+      </div>
+    </section>
+
+    <section class="ticker wrap" aria-label="语言目标">
+      <span>FAMILIAR SYNTAX</span><b>+</b><span>LESS BOILERPLATE</span><b>+</b><span>NATIVE OUTPUT</span><b>+</b><span>ONE TOOLCHAIN</span>
+    </section>
+
+    <section class="section wrap" id="features">
+      <div class="section-heading">
+        <p class="section-kicker">THE LANGUAGE</p>
+        <h2>把日常代码写得更顺手</h2>
+        <p>Y 面向实际项目中的常见工作：组织数据、处理文本、调用现有库，再把程序交付成原生应用。</p>
+      </div>
+      <div class="feature-grid">
+        <article class="feature-card feature-blue">
+          <span class="feature-index">01 / INFERENCE</span>
+          <div class="feature-icon">a·</div>
+          <h3>少写类型样板</h3>
+          <p>用 <code>auto</code> 推导变量、参数和泛型类型，让代码保留类型检查，同时减少重复标注。</p>
+        </article>
+        <article class="feature-card feature-purple">
+          <span class="feature-index">02 / COLLECTIONS</span>
+          <div class="feature-icon">[ ]</div>
+          <h3>常用数据结构直接用</h3>
+          <p>列表、字典、集合、元组、遍历、解构和列表推导式，让数据处理更紧凑。</p>
+        </article>
+        <article class="feature-card feature-cyan">
+          <span class="feature-index">03 / NATIVE</span>
+          <div class="feature-icon">C↔Y</div>
+          <h3>接入 C/C++ 生态</h3>
+          <p>从头文件生成外部声明，为命名空间、重载和复杂接口构建绑定入口，调用已有库。</p>
+        </article>
+        <article class="feature-card feature-green">
+          <span class="feature-index">04 / ERROR HANDLING</span>
+          <div class="feature-icon">try</div>
+          <h3>错误路径也能表达清楚</h3>
+          <p>用结果类型和异常处理表达失败情况，让错误处理贴近业务逻辑。</p>
+        </article>
+      </div>
+    </section>
+
+    <section class="architecture-section" id="architecture">
+      <div class="wrap">
+        <div class="section-heading section-heading-light">
+          <p class="section-kicker">UNDER THE HOOD</p>
+          <h2>一份中间表示，两种运行方式</h2>
+          <p>源码先经过统一前端生成 Y IR。虚拟机用来快速运行和调试，原生后端把 IR 转成 C，并按需接入 C++ 绑定代码。</p>
+        </div>
+
+        <div class="flow-board" role="img" aria-label="Y 项目从源码经 yc 前端生成统一 IR，再分流到 Python VM 或原生 C/C++ 编译工具链">
+          <div class="flow-line">
+            <div class="flow-node flow-input"><span class="node-tag">01 · INPUT</span><strong>项目与源码</strong><small>.y　yproject.toml　y.lock</small></div>
+            <span class="flow-arrow" aria-hidden="true">→</span>
+            <div class="flow-node flow-cli"><span class="node-tag">02 · DRIVER</span><strong><code>yc</code> 命令行</strong><small>编译、运行、构建与检查</small></div>
+            <span class="flow-arrow" aria-hidden="true">→</span>
+            <div class="flow-node flow-front"><span class="node-tag">03 · FRONTEND</span><strong>源码前端</strong><small>解析 · 推导 · 泛型 · 重载</small></div>
+            <span class="flow-arrow" aria-hidden="true">→</span>
+            <div class="flow-node flow-ir"><span class="node-tag">04 · SHARED IR</span><strong>统一 IR</strong><small>VM 与原生后端共用</small></div>
+          </div>
+          <div class="flow-branch-label"><span></span> 从同一份 IR 选择运行方式 <span></span></div>
+          <div class="target-grid">
+            <article class="target-card vm-card">
+              <div class="target-symbol">Y<small>VM</small></div>
+              <div><span class="node-tag">REFERENCE RUNTIME</span><h3>Python 虚拟机</h3><p>Python 3.11+ 运行 IR，可断点、单步和查看局部变量。</p></div>
+              <span class="target-pill">快速验证</span>
+            </article>
+            <article class="target-card native-card">
+              <div class="target-symbol native-symbol">C<span>++</span></div>
+              <div><span class="node-tag">NATIVE BACKEND</span><h3>C 代码 + C++ 绑定入口</h3><p>Zig、GCC、Clang 或 MSVC 编译链接，生成可独立运行的程序。</p></div>
+              <span class="target-pill">原生交付</span>
+            </article>
+          </div>
+          <div class="foreign-note"><span class="foreign-mark">↗</span><span><b>C/C++ 头文件与库</b><small><code>yc bind-header</code> 与原生链接阶段接入已有生态</small></span><span class="foreign-line"></span><span class="foreign-target">绑定 · 编译 · 链接</span></div>
+        </div>
+        <p class="architecture-caption">VM 依赖 Python；编译出的原生程序运行时不需要 Python 或 Zig。</p>
+      </div>
+    </section>
+
+    <section class="section wrap" id="toolchain">
+      <div class="section-heading">
+        <p class="section-kicker">BUILT FOR PROJECTS</p>
+        <h2>不止一条编译命令</h2>
+        <p>项目、依赖、测试、编辑器和调试器使用同一套 Y 工具链，减少手工拼接步骤。</p>
+      </div>
+      <div class="tool-grid">
+        <article class="tool-card"><span class="tool-mark mark-yc">yc</span><div><h3>编译器 CLI</h3><p>编译、运行 VM、构建原生程序、导出 IR 和检查项目。</p></div></article>
+        <article class="tool-card"><span class="tool-mark mark-lib">↳</span><div><h3>项目与库管理</h3><p><code>yc lib</code> 解算传递依赖并写锁；<code>yc env</code> 管理项目环境。</p></div></article>
+        <article class="tool-card"><span class="tool-mark mark-test">✓</span><div><h3>测试与格式化</h3><p><code>yc test</code>、<code>yc doctest</code>、<code>yc fmt</code> 和覆盖率报告。</p></div></article>
+        <article class="tool-card"><span class="tool-mark mark-vscode">⌘</span><div><h3>VS Code</h3><p>LSP 提供补全与诊断；DAP 支持 VM 断点、单步和局部变量。</p></div></article>
+        <article class="tool-card"><span class="tool-mark mark-debug">⌕</span><div><h3>原生调试</h3><p>根据平台使用 GDB、LLDB 或 CDB 检查原生程序。</p></div></article>
+        <article class="tool-card"><span class="tool-mark mark-cc">C/C++</span><div><h3>现有编译工具</h3><p>Zig、GCC、Clang、MSVC；含 C++ 绑定时使用 g++、clang++ 或 cl。</p></div></article>
+      </div>
+    </section>
+
+    <section class="quickstart-section" id="start">
+      <div class="wrap quickstart-grid">
+        <div>
+          <p class="section-kicker">GET STARTED</p>
+          <h2>几条命令，开始写 Y</h2>
+          <p>需要 Python 3.11+。VM 运行只需要 Python；原生构建还需要 Zig 或目标平台的 C/C++ 工具链。</p>
+          <div class="quick-links"><a href="manual.pdf">下载开发者手册 <span>↗</span></a><a href="https://github.com/youshengithub/y_compiler/blob/add_struct/docs/TOOLCHAIN.md" target="_blank" rel="noreferrer">查看完整工具链说明 <span>↗</span></a></div>
+        </div>
+        <div class="terminal-card">
+          <div class="terminal-title"><span></span><span>快速开始 · PowerShell / Terminal</span><span class="terminal-caret">_</span></div>
+          <pre><code><i># 安装编译器</i>
+python -m pip install .
+
+<i># 运行一个 Y 程序</i>
+yc examples/usability.y --target vm
+
+<i># 构建原生程序</i>
+yc examples/usability.y --target native --cc zig</code></pre>
+          <div class="terminal-foot"><span>Python 3.11+</span><span>可选：Zig / GCC / Clang / MSVC</span></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer wrap">
+    <a class="brand footer-brand" href="#top"><img src="mark.svg" alt="" width="32" height="32"><span>Y <small>LANGUAGE</small></span></a>
+    <p>Y 是一门面向原生应用开发的实验语言。当前版本为 0.1.309 preview。</p>
+    <a class="footer-link" href="https://github.com/youshengithub/y_compiler/tree/add_struct" target="_blank" rel="noreferrer">源码仓库 <span aria-hidden="true">↗</span></a>
+  </footer>
+</body>
+</html>

@@ -82,6 +82,70 @@ Windows PowerShell 中运行 `.\output\terminal.exe`，Linux 中运行 `./output
 | 历史实验 | `src/legacy/` 保留独立的 C++ 实验 VM。 |
 | 标准库 | `lib/` 提供面向对象接口。Python VM 和原生后端共同使用 [IR ABI](docs/IR_ABI.md) 所定义的具名 `HOST` 服务。 |
 
+### Y 程序如何变成可运行程序
+
+```mermaid
+flowchart TB
+  subgraph inputs["项目输入"]
+    SOURCE["Y 源码<br/>.y"]
+    PROJECT["yproject.toml<br/>入口、目标、依赖约束"]
+    LOCK["y.lock<br/>锁定的依赖版本与摘要"]
+    FOREIGN["C/C++ 头文件与库"]
+  end
+
+  subgraph compiler["Y 编译器与运行时"]
+    CLI["yc 命令行<br/>或 python main.py<br/>Python 3.11+"]
+    FRONT["源码前端<br/>预处理、语法与语义分析、类型推导、泛型与重载"]
+    IR["统一 IR<br/>VM 与原生后端共用"]
+    VM["Python VM<br/>解释执行 IR"]
+    NATIVE["原生后端<br/>IR → C，并生成 C++ 绑定入口"]
+    BIND["yc bind-header<br/>可选：用 libclang 解析头文件"]
+    DECL["Y 外部函数与类型声明"]
+  end
+
+  subgraph target["目标平台"]
+    TOOLCHAIN["C/C++ 编译与链接<br/>Zig、GCC、Clang、MSVC<br/>需要 C++ 时使用 g++、clang++ 或 cl"]
+    APP["Windows / Linux 原生程序"]
+  end
+
+  subgraph tools["开发与交付工具"]
+    LIB["yc lib<br/>依赖求解、版本锁定、恢复"]
+    ENV["yc env / yc doctor<br/>管理环境并检查工具链"]
+    TEST["yc test / yc doctest / yc fmt"]
+    EDITOR["VS Code 扩展<br/>LSP 补全与诊断；DAP 调试"]
+    VMDEBUG["VM 调试器<br/>断点、单步、局部变量"]
+    NATIVEDEBUG["GDB / LLDB / CDB<br/>原生程序调试"]
+  end
+
+  SOURCE --> CLI
+  PROJECT --> CLI
+  LOCK --> CLI
+  PROJECT --> LIB --> LOCK
+  FOREIGN --> BIND --> DECL --> CLI
+  CLI --> FRONT --> IR
+  IR --> VM
+  IR --> NATIVE --> TOOLCHAIN --> APP
+  FOREIGN --> TOOLCHAIN
+  ENV -.-> CLI
+  ENV -.-> TOOLCHAIN
+  TEST -.-> CLI
+  EDITOR -. LSP .-> FRONT
+  EDITOR -. DAP .-> VMDEBUG
+  VMDEBUG -.-> VM
+  NATIVEDEBUG -.-> APP
+
+  classDef input fill:#EFF6FF,stroke:#2563EB,color:#172554
+  classDef compile fill:#ECFDF5,stroke:#059669,color:#052E16
+  classDef target fill:#FFF7ED,stroke:#EA580C,color:#7C2D12
+  classDef devtools fill:#F5F3FF,stroke:#7C3AED,color:#2E1065
+  class SOURCE,PROJECT,LOCK,FOREIGN input
+  class CLI,FRONT,IR,VM,NATIVE,BIND,DECL compile
+  class TOOLCHAIN,APP target
+  class LIB,ENV,TEST,EDITOR,VMDEBUG,NATIVEDEBUG devtools
+```
+
+VM 直接执行统一 IR，便于快速运行和调试。生成原生程序时，后端把 IR 转成 C，并按需加入 C++ 绑定代码，再交给目标平台的编译器和链接器；生成的程序运行时不需要 Python 或 Zig。`yc lib`、`yc env`、测试命令和编辑器扩展围绕同一项目清单工作。
+
 [远程管理工作区](docs/REMOTE_ADMIN.md) 用 Y 编写客户端和服务端，提供命令行和桌面两种入口。支持浏览共享文件、校验上传下载、查询服务状态和管理后台 CRC32 任务。
 
 ## 系统库

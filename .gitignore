@@ -8,3 +8,4 @@ output/
 build/
 dist/
 *.egg-info/
+/_site/
