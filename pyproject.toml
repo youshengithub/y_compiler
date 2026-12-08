@@ -22,7 +22,7 @@ include-package-data = false
 
 [tool.setuptools.package-data]
 ycompiler = ["examples/*.y", "examples/*.cpp", "examples/*.h", "examples/*.txt", "lib/*.y", "lib/*.txt", "lib/*.dat"]
-"ycompiler.src" = ["runtime/*.c", "runtime/*.h", "runtime/*.tcl"]
+"ycompiler.src" = ["runtime/*.c", "runtime/*.h", "runtime/*.tcl", "parse_tree_graph.css", "parse_tree_graph.js"]
 "ycompiler.src.frontend" = ["grammar.txt"]
 
 [tool.setuptools.dynamic]

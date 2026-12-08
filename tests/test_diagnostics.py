@@ -49,6 +49,9 @@ class ParseTreeCommandTests(unittest.TestCase):
             html, report = self.report(output)
             self.assertNotIn(literal, html)
             self.assertEqual(html.count("</script>"), 2)
+            self.assertIn('<canvas id="edges"', html)
+            self.assertIn('<aside id="inspector"', html)
+            self.assertNotIn("<script src=", html)
             nodes = report["nodes"]
             matches = report["matches"]
             dim = next(node for node in nodes if node["name"] == "DIM" and node["start"][1:] == [2, 1])
