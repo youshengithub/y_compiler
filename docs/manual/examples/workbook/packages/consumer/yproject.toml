@@ -1,0 +1,6 @@
+
+[project]
+name = "consumer"
+source = "main.y"
+target = "vm"
+strict_includes = true

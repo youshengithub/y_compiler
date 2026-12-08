@@ -12,6 +12,10 @@
 #define CSV_FIELD_TOO_LONG -4
 #define CSV_FIELD_MAX_BYTES 1024
 
+bool valid_csv_delimiter(int delimiter) {
+    return delimiter>0 && delimiter<128 && delimiter!=10 && delimiter!=13 && delimiter!=34;
+}
+
 class CsvReader{
     BufferedFileReader source;
     int plain_stops[256];
@@ -22,9 +26,10 @@ class CsvReader{
     int staged_length;
     int staged_row_end;
     int previous_row_end;
-    int after_comma;
+    int after_comma; // Tracks the active field delimiter.
     int at_eof;
     int failure;
+    private int separator;
 
     void reset(){
         pending=0;
@@ -37,23 +42,26 @@ class CsvReader{
     }
 
     void init(){
+        if(source.handle!=0){return;}
         source.init();
         this.reset();
     }
 
-    int open(int path[4096], int count){
+    int open(int path[], int count){
+        if(count<1 || count>len(path)){return CSV_IO_ERROR;}
         int status;status=source.open(path,count);
         if(status!=0){return status;}
         this.reset();
         int i;
         for(i=0;i<256;i++){plain_stops[i]=0;quoted_stops[i]=0;}
-        plain_stops[10]=1;plain_stops[13]=1;plain_stops[34]=1;plain_stops[44]=1;
+        separator=44;
+        plain_stops[10]=1;plain_stops[13]=1;plain_stops[34]=1;plain_stops[separator]=1;
         quoted_stops[34]=1;
         return 0;
     }
 
     // Handle the optional UTF-8 byte-order mark used by some spreadsheet exports.
-    int open_with_bom(int path[4096], int count){
+    int open_with_bom(int path[], int count){
         if(this.open(path,count)!=0){return CSV_IO_ERROR;}
         int first;first=source.peek();
         if(first==BUFFERED_FILE_ERROR){this.close();return CSV_IO_ERROR;}
@@ -65,6 +73,28 @@ class CsvReader{
         if(source.seek(0,SEEK_START)==0){return 0;}
         this.close();
         return CSV_IO_ERROR;
+    }
+
+    int open(text path,bool bom=false){
+        int count=len(path);
+        if(count==0 || count>4096){return CSV_IO_ERROR;}
+        int location[4096];
+        for(auto index,auto point in path){
+            if(point==0){return CSV_IO_ERROR;}
+            location[index]=point;
+        }
+        if(bom){return this.open_with_bom(location,count);}
+        return this.open(location,count);
+    }
+
+    int open(text path,bool bom,int delimiter){
+        if(!valid_csv_delimiter(delimiter)){return CSV_INVALID;}
+        int status=this.open(path,bom);
+        if(status!=0){return status;}
+        plain_stops[separator]=0;
+        separator=delimiter;
+        plain_stops[separator]=1;
+        return 0;
     }
 
     int close(){
@@ -84,7 +114,7 @@ class CsvReader{
             if(next_byte==BUFFERED_FILE_ERROR){return CSV_IO_ERROR;}
             if(next_byte==10){source.get();}
         }else{
-            if(delimiter!=44 && delimiter!=10 && delimiter!=BUFFERED_FILE_EOF){
+            if(delimiter!=separator && delimiter!=10 && delimiter!=BUFFERED_FILE_EOF){
                 return CSV_INVALID;
             }
         }
@@ -92,7 +122,7 @@ class CsvReader{
         if(staged_length<0){return CSV_INVALID;}
         after_comma=0;
         staged_row_end=1;
-        if(delimiter==44){after_comma=1;staged_row_end=0;}
+        if(delimiter==separator){after_comma=1;staged_row_end=0;}
         if(delimiter==BUFFERED_FILE_EOF){at_eof=1;}
         pending=1;
         return CSV_FIELD;
@@ -131,8 +161,8 @@ class CsvReader{
 
     // Return 1 per field, even when empty. A short buffer retains that field.
     // On success length[0] counts Unicode scalars and output is zero-terminated.
-    int next(int output[1025], int capacity, int length[1]){
-        if(capacity<1){return CSV_IO_ERROR;}
+    int next(int output[], int capacity, int length[]){
+        if(capacity<1 || len(length)<1){return CSV_IO_ERROR;}
         if(failure!=0){return failure;}
         if(pending==0){
             int status;status=this.stage();
@@ -141,9 +171,13 @@ class CsvReader{
                 return status;
             }
         }
-        if(capacity<=staged_length){return CSV_SHORT_BUFFER;}
-        int i;
-        for(i=0;i<staged_length;i++){output[i]=field_points[i];}
+        if(capacity<=staged_length || len(output)<=staged_length){return CSV_SHORT_BUFFER;}
+        int first=&output[0];
+        int size_cell=&length[0];
+        if(size_cell>=first && size_cell<=first+staged_length){return CSV_IO_ERROR;}
+        if(staged_length>0 && array_move(first,field_points,staged_length)!=staged_length){
+            return CSV_IO_ERROR;
+        }
         output[staged_length]=0;
         length[0]=staged_length;
         previous_row_end=staged_row_end;

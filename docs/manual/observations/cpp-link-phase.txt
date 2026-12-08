@@ -1,0 +1,7 @@
+yc check missing_symbol.y
+[退出状态 0]
+yc check --native missing_symbol.y
+y_compiler: C toolchain failed (2)
+missing_symbol.y(3): error C2039: "unavailable": 不是 "manual" 的成员
+missing_symbol.y(3): error C2065: “unavailable”: 未声明的标识符
+[退出状态 1]

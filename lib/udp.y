@@ -7,17 +7,17 @@
 #define UDP_SHORT_BUFFER -3
 
 int udp_bind(int address[46], int length, int port){
-    asm("SYS 45\n");
+    asm("HOST udp_bind\n");
     return EAX;
 }
 
 int udp_send_to(int handle, int data[256], int count, int address[46], int length, int port){
-    asm("SYS 46\n");
+    asm("HOST udp_send_to\n");
     return EAX;
 }
 
 int udp_receive_from(int handle, int data[256], int capacity, int address[46], int address_capacity, int port[1]){
-    asm("SYS 47\n");
+    asm("HOST udp_receive_from\n");
     return EAX;
 }
 

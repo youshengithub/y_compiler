@@ -1,0 +1,11 @@
+
+[library]
+name = "multiplier"
+version = "1.2.0"
+
+[modules]
+multiplier = "lib/module.y"
+
+[tests.smoke]
+source = "tests/smoke.y"
+stdout = "42\n"

@@ -5,24 +5,25 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "y-compiler"
 dynamic = ["version"]
-description = "Compile Y source and IR to x86-64 Windows and Linux programs"
+description = "Compile Y source and IR for Windows x64, Linux x64, and Linux ARM64"
 readme = "README.md"
 requires-python = ">=3.11"
 
 [project.scripts]
-yc = "ycompiler.src.cli:main"
+yc = "ycompiler.src.command:main"
 
 [project.urls]
 Repository = "https://github.com/youshengithub/y_compiler"
 
 [tool.setuptools]
-packages = ["ycompiler", "ycompiler.src"]
+packages = ["ycompiler", "ycompiler.src", "ycompiler.src.frontend", "ycompiler.src.vm"]
 package-dir = {ycompiler = "."}
 include-package-data = false
 
 [tool.setuptools.package-data]
-ycompiler = ["examples/*.y", "examples/*.txt", "lib/*.y", "lib/*.txt"]
-"ycompiler.src" = ["Config.txt", "*.c", "*.h", "*.tcl"]
+ycompiler = ["examples/*.y", "examples/*.cpp", "examples/*.h", "examples/*.txt", "lib/*.y", "lib/*.txt", "lib/*.dat"]
+"ycompiler.src" = ["runtime/*.c", "runtime/*.h", "runtime/*.tcl"]
+"ycompiler.src.frontend" = ["grammar.txt"]
 
 [tool.setuptools.dynamic]
 version = {attr = "ycompiler.src.__version__"}

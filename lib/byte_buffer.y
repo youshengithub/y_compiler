@@ -2,19 +2,21 @@
 #define __BYTE_BUFFER_Y__
 
 #define BYTE_BUFFER_MAX_BYTES 268435456
+#define BYTE_BUFFER_COPY 14
+#define BYTE_BUFFER_CLAIM 15
 
 int byte_buffer_call(int operation,int handle,int offset,int address,int count){
-    asm("SYS 118\n");
+    asm("HOST byte_buffer_call\n");
     return EAX;
 }
 
 int byte_buffer_file_call(int operation,int handle,int file,int offset,int count){
-    asm("SYS 120\n");
+    asm("HOST byte_buffer_file_call\n");
     return EAX;
 }
 
 int byte_buffer_socket_call(int operation,int handle,int socket,int option,int count){
-    asm("SYS 121\n");
+    asm("HOST byte_buffer_socket_call\n");
     return EAX;
 }
 
@@ -33,7 +35,7 @@ class ByteBuffer{
         return 0;
     }
 
-    int size(){
+    int size() const {
         return byte_buffer_call(3,handle,0,0,0);
     }
 
@@ -55,6 +57,10 @@ class ByteBuffer{
 
     int crc32(int offset,int count){
         return byte_buffer_call(8,handle,offset,0,count);
+    }
+
+    int update_crc32(int state,int offset,int count){
+        return byte_buffer_call(10,handle,offset,state,count);
     }
 
     int append_buffer(int source,int offset,int count){

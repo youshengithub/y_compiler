@@ -13,47 +13,47 @@
 #define SEEK_END 2
 
 int file_open(int path[256], int length, int mode){
-    asm("SYS 1\n");
+    asm("HOST file_open\n");
     return EAX;
 }
 
 int file_read(int handle, int data[256], int count){
-    asm("SYS 2\n");
+    asm("HOST file_read\n");
     return EAX;
 }
 
 int file_write(int handle, int data[256], int count){
-    asm("SYS 3\n");
+    asm("HOST file_write\n");
     return EAX;
 }
 
 int file_close(int handle){
-    asm("SYS 4\n");
+    asm("HOST file_close\n");
     return EAX;
 }
 
 int file_flush(int handle){
-    asm("SYS 5\n");
+    asm("HOST file_flush\n");
     return EAX;
 }
 
 int file_sync(int handle){
-    asm("SYS 111\n");
+    asm("HOST file_sync\n");
     return EAX;
 }
 
 int file_seek(int handle, int offset, int origin){
-    asm("SYS 6\n");
+    asm("HOST file_seek\n");
     return EAX;
 }
 
 int file_write_text(int handle, int points[256], int count){
-    asm("SYS 7\n");
+    asm("HOST file_write_text\n");
     return EAX;
 }
 
 int file_read_char(int handle){
-    asm("SYS 8\n");
+    asm("HOST file_read_char\n");
     return EAX;
 }
 
@@ -63,27 +63,27 @@ int file_read_char(int handle){
 #define PATH_OTHER 3
 
 int file_path_kind(int path[256], int length){
-    asm("SYS 9\n");
+    asm("HOST file_path_kind\n");
     return EAX;
 }
 
 int file_read_line(int handle, int text[256], int capacity, int size[1]){
-    asm("SYS 10\n");
+    asm("HOST file_read_line\n");
     return EAX;
 }
 
 int file_remove_path(int path[4096], int length){
-    asm("SYS 29\n");
+    asm("HOST file_remove_path\n");
     return EAX;
 }
 
 int file_replace_path(int source[4096], int source_length, int destination[4096], int destination_length){
-    asm("SYS 30\n");
+    asm("HOST file_replace_path\n");
     return EAX;
 }
 
 int file_info(int path[4096], int length, int result[3]){
-    asm("SYS 31\n");
+    asm("HOST file_info\n");
     return EAX;
 }
 
@@ -196,27 +196,27 @@ class File{
 };
 
 int directory_open(int path[256], int length){
-    asm("SYS 11\n");
+    asm("HOST directory_open\n");
     return EAX;
 }
 
 int directory_read(int handle, int name[256], int capacity, int kind[1]){
-    asm("SYS 12\n");
+    asm("HOST directory_read\n");
     return EAX;
 }
 
 int directory_close(int handle){
-    asm("SYS 13\n");
+    asm("HOST directory_close\n");
     return EAX;
 }
 
 int directory_create(int path[256], int length){
-    asm("SYS 14\n");
+    asm("HOST directory_create\n");
     return EAX;
 }
 
 int directory_remove(int path[256], int length){
-    asm("SYS 15\n");
+    asm("HOST directory_remove\n");
     return EAX;
 }
 

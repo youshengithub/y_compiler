@@ -1,6 +1,8 @@
 #ifndef __BASE64_Y__
 #define __BASE64_Y__
 
+#include <memory.y>
+
 #define BASE64_INVALID -1
 #define BASE64_SHORT -2
 
@@ -13,25 +15,12 @@ int base64_index(int point){
     return -1;
 }
 
-int base64_range(int start, int length){
-    if(length<0 || length>100000 || start<0 || start>100000-length){return 0;}
-    return 1;
-}
-
-int base64_overlap(int source, int count, int output, int size){
-    if(source==output || count==0 || size==0){return 0;}
-    if(source<output+size && output<source+count){return 1;}
-    return 0;
-}
-
 // Output is zero-terminated. Exact in-place encoding is supported.
-int base64_encode(int data[1024], int count, int text[1369], int capacity){
-    int source;int output;
-    source=&data[0];output=&text[0];
-    if(base64_range(source,count)==0 || base64_range(output,capacity)==0){return BASE64_INVALID;}
+int base64_encode(const int data[], int count, int text[], int capacity){
+    if(count<0 || count>len(data) || capacity<0 || capacity>len(text)){return BASE64_INVALID;}
     int size;size=((count+2)/3)*4;
     if(capacity<=size){return BASE64_SHORT;}
-    if(base64_overlap(source,count,output,size+1)!=0){return BASE64_INVALID;}
+    if(array_partially_overlaps(data[:count],text[:size+1])!=0){return BASE64_INVALID;}
     int i;
     for(i=0;i<count;i++){if(data[i]<0 || data[i]>255){return BASE64_INVALID;}}
     int alphabet[65]="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -53,11 +42,8 @@ int base64_encode(int data[1024], int count, int text[1369], int capacity){
 }
 
 // Strict padded standard alphabet. Input and output may have the same base.
-int base64_decode(int text[1368], int count, int data[1024], int capacity){
-    int source;int output;
-    source=&text[0];output=&data[0];
-    if(base64_range(source,count)==0 || base64_range(output,capacity)==0 ||
-       count%4!=0){return BASE64_INVALID;}
+int base64_decode(const int text[], int count, int data[], int capacity){
+    if(count<0 || count>len(text) || capacity<0 || capacity>len(data) || count%4!=0){return BASE64_INVALID;}
     if(count==0){return 0;}
     int pad;pad=0;
     if(text[count-1]==61){
@@ -70,7 +56,7 @@ int base64_decode(int text[1368], int count, int data[1024], int capacity){
     if(pad==2 && base64_index(text[count-3])%16!=0){return BASE64_INVALID;}
     int size;size=(count/4)*3-pad;
     if(capacity<size){return BASE64_SHORT;}
-    if(base64_overlap(source,count,output,size)!=0){return BASE64_INVALID;}
+    if(array_partially_overlaps(text[:count],data[:size])!=0){return BASE64_INVALID;}
 
     int left;int middle;int right;int last;int at;
     for(i=0;i<count;i+=4){

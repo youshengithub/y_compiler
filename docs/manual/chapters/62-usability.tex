@@ -1,0 +1,40 @@
+\chapter{简明语法与应用标准库}\label{ch:usability}
+
+\section{固定绑定、流程检查和复制}
+
+用 \cmd{let} 声明只初始化一次的变量。编译器从右侧推导类型，像示例中的标题会得到 \cmd{text}。给绑定重新赋值，或通过可写视图更改绑定的数组，都会在编译时得到提示。需要在后续更新的变量可以用 \cmd{auto} 或显式类型声明。用 \cmd{left,right=right,left;} 交换两个值时，右侧表达式从左到右各计算一次，再将结果写到左侧。
+
+\cmd{guard} 适合把失败条件放在函数开头。它的 \cmd{else} 分支必须通过 \cmd{return}、\cmd{break} 或 \cmd{continue} 离开相应的执行路径。\cmd{guard let} 对 Option 求值一次，成功后把其中的值绑定到当前作用域。编译器会检查失败分支的所有路径，使得后续代码可以直接使用绑定。
+
+数据类的 \cmd{copy} 返回同一类型的新值，命名参数指定要替换的字段。示例给副本改了分数，原值仍打印八。未指定的文本使用原字段的文本视图，借用的文本必须在副本读取时仍然有效。需要把失败结果交给调用者时使用 \cmd{?}。调用返回 \cmd{Result}、\cmd{Status} 或标记 \cmd{must_use} 的函数后，如果直接丢弃结果，编译器会给出警告。明确选择忽略一个调用的值时，可以用 \cmd{discard}。
+
+\source{examples/workbook/usability.y}
+% yc-doctest: examples/workbook/usability.y => observations/usability.txt
+
+\noindent{\small\color{ymuted}示例标准输出}\par
+\source{observations/usability.txt}
+
+\section{从数组取参数、分块和滑窗}
+
+函数最后一个形参可以写为 \cmd{int... values}。函数内的 \cmd{values} 是只读切片，调用可以写 \cmd{total(3,5,7)}，也可以把现有数组写成 \cmd{total(...values)}。参数为空时切片长度为零。可变参数部分完全由一个展开项或一组位置参数组成。
+
+\cmd{chunks} 把输入切片按宽度依次分块，最后一块可以较短。\cmd{windows} 每次向前滑动一个位置，返回完整窗口。例如长度五、宽度三的数组能得到三个窗口。循环中的分块和窗口是原数组的视图。可写原数组的元素更改会出现在后续视图中。
+
+\section{公开接口、嵌入资源与文档}
+
+应用可以通过 \cmd{export use impl::twice as double_value;} 转导出导入模块的公开函数，也可以转导出公开类型。调用文件通过 \cmd{use extension api::double_value;} 引入扩展方法后，函数的第一项参数由方法接收者提供。已有同名方法优先参与解析。
+
+构建时可以用 \texttt{\#embed} 和 \texttt{\#embed\_text} 读取当前源文件目录内的资源，两者分别得到字节切片和文本。每个资源的上限为 1 MiB。构建产物包含资源内容。\cmd{yc doc --project .} 为公开声明生成可以离线搜索的 HTML，把声明前紧邻的三斜线注释和代码示例一起呈现。
+
+\section{常用数值与系统接口}
+
+\begin{itemize}
+\item \cmd{std.random} 提供固定种子的随机序列、抽样和洗牌。相同种子和调用顺序会产生相同结果。
+\item \cmd{std.decimal} 采用有符号整数系数和显式小数位数。\cmd{quantize} 按指定规则舍入，默认在正中时保留偶数。系数溢出和除零会返回错误。
+\item \cmd{std.bigint} 在动态存储中保存任意精度整数。解析、格式化及四则运算通过编译器已有的所有权和借用规则管理，大整数对象和运算结果适合用 \cmd{using auto} 接管。
+\item \cmd{std.binary} 用 \cmd{<} 或 \cmd{>} 开头的紧凑格式指定端序和整数字段，提供 \cmd{pack} 与 \cmd{unpack}。宽度和值域不匹配时返回错误。
+\item \cmd{std.zoneinfo} 按 IANA 名称和 UTC 毫秒获取本地日期、偏移及 DST 状态。随库时区表基于 IANA 2026f，覆盖 1900 至 2100 年的 UTC 时刻。
+\item \cmd{std.process} 接收参数数组，返回退出状态、超时标记和两路输出。可以按自己的编码解读输出字节。
+\item \cmd{std.http} 提供 GET 和 POST、状态码以及分块读取。用 \cmd{using auto} 管理响应，用可写字节切片接收每次读取的数据。
+\item \cmd{std.task} 提供类型化通道、任务组和协作取消。显式等待可报告任务错误，任务组退出声明作用域时会收集仍在运行的任务。
+\end{itemize}

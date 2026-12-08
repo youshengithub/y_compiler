@@ -1,0 +1,82 @@
+\chapter{环境、测试、交付与 CI}\label{ch:delivery}
+
+\section{锁住编译器与库依赖}
+项目环境和库各有一个锁。\cmd{y.env.lock.json} 记录 Y 的版本、选定 Python 的版本与编译器 wheel 摘要。\cmd{y.lock.json} 记录依赖图中的库版本和内容摘要。目标系统的 C/C++ 工具、系统头文件和动态库由构建环境提供，可用清单和 CI 设置统一它们。
+
+有本地发行 wheel 时，以下命令建立命名环境。示例中的 wheel 路径、环境名和 Python 版本可换成团队实际使用的值。需要同一 Python 次版本内的稳定补丁互通时，用 \cmd{--python-minor} 创建环境锁。团队要求补丁精确一致时，直接执行 \cmd{yc env lock}。
+
+\begin{terminal}
+yc env create stable --wheel dist/y_compiler-0.1.309-py3-none-any.whl
+yc env use stable
+yc env current
+yc env lock --python-minor
+yc lib lock
+\end{terminal}
+
+接收方从干净目录恢复源码与锁，准备匹配的 wheel 和 \cmd{.ylib}。下列命令从同一个离线发行目录恢复项目，再用锁定的 Y 检查工具链、源码与测试。\cmd{--from-directory} 会按摘要匹配文件。
+
+\begin{terminal}
+yc sync --from-directory dist --check-native
+yc env run --locked -- check --locked
+yc env run --locked -- test --locked
+\end{terminal}
+
+在本机切换版本用 \cmd{yc env list} 和 \cmd{yc env use <name>}。用 \cmd{yc env use --default} 返回当前命令行默认的编译器。重新构建了同版本的 wheel 时，重新创建项目环境并更新锁，使具体文件摘要与团队共享的发行物一致。
+
+\section{写最小回归测试}
+下面的清单条目把案例源码、程序参数和精确的标准输出放在一起。程序每次运行返回相同状态和输出时，就可以自动核对这条路径。
+
+\begin{terminal}
+[tests.smoke]
+source = "src/main.y"
+args = ["--sample", "notes.txt"]
+stdout = "3\n"
+\end{terminal}
+
+\cmd{yc test} 运行项目清单里的用例。用 \cmd{yc test --target both} 对可在 VM 和本机两种模式运行的案例核对一致性。若案例涉及原生外部库，把它标为原生目标。测试文件常与发布入口分开，以便精确地校验错误和边界输入。
+
+\begin{terminal}
+yc fmt --check .
+yc check
+yc test --watch
+yc test --junit output/junit.xml
+\end{terminal}
+
+\cmd{--watch} 用于本地连续运行测试。CI 用 \cmd{--junit} 输出测试结果供平台展示。\cmd{yc fmt --write} 可格式化文件或目录，\cmd{yc fmt --check} 只检查。目录扫描会跳过生成目录和隐藏目录。
+
+\section{调试与发布配置}
+把共用值放在基本清单，把开发调试配置和发布选项放在命名配置。例如以下 \cmd{debug} 配置关闭优化以便逐行调试，\cmd{release} 配置使用体积优化。
+
+\begin{terminal}
+[profiles.debug.native]
+debug = true
+optimization = 0
+
+[profiles.release.native]
+optimization = "s"
+\end{terminal}
+
+用 \cmd{yc run --build-profile debug --native} 调试前复现，用 \cmd{yc build --build-profile release} 构建发布应用。原生项目会持久化可复用缓存。\cmd{--no-cache} 可单次检查全量重建。更换工具链、预处理后的 C/C++ 输入或关键编译选项会产生不同缓存项。
+
+\section{向别人交付一个应用目录}
+在 \cmd{yproject.toml} 声明发布时需要的只读资源。键为应用目录内的相对路径，值为源文件位置。
+
+\begin{terminal}
+[assets]
+"notes.txt" = "fixtures/notes.txt"
+\end{terminal}
+
+\cmd{yc build --locked -o output/dist} 输出平台对应的应用目录，并把自身声明的运行时库、资源和 \cmd{application.json} 一起组织好。\cmd{yc run --staged} 可在临时的同结构目录运行。交付时复制整个应用目录，再在空目录或另一台同平台机器上按正常入口运行，核对动态库、资源和程序状态。例如 Windows 将需要的 DLL 与 EXE 一起提供，Linux 保留程序的执行权限和库搜索路径。系统提供的共享库仍应在目标环境中按照应用声明安装。
+
+\section{在 CI 中复用本地命令}
+矩阵至少选择应用需要支持的两个原生目标。每个任务安装匹配的 Python 与系统工具链，从锁恢复到新目录，检查格式与源码，再运行测试并发布原生包。只有使用已经设置两份锁的项目，下面的带锁命令才能完整通过。
+
+\begin{terminal}
+yc sync --from-directory dist --check-native
+yc env run --locked -- fmt --check .
+yc env run --locked -- check --native --locked
+yc env run --locked -- test --locked --junit output/junit.xml
+yc env run --locked -- build --locked -o output/dist
+\end{terminal}
+
+为 CI 保留 JUnit 报告、\cmd{application.json} 和发布目录。以发布目录为单位启动一次最小程序路径，再测一个缺少输入的失败路径。这样，现场问题可以沿着相同的源码、依赖、目标工具链和验证用例复现。

@@ -1,0 +1,75 @@
+\chapter{精确处理错误路径}\label{ch:error-lab}
+
+错误路径与成功路径都属于应用的设计。这里把异常捕获、清理顺序、错误消息借用和运行时故障放在不同的短程序中。这类小程序可直接留作编译器升级后的验收样本。
+
+\section{捕获前执行当前块登记的清理}
+
+程序在 \cmd{try} 内登记两个清理动作，再让 \cmd{Result} 的失败被 \cmd{?} 传播。预期先按逆序释放，再读取错误字段。顺序与文件写入失败后的暂存资源清理尤其有关。
+
+\noindent\cmd{try_cleanup.y}
+
+\source{examples/workbook/try_cleanup.y}
+
+\begin{terminal}
+yc run --vm try_cleanup.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/try-cleanup.txt}
+
+清理动作先于处理块。拥有资源的 \cmd{using} 也在离开作用域时关闭。若捕获处理中继续用 \cmd{?} 传播另一个错误，可让外层 \cmd{try} 接手。内层错误与外层失败原因仍可分别记录。
+
+\section{保留错误消息的拥有者}
+
+当错误消息取自动态构造的字符串，保证拥有者在处理时有效。下面的拥有者在 \cmd{try} 外部创建，错误只借用其内容。处理完成并退出整个函数后，拥有者才按作用域被关闭。
+
+\noindent\cmd{borrowed_error.y}
+
+\source{examples/workbook/borrowed_error.y}
+
+\begin{terminal}
+yc run --vm borrowed_error.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/borrowed-error.txt}
+
+同类设计适用于文件名、动态 SQL 标签或远程服务返回的文本。保留已有拥有者或生成独立副本，两者都需要在函数接口中表达清楚。保存错误收集列表时，不要无意把短期视图留到它的拥有者关闭之后。
+
+\section{借用离开作用域的文本会报什么}
+
+下例把同样的拥有者放到了 \cmd{try} 内部。失败进入处理块之前会关闭它，因此传播后的错误消息无法继续有效。用 \cmd{yc check} 验证借用规则的诊断。
+
+\noindent\cmd{expired_error.y}
+
+\source{examples/workbook/expired_error.y}
+
+\begin{terminal}
+yc check expired_error.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/expired-error.txt}
+
+从调用的所属作用域和诊断位置一起判断问题。可以把拥有者抬到捕获范围之外，或在错误生成点使用稳定的字面量。动态诊断记录中的文本视图也要遵循同样的生命周期。
+
+\section{运行时故障保留独立诊断}
+
+下面用变量制造整数除零，以验证运行时如何定位这类故障。直接读控制台返回的标准错误与退出状态，并保留产生错误的原始 Y 行号。
+
+\noindent\cmd{runtime_fault.y}
+
+\source{examples/workbook/runtime_fault.y}
+
+\begin{terminal}
+yc runtime_fault.y --backtrace-on-error
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/runtime-fault.txt}
+
+程序报告实际出错指令及源码调用位置。预料到分母可能为零时，可在除法之前返回 \cmd{Result} 错误，让调用方按业务约定处理。对已经发生的运行时故障，源码行和调用栈是定位入口。

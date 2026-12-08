@@ -1,0 +1,61 @@
+\chapter{维护者读懂源码前端与源码地图}\label{ch:compiler-lab}
+
+工具链的源文件职责可帮助开发者选择合适的修复点。前端的语法规则、预处理、符号与类型判断、指令生成，以及后端优化分别回答不同问题。此章通过一段可复现的源码、错误行号和生成产物解释它们的上下游。
+
+\section{语法规则如何进入编译器}
+
+当前语法规则在 \cmd{src/frontend/grammar.txt}。前端先处理宏与包含，再按可选语法式组织由 token 和语句组成的树。语句和类型信息进入语义检查，与模块、重载和泛型结合后再生成 Y 指令。可以在本地读下面这些规则入口的实际写法。
+
+\begin{terminal}
+TRY_RESULT:$<RESULT_ACCESS|CALL|ARRIDX|VAR>$?:NO_START#
+TRY_CATCH:try$AREA$catch($TYPE$$EMPTY$$TOKEN$)$AREA$:NO_START#
+NAMESPACE:namespace$EMPTY$$TOKEN$$AREA$:NO_START#
+\end{terminal}
+
+规则文件表达允许的输入形状，语义处理仍检查 \cmd{?} 所在的返回类型、处理器作用域与错误类型。实践中同一语法可以在不同上下文通过或被拒绝，所以新增语法配套的测试应涵盖成功和失败。
+
+\section{错误来自包含文件，但位置属于原文件}
+
+准备一个主文件和一个包含文件，后一处故意引用未定义名字。检查阶段报告它真正出现的路径与行。这个用例便于判断预处理创建的映射是否保持了源位置。
+
+\noindent\cmd{source_mapping/main.y}
+
+\source{examples/workbook/source_mapping/main.y}
+
+\noindent\cmd{source_mapping/numbers.y}
+
+\source{examples/workbook/source_mapping/numbers.y}
+
+\begin{terminal}
+cd source_mapping
+yc check --diagnostic-format json main.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/source-location-include.txt}
+
+把预处理后的源码作为唯一报错位置会使调用者难以修复。诊断中的文件和行映射应在宏、别名、声明展开和包含树中保持可追踪。修改前端时保留跨文件用例，确认编辑器与 CLI 指向同一处。
+
+\section{把前端输出对接 VM 或原生工具链}
+
+先以已经验证的 \cmd{tiny_ir.y} 生成 IR，然后对照回放、C 导出和原生检查。这个步骤能分辨问题属于前端产生的 IR，还是某个后端的降级、原生链接或平台运行环节。
+
+\begin{terminal}
+yc tiny_ir.y --target ir -o output/tiny.ir
+yc run --vm --from-ir output/tiny.ir
+yc tiny_ir.y --target c -o output/tiny.c
+yc check --native tiny_ir.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/compiler-stage-comparison.txt}
+
+如果 VM 和原生在同一个 IR 上产生不同结果，先核对原生 ABI 与运行时，再缩小到相关指令。前端本身失败时应收集语法、类型、模块与源位置的诊断。应用测到一处故障后，把用例留在离故障机制最近的一层。
+
+\section{手工排查静态跳转与可达指令}
+
+IR 跳转使用相对当前指令的偏移，后端把可确定的目标转成当前程序的控制流。把只有常量算术和打印的程序从 IR 重放为 C，可以在小范围内审查返回、检查和跳转过程。要观察实际映射，编译时保留源码位置信息。
+
+如果 Y 源码通过了检查却在运行时失败，先看实际源行或 IR 索引，再追到相关的后端行为。函数入口边界、动态地址、原生回调和调试信息都会影响优化路径，应在适配的测试中分别覆盖。

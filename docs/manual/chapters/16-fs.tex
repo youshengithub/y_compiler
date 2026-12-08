@@ -1,0 +1,87 @@
+\chapter{文件、目录与可恢复的读取}\label{ch:fs-lab}
+
+读取文件前可以先查询路径，也可以直接打开并处理返回值。查询操作给出瞬时元数据。要使用文件内容，仍应检查本次打开或读取的结果。这里以小型本地样本演示使用路径、缓冲区和行读取。
+
+\section{拆解路径与查询元数据}
+
+用文本路径分析提取显示用的名称、词干和后缀。用元数据判断对象是否存在。示例路径不存在也可以分析字符串。依赖的样本文件在随后给出，程序用实际文件查询其类型与字节数。
+
+\noindent\cmd{path_info.y}
+
+\source{examples/workbook/path_info.y}
+
+\noindent\cmd{fixtures/local-note.txt}
+
+\source{examples/workbook/fixtures/local-note.txt}
+
+\begin{terminal}
+yc run --vm path_info.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/path-info.txt}
+
+路径工具使用当前平台的分隔符规则。元数据中的文件长度按字节计算，所以多字节 UTF-8 数据不能用字数去核对。若需要跟踪修改，可读取 \cmd{modified_millis()} 并与应用保存的时间戳比较。链接与普通文件的判断可进一步用 \cmd{is_other()}。
+
+\section{超长行失败与原位置重试}
+
+文件的 \cmd{read_line} 在本例的字节预算不够时报告失败，并恢复本次读取的位置。因此用较大的预算再读应见到同一行。标准输入不可倒退，需根据它的行读取规则分别设计测试。
+
+\noindent\cmd{retry_line.y}
+
+\source{examples/workbook/retry_line.y}
+
+\begin{terminal}
+yc run --vm retry_line.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/retry-line.txt}
+
+预算 5 字节小于两个汉字的 UTF-8 总长度。预算 6 字节满足要求。示例的换行字节从读出的文本中移除。对大输入文件避免直接把所有内容常驻内存，可逐行处理或复用数据缓冲区。
+
+\section{写入、读取和核对交付内容}
+
+下面在实验目录生成一份 UTF-8 报告，再用 \cmd{read_text} 校对内容。运行前确认目标路径是可以覆盖的样本文件，因为 \cmd{write_text} 成功时会替换已有内容。文件名与程序一同放进测试隔离目录。
+
+\noindent\cmd{publish_report.y}
+
+\source{examples/workbook/publish_report.y}
+
+\begin{terminal}
+yc run --vm publish_report.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/publish-report.txt}
+
+输出的最后一行重新检查从磁盘读取的文本和字节数。接口内部在同目录暂存写入内容，成功后替换目标。要持久化结构化数据，还须设计版本字段、错误恢复和备份策略。低层原子替换解决的是单文件发布时的可见性。
+
+\section{遍历固定目录并防止路径拼接错误}
+
+应用收到文件名时，一般先确认它是单个组件，再组合目录与名字。目录迭代顺序由系统提供。本例使用计数来验证两种对象，而不依赖列举顺序。
+
+\noindent\cmd{fixtures/listing/one.txt}
+
+\source{examples/workbook/fixtures/listing/one.txt}
+
+\noindent\cmd{fixtures/listing/inner/child.txt}
+
+\source{examples/workbook/fixtures/listing/inner/child.txt}
+
+\noindent\cmd{directory_scan.y}
+
+\source{examples/workbook/directory_scan.y}
+
+\begin{terminal}
+yc run --vm directory_scan.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/directory-scan.txt}
+
+当 \cmd{directory.next()} 推进后，已有条目名视图就失效。需要在循环外保存一个路径时，应把它复制成独立字符串或把拥有者转给外层作用域。对于报告中的文件列表，可在应用层排序，再将顺序纳入测试。

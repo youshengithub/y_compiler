@@ -1,0 +1,75 @@
+\chapter{Unicode 文本、搜索和格式化}\label{ch:text-lab}
+
+同一份文本可以按字节、Unicode 码点和显示宽度理解。编写业务接口时先说明调用者需要哪一种。这里的文本模块按码点搜索和切片，存储使用 UTF-8，计算终端排版仍需根据实际字符和终端字体。
+
+\section{码点、字节和多行文本}
+
+对字符串使用 \cmd{for (auto point in title)} 暴露码点。本例同时观察常量文本与三引号文本。多行文本保留正文里的空格与换行，适合固定的 SQL 或模板，程序可将它按原内容交给下一个接口。
+
+\noindent\cmd{unicode_units.y}
+
+\source{examples/workbook/unicode_units.y}
+
+\begin{terminal}
+yc run --vm unicode_units.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/unicode-units.txt}
+
+字符“中”的码点是 20013。它在 UTF-8 中占三个字节，后面的 \cmd{Y} 占一个字节。代码中的两个数字和实际输出适合当作编码回归。复制一个字节区间给原生接口之前，要确认它仍由完整的编码单元组成。
+
+\section{搜索、切片与替换的边界}
+
+搜索失败用 \cmd{Option<int>} 表示，切片失败用 \cmd{Result<OwnedText>} 表示。一次程序输出存在位置、缺少位置和一个借用视图。替换结果的新拥有者独立于原始字符串。
+
+\noindent\cmd{search_replace.y}
+
+\source{examples/workbook/search_replace.y}
+
+\begin{terminal}
+yc run --vm search_replace.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/search-replace.txt}
+
+位置 1 指第二个码点。只替换一处时，原末尾的“猫”仍保持。空查找串会匹配每个码点的边界，包含文本两端。对需替换词语的应用，请明确规范化、大小写和是否要替换子串的规则，随后用实际输入作为测试。
+
+\section{拆分保留空字段}
+
+\cmd{std.text.split} 返回一个带状态的迭代对象。\cmd{next()?} 移动到下一个字段，\cmd{value()?} 借用当前字段。分隔符相邻或出现在结尾时会得到空字段，适合需要保留位置的简单分隔格式。
+
+\noindent\cmd{split_fields.y}
+
+\source{examples/workbook/split_fields.y}
+
+\begin{terminal}
+yc run --vm split_fields.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/split-fields.txt}
+
+空字段存在，因此字段总数为 5。在调用下一次 \cmd{next} 前完成对当前视图的使用。若需要长期保存字段，可把它复制给独立的拥有者。带引号、转义和跨行字段的 CSV 应走 CSV 解析器，见第~\ref{ch:csv-lab}~章。
+
+\section{命名格式和模板报错}
+
+将模板中的字段名拼错，可以在检查阶段捕获。下例有一个 \cmd{quantity} 字段，但调用侧只提供 \cmd{count}。这类检查可在程序执行之前让编辑器定位到错误。
+
+\noindent\cmd{format_mismatch.y}
+
+\source{examples/workbook/format_mismatch.y}
+
+\begin{terminal}
+yc check format_mismatch.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/format-mismatch.txt}
+
+将调用侧命名参数改成 \cmd{quantity=3} 后可直接运行。模板固定时可写命名字段。需要把运行时拼出的模板交给格式化器时，应根据所用接口处理格式错误。键盘输入或第三方文本作为数据放进占位符。

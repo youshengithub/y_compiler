@@ -1,0 +1,3 @@
+yc lib: project -> incompatible@1.0.0 selects library 'core' from <示例工作簿>\solver\
+    core\yproject.toml. It requires version '2.0.0', found '1.4.2'.
+[退出状态 1]

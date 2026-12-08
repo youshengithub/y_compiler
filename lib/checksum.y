@@ -4,7 +4,7 @@
 #include <byte_buffer.y>
 
 int crc32_update_bytes(int data[2048],int count,int state){
-    asm("SYS 115\n");
+    asm("HOST crc32_update_bytes\n");
     return EAX;
 }
 

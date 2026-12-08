@@ -2,6 +2,17 @@
 
 文本接口关心内容与编码。字节缓冲区保存任意 0 至 255 的值。二进制编解码、压缩库和文件校验应在字节层处理。其中部分视图是只读的，写入或接受原生外部数据前先核对方向和容量。
 
+\section{对表单参数编码}
+
+将值放进 URL 查询字符串或表单内容时，可用 \cmd{url_quote_plus} 编码单个字段，用 \cmd{url_unquote_plus} 解码。空格编码为 \cmd{+}，字面加号编码为 \verb|%2B|。中文按 UTF-8 字节编码。名称和值可先分别编码，再拼成表单内容。
+
+\source{examples/workbook/url_form.y}
+% yc-doctest: examples/workbook/url_form.y => observations/url-form.txt
+
+\source{observations/url-form.txt}
+
+百分号后缺少十六进制数字，或解码后的字节无法组成合法 UTF-8，函数会返回错误。用于 URL 路径片段时可用 \cmd{url_quote}，它把空格编码为 \verb|%20|。
+
 \section{从 UTF-8 字节构造文本}
 
 \cmd{Buffer} 拥有字节资源，\cmd{Span} 描述一段借用范围。下面写入“猫”的三个 UTF-8 字节，用同一个缓冲区检查非法值，再用 \cmd{std.text.from_utf8} 验证编码并转成有拥有者的文本。
@@ -55,6 +66,17 @@ yc run --vm byte_crc.y
 \source{observations/byte-crc.txt}
 
 九字节样本的结果常写为十六进制 \cmd{0xCBF43926}。库这里返回整数，直接用十进制记录也便于核对。CRC32 适合检查意外传输错误。发行物版本与内容的一致性校验使用锁文件中的 SHA-256。
+
+\section{分块计算 SHA-256}
+
+\cmd{hash::sha256(data)?} 接受文本或字节区间，返回 64 个小写十六进制字符。传入文本时按其原有 UTF-8 序列计算。若输入是文件、网络协议或已经编码的消息，直接传入读取的字节即可保留原始内容，包括内嵌零字节。
+
+\source{examples/workbook/sha256_chunks.y}
+% yc-doctest: examples/workbook/sha256_chunks.y => observations/sha256-chunks.txt
+
+\source{observations/sha256-chunks.txt}
+
+连续调用 \cmd{update} 相当于按顺序拼接各段输入。中间查询 \cmd{hexdigest()} 不改变计算状态，读取的摘要文本也可继续保存。需要原始摘要时用 \cmd{digest()} 取得独立的 32 字节缓冲区。可复制当前对象让两条计算共享已经处理的前缀，然后各自追加后缀。用 \cmd{reset()} 开始处理下一条独立消息。
 
 \section{用同一个字节值检验从内存到文件的边界}
 \cmd{binary_slice.y} 的源序列有四个字节，分别是 \cmd{A}、\cmd{B}、零和 \cmd{Z}。在偏移一处取两个字节，正好得到 \cmd{B} 与零。文件写完再读回后，长度等于二，两个数值分别为六十六和零。这个例子故意保留嵌入的零，能发现某处把字节区间当成零结尾文本的错误。只比较打印出来的可见字符容易错过这个问题，因此示例同时核对长度和每个字节。

@@ -6,6 +6,7 @@ import csv
 import errno
 from heapq import heappop, heappush
 import json
+from math import isfinite
 import os
 from pathlib import Path
 import shutil
@@ -13,36 +14,70 @@ import signal
 import socket
 import stat
 from random import Random
-from struct import pack, pack_into
+from struct import pack, pack_into, unpack
 import subprocess
 import sys
-import tempfile
 import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from urllib.parse import quote, unquote
-from zlib import compress, crc32
+from zipfile import ZipFile
+from zlib import adler32, compress, crc32
 
-from src.ir import MEMORY_SIZE
-from src.native import LINUX, WINDOWS, NativeError, build, check_executable, emit_c, host_target, run_compiler
-from src.system import SystemServices
+from src.artifacts import work_directory
+from src.ir import MEMORY_SIZE, parse_ir, read_debug_blocks, read_debug_locations, read_debug_symbols
+from src.msvc import discover_msvc
+from src.native import (
+    LINUX, LINUX_ARM64, LINUX_TARGETS, WINDOWS, NativeError, _run_toolchain, build, check_executable, compiler_command,
+    compiler_setup, cplusplus_command, emit_c, host_target, run_compiler,
+)
+from src.vm.system import SystemServices
 from tests.test_e2e import TEST_CASES
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
 class NativeTests(unittest.TestCase):
     def setUp(self):
-        temp = tempfile.TemporaryDirectory(prefix="yc tests ")
-        self.addCleanup(temp.cleanup)
-        self.directory = Path(temp.name)
+        self.directory = self.enterContext(work_directory("yc tests "))
         self.target = host_target()
+        self.command_timeout = float(os.environ.get("YC_TEST_COMMAND_TIMEOUT", "180"))
+        if not isfinite(self.command_timeout) or self.command_timeout <= 0:
+            raise ValueError("YC_TEST_COMMAND_TIMEOUT must be positive and finite")
         self.program = self.directory / ("program.exe" if self.target == WINDOWS else "program")
+        if (self.target == WINDOWS and os.environ.get("YC_TEST_GUI") == "1"
+                and self._testMethodName.startswith("test_gui_")
+                and not self._testMethodName.startswith("test_gui_win32_")):
+            self.stage_tk()
+
+    def stage_tk(self):
+        try:
+            import _tkinter
+            import tkinter
+        except ImportError:
+            self.skipTest("requires a Python installation with Tcl/Tk")
+        locations = (Path(_tkinter.__file__).parent, Path(sys.base_prefix) / "Library" / "bin")
+        names = ("tcl86t.dll", "tk86t.dll")
+        dlls = next((directory for directory in locations
+                     if all((directory / name).is_file() for name in names)), None)
+        tcl_scripts = Path(tkinter.Tcl().eval("info library"))
+        tk_scripts = tcl_scripts.with_name("tk8.6")
+        if dlls is None or not (tk_scripts / "tk.tcl").is_file():
+            self.skipTest("requires the bundled Tk 8.6 DLLs and script libraries")
+        for name in names:
+            shutil.copy2(dlls / name, self.directory / name)
+        for dependency in (dlls / "zlib1.dll", Path(sys.base_prefix) / "vcruntime140.dll"):
+            if dependency.is_file():
+                shutil.copy2(dependency, self.directory / dependency.name)
+        for directory in (tcl_scripts, tk_scripts):
+            shutil.copytree(directory, self.directory / "lib" / directory.name)
 
     def cli(self, *args, stdin=b""):
-        return subprocess.run(
+        return _run_toolchain(
             [sys.executable, "-X", "utf8", str(ROOT / "main.py"), *map(str, args)],
-            cwd=self.directory, input=stdin, capture_output=True, timeout=180,
+            cwd=self.directory, stdin=stdin, timeout=self.command_timeout,
         )
 
     def compile(self, source, *options):
@@ -50,7 +85,7 @@ class NativeTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", errors="replace"))
         self.assertEqual(result.stdout, b"")
         check_executable(self.program, self.target)
-        if self.target == LINUX:
+        if self.target in LINUX_TARGETS:
             self.assertTrue(self.program.stat().st_mode & 0o111)
 
     def run_native(self, stdin=b""):
@@ -60,13 +95,2791 @@ class NativeTests(unittest.TestCase):
     def assert_run(self, result, output, status=0):
         self.assertEqual((result.returncode, result.stdout, result.stderr), (status, output, b""))
 
+    def stage_vendor_library(self, name, version_macro, header_name=None):
+        vendor = os.environ.get("YC_TEST_VENDOR_DIR")
+        if self.target != WINDOWS or not vendor:
+            self.skipTest("requires a Windows C library prefix in YC_TEST_VENDOR_DIR")
+        from src.header_bindings import load_clang
+
+        load_clang()
+        base = Path(vendor).resolve(strict=True)
+        include_dir = base / "include"
+        header = include_dir / (header_name or f"{name}.h")
+        library = base / "lib" / f"{name}.lib"
+        runtime = base / "bin" / f"{name}.dll"
+        for path in (header, library, runtime):
+            self.assertTrue(path.is_file(), f"missing vendor input: {path}")
+        shutil.copy2(runtime, self.directory / runtime.name)
+        version = next(
+            fields[2].strip('"') for line in header.read_text(encoding="utf-8").splitlines()
+            if (fields := line.split())[:2] == ["#define", version_macro]
+        )
+        return header, library, version
+
+    def test_upstream_fmt_binding_borrows_complete_text_and_copies_results(self):
+        version_header, library, version = self.stage_vendor_library("fmt", "FMT_VERSION", "fmt/core.h")
+        include_dir = version_header.parents[1]
+        header = self.directory / "format-wrapper.hpp"
+        header.write_text('''
+            #pragma once
+            #include <fmt/format.h>
+            #include <string>
+            #include <string_view>
+            namespace fmt_vendor {
+                inline constexpr int version = FMT_VERSION;
+                inline std::string count(std::string_view title,int value) {
+                    return fmt::format("{} / {:04d}",title,value);
+                }
+                inline std::string cost(std::string_view title,double value) {
+                    return fmt::format("{} / {:.2f}",title,value);
+                }
+            }
+            ''', encoding="utf-8")
+        bindings = self.directory / "upstream.y"
+        generated = self.cli(
+            "bind-header", header, "--language", "cpp", "--cpp-standard", "17", "-I", include_dir,
+            "--target", "x86_64-pc-windows-msvc", "--constant", "fmt_vendor::version",
+            "--export", "fmt_vendor::count=count", "--export", "fmt_vendor::cost=cost",
+            "--owned-text-result", "fmt_vendor::count", "--owned-text-result", "fmt_vendor::cost", "-o", bindings,
+        )
+        self.assertEqual(generated.returncode, 0, generated.stderr)
+        (self.directory / "yproject.toml").write_text(
+            '[project]\nsource="main.y"\nentry="main"\n[modules]\nupstream="upstream.y"\n',
+            encoding="utf-8",
+        )
+        source = self.directory / "main.y"
+        source.write_text(r'''
+            import upstream;
+            result::Status main() {
+                using auto first=upstream::count("甲\0乙",-3)?;
+                using auto second=upstream::cost("€",12.375)?;
+                using auto third=upstream::count("",7)?;
+                println(first.view());
+                println(second.view());
+                println(third.view());
+                return result::success();
+            }
+            ''', encoding="utf-8")
+        self.assertIn(version, bindings.read_text(encoding="utf-8"))
+        ir = self.directory / "fmt-upstream.ir"
+        compiled = self.cli(source, "--target", "ir", "-o", ir)
+        self.assertEqual(compiled.returncode, 0, compiled.stderr)
+        self.compile(ir, "--from-ir", "--cc", "cl", "--native-include-dir", include_dir, "--native-lib", library)
+        self.assert_run(self.run_native(), "甲\0乙 / -003\n€ / 12.38\n / 0007\n".encode())
+
+    def test_upstream_zlib_binding_matches_reference_for_raw_and_partial_spans(self):
+        header, library, version = self.stage_vendor_library("zlib", "ZLIB_VERSION")
+        bindings = self.directory / "upstream.y"
+        generated = self.cli(
+            "bind-header", header, "--include-as", "<zlib.h>", "--language", "c",
+            "-I", header.parent, "--target", "x86_64-pc-windows-msvc",
+            "--symbol", "crc32", "--symbol", "adler32", "--symbol", "zlibVersion",
+            "--packed-arg", "crc32:2", "--packed-arg", "adler32:2",
+            "--export", "crc32=crc", "--export", "adler32=adler",
+            "--export", "zlibVersion=version", "--owned-text-result", "zlibVersion", "-o", bindings,
+        )
+        self.assertEqual(generated.returncode, 0, generated.stderr)
+        (self.directory / "yproject.toml").write_text(
+            '[project]\nsource="main.y"\nentry="main"\n[modules]\nupstream="upstream.y"\n',
+            encoding="utf-8",
+        )
+        source = self.directory / "main.y"
+        source.write_text(r'''
+            import upstream;
+            result::Status main() {
+                auto data=b"\x80\0\xff\n";
+                auto left=data.slice(0,2)?;
+                auto right=data.slice(2,2)?;
+                auto empty=data.slice(4,0)?;
+                println(upstream::crc(0,data));
+                println(upstream::crc(upstream::crc(0,left),right));
+                println(upstream::crc(47,empty));
+                println(upstream::adler(1,data));
+                println(upstream::adler(upstream::adler(1,left),right));
+                println(upstream::adler(43,empty));
+                using auto loaded=upstream::version()?;
+                println(loaded.view());
+                return result::success();
+            }
+            ''', encoding="utf-8")
+        self.compile(source, "--cc", "cl", "--native-include-dir", header.parent, "--native-lib", library)
+        data = b"\x80\0\xff\n"
+        values = [crc32(data), crc32(data[2:], crc32(data[:2])), crc32(b"", 47),
+                  adler32(data), adler32(data[2:], adler32(data[:2])), adler32(b"", 43), version]
+        self.assert_run(self.run_native(), ("\n".join(map(str, values)) + "\n").encode())
+
+    def test_upstream_sqlite_binding_holds_connections_and_propagates_failed_prepares(self):
+        header, library, version = self.stage_vendor_library("sqlite3", "SQLITE_VERSION")
+        (self.directory / "yproject.toml").write_text(
+            '''[project]
+source = "main.y"
+entry = "main"
+[modules]
+upstream = "upstream.y"
+[bindings.upstream]
+header = ''' + json.dumps(header.as_posix()) + '''
+include_as = "<sqlite3.h>"
+language = "c"
+output = "upstream.y"
+exports = {sqlite3_open="open", sqlite3_libversion="version"}
+c_strings = ["sqlite3_open:1", "sqlite3_prepare_v2:2"]
+owned_text_results = ["sqlite3_libversion"]
+argument_values = ["sqlite3_prepare_v2:3=-1"]
+discard_outputs = ["sqlite3_prepare_v2:5"]
+
+[bindings.upstream.resources.Connection]
+acquire = "sqlite3_open"
+output = 2
+release = "sqlite3_close_v2"
+release_status = true
+release_on_error = true
+
+[bindings.upstream.resources.Statement]
+receiver = "Connection"
+method = "prepare"
+acquire = "sqlite3_prepare_v2"
+output = 4
+release = "sqlite3_finalize"
+release_status = true
+methods = {sqlite3_step="step", sqlite3_column_int="column_int"}
+''', encoding="utf-8",
+        )
+        generated = self.cli("bind-header", "--project", self.directory, "--binding", "upstream")
+        self.assertEqual(generated.returncode, 0, generated.stderr)
+        source = self.directory / "main.y"
+        source.write_text('''
+            import upstream;
+            result::Status main() {
+                using auto version=upstream::version()?;
+                println(version.view());
+                auto db=upstream::open(":memory:")?;
+                defer db.close();
+                println(db.prepare("garbage sql").error().code);
+                println(db.prepare("").is_ok());
+                auto query=db.prepare("select 7 union all select -23")?;
+                defer query.close();
+                auto alias=query;
+                db.close();
+                println(db.prepare("select 1").error().code);
+                println(query.step()?);
+                println(alias.column_int(0)?);
+                println(alias.step()?);
+                println(query.column_int(0)?);
+                println(query.step()?);
+                alias.close();
+                println(query.step().error().code);
+                return result::success();
+            }
+            ''', encoding="utf-8")
+        self.compile(source, "--cc", "cl", "--native-include-dir", header.parent, "--native-lib", library)
+        self.assert_run(self.run_native(), f"{version}\n1\nfalse\n-1\n100\n7\n100\n-23\n101\n-1\n".encode())
+
+    def test_grouped_unicode_literals_and_dynamic_strides_match_vm(self):
+        source = self.directory / "grouped-text.y"
+        source.write_text(r'''
+            namespace indices { int selected=1; }
+            void show(text value,int start,int stop,int stride) {
+                println(value[start:stop:stride]);
+                println(value[:stop:stride]);
+                println(value[start::stride]);
+                println(value[::stride]);
+            }
+            int main() {
+                println((("甲\0🧪"))[::]);
+                println(("🌺e\u0301🍐")[::-1]);
+                println(len((("猫🐈"))));
+                auto cells=[10,20,30];
+                cells[indices::selected]+=7;
+                println(cells[indices::selected]);
+                show("甲\0🦊乙",-9223372036854775808,9223372036854775807,9223372036854775807);
+                show("甲\0🦊乙",9223372036854775807,-9223372036854775808,-9223372036854775808);
+                show("甲\0🦊乙",1,4,2);
+                return 0;
+            }
+            ''', encoding="utf-8")
+        value = "甲\0🦊乙"
+        expected = ["甲\0🧪", "🍐\u0301e🌺", "2", "27"]
+        minimum, maximum = -(1 << 63), (1 << 63) - 1
+        for start, stop, step in ((minimum, maximum, maximum), (maximum, minimum, minimum), (1, 4, 2)):
+            expected.extend((value[start:stop:step], value[:stop:step], value[start::step], value[::step]))
+        output = ("\n".join(expected) + "\n").encode("utf-8")
+        self.assert_run(self.cli("run", "--vm", source), output)
+        self.compile(source)
+        self.assert_run(self.run_native(), output)
+
+    def test_concurrent_append_keeps_every_process_record_in_vm_and_native(self):
+        source = self.directory / "append-workers.y"
+        source.write_text(r'''
+            #include <system.y>
+            import std.fs as fs;
+
+            result::Status main() {
+                using auto name=args::get(0)?;
+                using auto ready=text::concat(name.view(),".ready")?;
+                using auto line=text::concat(name.view(),"|梨🍐\n")?;
+                using auto output=fs::open_append("records.txt")?;
+                fs::write_text(ready.view(),"")?;
+                while(!fs::exists("start")?) { sleep_millis(2); }
+                for(int index=0;index<260;index++) {
+                    output.write_text(line.view())?;
+                    output.flush()?;
+                }
+                return output.finish();
+            }
+            ''', encoding="utf-8")
+        ir = self.directory / "append-workers.ir"
+        result = self.cli(source, "--target", "ir", "-o", ir)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.compile(ir, "--from-ir")
+        names = [f"writer-{index:02d}" for index in range(8)]
+        expected = [f"{name}|梨🍐".encode() for name in names for _ in range(260)]
+        for target in ("vm", "native"):
+            with self.subTest(target=target):
+                cwd = self.directory / target
+                cwd.mkdir()
+                program = ([sys.executable, "-X", "utf8", str(ROOT / "main.py"), "--from-ir", str(ir),
+                            "--target", "vm", "--arg"] if target == "vm" else [str(self.program)])
+                workers = []
+                try:
+                    for name in names:
+                        workers.append(subprocess.Popen([*program, name], cwd=cwd, stdin=subprocess.DEVNULL,
+                                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE))
+                    deadline = time.monotonic() + 75
+                    while not all((cwd / f"{name}.ready").is_file() for name in names):
+                        self.assertLess(time.monotonic(), deadline, "append workers never reached their start gate")
+                        for worker in workers:
+                            if worker.poll() is not None:
+                                self.fail(f"append worker exited before the start gate: {worker.communicate()!r}")
+                        time.sleep(0.01)
+                    (cwd / "start").touch()
+                    for worker in workers:
+                        stdout, stderr = worker.communicate(timeout=45)
+                        self.assertEqual((worker.returncode, stdout, stderr), (0, b"", b""))
+                    self.assertCountEqual((cwd / "records.txt").read_bytes().splitlines(), expected)
+                finally:
+                    for worker in workers:
+                        if worker.poll() is None:
+                            worker.kill()
+                    for worker in workers:
+                        worker.communicate()
+
+    def test_checked_math_results_and_error_propagation_match_vm(self):
+        source = self.directory / "checked-math-results.y"
+        source.write_text('''
+            result::Result<int> combinations() {
+                auto n=math::checked_factorial(10)?;
+                auto d=math::checked_factorial(7)?*math::checked_factorial(3)?;
+                return math::checked_divide(n,d);
+            }
+            result::Result<int> stop_on_overflow() {
+                auto out_of_range=math::checked_power(2,63)?;
+                println(out_of_range);
+                return result::ok(0);
+            }
+            result::Status main() {
+                println(combinations()?);
+                println(math::checked_power(-2,63)?);
+                println(math::checked_modulo(-9223372036854775808,-1)?);
+                println(math::checked_modulo(20,-3)?);
+                println(math::checked_modulo(-20,3)?);
+                println(math::checked_modulo(1,0).error().code);
+                println(math::checked_gcd(-9223372036854775808,8)?);
+                println(math::checked_gcd(-9223372036854775808,0).error().code);
+                println(math::checked_lcm(-25,35)?);
+                println(math::checked_lcm(-9223372036854775808,0)?);
+                println(math::checked_lcm(9223372036854775807,2).error().code);
+                println(math::checked_power(7,-1).error().code);
+                println(math::checked_factorial(-1).error().code);
+                println(math::checked_factorial(21).error().code);
+                println(stop_on_overflow().error().code);
+                return result::success();
+            }
+            ''', encoding="utf-8")
+        expected = b"120\n-9223372036854775808\n0\n-1\n1\n-2\n8\n-1\n175\n0\n-1\n-3\n-3\n-1\n-1\n"
+        self.assert_run(self.cli("run", "--vm", source), expected)
+        self.compile(source)
+        self.assert_run(self.run_native(), expected)
+
+    def test_indexed_list_edits_preserve_numeric_bits_and_text_ownership(self):
+        source = self.directory / "indexed-list-edits.y"
+        source.write_text('''
+            result::Status main() {
+                using auto readings=list([1.5,-0.0,4.25])?;
+                real sample=real_from_bits(0x7ff8000000000007);
+                readings.insert(-1,sample)?;
+                bool signed_zero=real_bits(readings.pop(1)?)==0x8000000000000000;
+                bool payload=real_bits(readings.pop(-2)?)==0x7ff8000000000007;
+                println(signed_zero);
+                println(payload);
+                for(auto value in readings) { println(value); }
+                using auto words=list(["start","end"])?;
+                {
+                    using auto item=text::concat("临","时🍐")?;
+                    words.insert(1,item.view())?;
+                }
+                words.insert(99,"尾")?;
+                words.insert(-9223372036854775808,"头")?;
+                using auto picked=words.pop(-3)?;
+                using auto remainder=words.join("|")?;
+                println(remainder.view());
+                words.clear();
+                println(picked.view());
+                println(len(words));
+                println(words.pop(0).is_ok());
+                return result::success();
+            }
+            ''', encoding="utf-8")
+        expected = "true\ntrue\n1.5\n4.25\n头|start|end|尾\n临时🍐\n0\nfalse\n".encode("utf-8")
+        self.assert_run(self.cli("run", "--vm", source), expected)
+        self.compile(source)
+        self.assert_run(self.run_native(), expected)
+
+    def test_standard_input_drains_failed_lines_and_keeps_empty_lines_distinct_from_eof(self):
+        source = self.directory / "stdio-recovery.y"
+        source.write_text('''
+            result::Status read(int maximum) {
+                auto line=io::read_line(maximum);
+                if(!line.is_ok()) {
+                    println(f"error:{line.error().code}");
+                    return result::success();
+                }
+                using auto row=line.value();
+                if(row.is_some()) {
+                    auto value=row.value()?;
+                    println(f"{len(value)}:{byte_len(value)}:{value}");
+                } else { println("EOF"); }
+                return result::success();
+            }
+            result::Status main() {
+                read(-1)?;
+                read(0)?;
+                read(3)?;
+                read(4)?;
+                read(16)?;
+                read(7)?;
+                read(0)?;
+                return result::success();
+            }
+            ''', encoding="utf-8")
+        supplied = b"\nabcde\r\nok\0x\r\n\x80bad\r" + "尾🍐".encode("utf-8")
+        expected = "error:-1\n0:0:\nerror:-2\n4:4:ok\0x\nerror:-3\n2:7:尾🍐\nEOF\n".encode("utf-8")
+        self.assert_run(self.cli("run", "--vm", source, stdin=supplied), expected)
+        self.compile(source)
+        self.assert_run(self.run_native(supplied), expected)
+
+    def test_append_and_file_position_match_between_vm_and_native(self):
+        source = self.directory / "append-and-seek.y"
+        source.write_text(r'''
+            result::Status main() {
+                using auto name=args::get(0)?;
+                using auto path=fs::path(name.view())?;
+                path.append_text("梨\n")?;
+                fs::append_bytes(path.view(),b"\0\xff")?;
+                using auto output=fs::open_append(path.view())?;
+                output.write_text("Z")?;
+                output.finish()?;
+                using auto input=path.open()?;
+                println(input.position()?);
+                using auto line=input.read_line()?;
+                println(line.value()?);
+                println(input.position()?);
+                int cell[1];
+                println(input.read(cell)?);
+                println(cell[0]);
+                println(input.position()?);
+                println(input.seek(-1,origin=2)?);
+                println(input.read(cell)?);
+                println(cell[0]);
+                println(input.seek(-1).is_ok());
+                println(input.seek(0,origin=3).is_ok());
+                println(input.position()?);
+                println(input.seek(-3,origin=1)?);
+                println(input.read(cell)?);
+                println(cell[0]);
+                println(input.seek(12)?);
+                println(input.read(cell)?);
+                println(input.position()?);
+                println(input.seek(0)?);
+                println(input.read_line(2).is_ok());
+                println(input.position()?);
+                println(fs::open_append(".").is_ok());
+                return result::success();
+            }
+            ''', encoding="utf-8")
+        vm_file = "写入-vm🍐.bin"
+        native_file = "写入-native🍐.bin"
+        expected = "0\n梨\n4\n1\n0\n5\n6\n1\n90\nfalse\nfalse\n7\n4\n1\n0\n12\n0\n12\n0\nfalse\n0\nfalse\n".encode()
+        self.assert_run(self.cli("run", "--vm", source, "--", vm_file), expected)
+        self.compile(source)
+        ran = subprocess.run([self.program, native_file], cwd=self.directory, capture_output=True, timeout=15)
+        self.assert_run(ran, expected)
+        for name in (vm_file, native_file):
+            self.assertEqual((self.directory / name).read_bytes(), "梨\n".encode() + b"\0\xffZ")
+
+    def test_process_accepts_long_ascii_and_unicode_arguments(self):
+        source = self.directory / "long-process-arguments.y"
+        arguments = [
+            ('a' * 19997) + chr(92) + '"' + chr(92),
+            ("山🧪" * 6000) + ' "tail" ' + chr(92) * 2,
+        ]
+        python = "import sys; print(len(sys.argv[1]), sum(map(ord, sys.argv[1])))"
+        lines = [
+            "import std.process as process;",
+            "import std.text as strings;",
+            "result::Status check(const text argv[]) {",
+            "    using auto child=process::run(argv,15000,64)?;",
+            "    using auto text_value=strings::from_utf8(child.stdout()?)?;",
+            "    using auto captured=strings::trim(text_value.view())?;",
+            "    println(captured.view());",
+            "    return result::success();",
+            "}",
+            "result::Status main() {",
+        ]
+        for index, argument in enumerate(arguments):
+            argv = json.dumps([sys.executable, "-c", python, argument], ensure_ascii=False)
+            lines += [f"text args{index}[4]={argv};", f"check(args{index})?;"]
+        good = json.dumps([sys.executable, "-c", "print('retained')"], ensure_ascii=False)
+        missing = json.dumps([str(self.directory / "missing-process.exe")], ensure_ascii=False)
+        lines += [
+            f"text good[3]={good};",
+            f"text missing[1]={missing};",
+            "using auto saved=process::Completed();",
+            "saved.capture(good,15000,32)?;",
+            "println(saved.capture(missing,15000,32).is_ok());",
+            "using auto output=strings::from_utf8(saved.stdout()?)?;",
+            "using auto last=strings::trim(output.view())?;",
+            "println(last.view());",
+            "return result::success();",
+            "}",
+        ]
+        source.write_text("\n".join(lines), encoding="utf-8")
+        expected = "".join(f"{len(arg)} {sum(map(ord, arg))}\n" for arg in arguments).encode()
+        expected += b"false\nretained\n"
+        self.assert_run(self.cli("run", "--vm", source), expected)
+        self.compile(source)
+        self.assert_run(self.run_native(), expected)
+
+    def test_decimal_and_bigint_boundaries_have_native_vm_parity(self):
+        source = self.directory / "wide-decimal.y"
+        source.write_text('''
+            import std.decimal as decimal;
+            import std.bigint as big;
+            #include <array.y>
+            result::Status main() {
+                auto minimum=decimal::from_units(-9223372036854775808,0)?;
+                auto maximum=decimal::from_units(9223372036854775807,0)?;
+                auto quotient=minimum.divide(minimum,0)?;
+                auto ratio=maximum.divide(maximum,18)?;
+                println(quotient.units());
+                println(ratio.units());
+
+                auto tiny=decimal::from_units(-9223372036854775808,1)?;
+                auto large=decimal::from_units(922337203685477581,0)?;
+                auto balanced=large.add(tiny)?;
+                println(balanced.units());
+                auto unit=decimal::from_units(1000000000000000000,18)?;
+                auto product=unit.multiply(unit,18)?;
+                println(product.units());
+                println(maximum.multiply(maximum,0).is_ok());
+
+                using auto integer=big::from_int(-1234567890)?;
+                auto view=integer.view();
+                integer.set_from_int(5)?;
+                println(view.to_int()?);
+                integer.set_from_decimal("-98765432123456789")?;
+                println(view.to_int()?);
+
+                auto cells=[1,2,3,4,5];
+                array_copy(&cells[1],cells,4);
+                for(auto cell in cells) { println(cell); }
+                return result::success();
+            }
+            ''', encoding="utf-8")
+        expected = (b"1\n1000000000000000000\n2\n1000000000000000000\nfalse\n"
+                    b"5\n-98765432123456789\n1\n1\n2\n3\n4\n")
+        self.assert_run(self.cli("run", "--vm", source), expected)
+        self.compile(source)
+        self.assert_run(self.run_native(), expected)
+
+    def test_http_posts_exact_bytes_and_exposes_redirect_headers_without_following(self):
+        from http.server import BaseHTTPRequestHandler
+        from queue import Queue
+        from tests.harness import loopback_server
+
+        received = Queue()
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_POST(self):
+                count = int(self.headers["Content-Length"])
+                body = self.rfile.read(count)
+                received.put((self.command, self.path, self.headers.get("X-Example", "").strip(" \t"), body))
+                self.send_response(307)
+                self.send_header("Location", "/unused")
+                self.send_header("X-Empty", "")
+                self.send_header("X-Reply", "text")
+                self.send_header("Connection", "close")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                received.put((self.command, self.path, None, b""))
+                self.send_error(404)
+
+            def log_message(self, *args):
+                pass
+
+        source = self.directory / "post-roundtrip.y"
+        with loopback_server(Handler) as address:
+            source.write_text(r'''
+                import std.http as http;
+                result::Status main() {
+                    auto data=b"\0Y\xff\x80\x0a";
+                    println(http::get(URL,headers="Bad Field: value").is_ok());
+                    println(http::get(URL,timeout_ms=0).is_ok());
+                    using auto answer=http::post(URL,data,headers="X-Example:\t data  ")?;
+                    println(answer.status());
+                    using auto location=answer.header("location")?;
+                    println(location.value()?);
+                    using auto empty=answer.header("X-EMPTY")?;
+                    println(empty.is_some());
+                    println(len(empty.value()?));
+                    using auto absent=answer.header("X-Missing")?;
+                    println(absent.is_some());
+                    using auto reply=answer.header("x-reply")?;
+                    println(reply.value()?);
+                    using auto buffer=bytes::allocate(2)?;
+                    println(answer.read(b"ro").is_ok());
+                    println(answer.read(buffer.view().slice(0,0)?).is_ok());
+                    int count=answer.read(buffer.view())?;
+                    while(count>0) {
+                        for(int index=0;index<count;index++) { println(buffer.view().get(index)?); }
+                        count=answer.read(buffer.view())?;
+                    }
+                    println(answer.read(buffer.view())?);
+                    return result::success();
+                }
+                '''.replace("URL", json.dumps(address + "/roundtrip?q=1")), encoding="utf-8")
+            expected = b"false\nfalse\n307\n/unused\ntrue\n0\nfalse\ntext\nfalse\nfalse\n0\n89\n255\n128\n10\n0\n"
+            self.assert_run(self.cli("run", "--vm", source), expected)
+            self.compile(source)
+            self.assert_run(self.run_native(), expected)
+            expected_request = ("POST", "/roundtrip?q=1", "data", b"\0Y\xff\x80\n")
+            self.assertEqual(received.get(timeout=2), expected_request)
+            self.assertEqual(received.get(timeout=2), expected_request)
+            self.assertTrue(received.empty())
+
+    @unittest.skipUnless(os.name == "nt", "exercises the WinHTTP transport")
+    def test_http_distinguishes_a_short_body_from_a_bodyless_response(self):
+        from http.server import BaseHTTPRequestHandler
+        from tests.harness import loopback_server
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                status = 304 if self.path == "/unchanged" else 200
+                chunked = self.path.startswith("/chunked")
+                self.send_response(status)
+                self.send_header("Connection", "close")
+                if chunked:
+                    self.send_header("Transfer-Encoding", "chunked")
+                else:
+                    self.send_header("Content-Length", "12")
+                self.end_headers()
+                if chunked:
+                    self.wfile.write(b"3\r\nabc\r\n")
+                    if self.path == "/chunked-complete":
+                        self.wfile.write(b"0\r\n\r\n")
+                elif status == 200:
+                    self.wfile.write(b"abc")
+
+            def log_message(self, *args):
+                pass
+
+        source = self.directory / "short-http-body.y"
+        with loopback_server(Handler) as address:
+            source.write_text(f'''
+                import std.http as http;
+                import std.bytes as bytes;
+                result::Status read(text url) {{
+                    using auto response=http::get(url)?;
+                    using auto buffer=bytes::allocate(2)?;
+                    println(response.status());
+                    try {{
+                        while(response.read(buffer.view())?>0) {{}}
+                        println("EOF");
+                    }} catch(result::Error problem) {{ println("error"); }}
+                    return result::success();
+                }}
+                result::Status main() {{
+                    read("{address}/short")?;
+                    read("{address}/unchanged")?;
+                    read("{address}/chunked-short")?;
+                    read("{address}/chunked-complete")?;
+                    return result::success();
+                }}
+                ''', encoding="utf-8")
+            expected = b"200\nerror\n304\nEOF\n200\nerror\n200\nEOF\n"
+            self.assert_run(self.cli("run", "--vm", source), expected)
+            self.compile(source)
+            self.assert_run(self.run_native(), expected)
+
+    def test_native_source_trimming_retargets_calls_and_preserves_register_observation(self):
+        source = self.directory / "compact source.y"
+        emitted = self.directory / "compact source.c"
+        program = (
+            "import std.io as io;\n"
+            "int product(int n){if(n<=1){return 1;}return n*product(n-1);}\n"
+            "int main(){io::println(product(6));return 0;}\n"
+        )
+        source.write_text(program, encoding="utf-8")
+        self.compile(source)
+        self.assert_run(self.run_native(), b"720\n")
+        generated = self.cli(source, "--target", "c", "-o", emitted)
+        self.assertEqual(generated.returncode, 0, generated.stderr)
+        self.assertNotIn("y_stdin_read_line_text", emitted.read_text(encoding="utf-8"))
+
+        source.write_text(program.replace("product(6)", "EIP"), encoding="utf-8")
+        vm = self.cli("run", "--vm", source)
+        self.assertEqual((vm.returncode, vm.stderr), (0, b""))
+        self.assertTrue(vm.stdout.strip().isdigit())
+        self.compile(source)
+        self.assert_run(self.run_native(), vm.stdout)
+
+    def test_compacted_ir_uses_the_same_program_in_vm_and_native_with_debug_metadata(self):
+        source = self.directory / "紧凑代码.y"
+        source.write_text(
+            "int never_called(){return 91;}\n"
+            "int product(int n){if(n<=1){return 1;}return n*product(n-1);}\n"
+            "int main(){int answer=product(6);println(answer);return 0;}\n",
+            encoding="utf-8",
+        )
+        expanded = self.directory / "expanded.ir"
+        compact = self.directory / "compact.ir"
+        for artifact, config in ((expanded, ()), (compact, ("--compact-ir",))):
+            compiled = self.cli(source, "--target", "ir", "--debug-symbols", *config, "-o", artifact)
+            self.assertEqual(compiled.returncode, 0, compiled.stderr)
+
+        ir = compact.read_text(encoding="utf-8")
+        count = len(parse_ir(ir))
+        self.assertLess(compact.stat().st_size, expanded.stat().st_size // 3)
+        self.assertNotIn("never_called", read_debug_symbols(ir, count))
+        self.assertIn("product", read_debug_symbols(ir, count))
+        self.assertIn((str(source), 3), read_debug_locations(ir, count).values())
+        self.assertTrue(all(0 <= block.start < block.end <= count for block in read_debug_blocks(ir, count)))
+        self.assert_run(self.cli("--from-ir", compact, "--target", "vm"), b"720\n")
+        self.assert_run(self.cli("run", "--vm", "--compact-ir", source), b"720\n")
+
+        native = self.cli("--from-ir", compact, "--target", "native", "-o", self.program)
+        self.assertEqual(native.returncode, 0, native.stderr)
+        self.assert_run(self.run_native(), b"720\n")
+
+    def test_build_accepts_a_single_source_and_its_native_inputs(self):
+        source = self.directory / "single file.y"
+        source.write_text(
+            '#include cpp "scale.hpp"\nextern cpp i32 twice(i32 value) as demo::twice;\n'
+            'int start(){out(u8"结果 ");outnum(twice(21));return 7;}',
+            encoding="utf-8",
+        )
+        (self.directory / "scale.hpp").write_text("namespace demo { int twice(int); }", encoding="utf-8")
+        implementation = self.directory / "scale.cpp"
+        implementation.write_text("namespace demo { int twice(int value) { return value * 2; } }", encoding="utf-8")
+        arguments = ("build", "--entry", "start", "--native-source", implementation, source, "-o", self.program)
+        built = self.cli(*arguments)
+        self.assertEqual((built.returncode, built.stdout), (0, b""), built.stderr)
+        self.assert_run(self.run_native(), "结果 42".encode(), 7)
+        first = self.program.read_bytes()
+
+        source.write_text("int start(){return unavailable();}", encoding="utf-8")
+        rejected = self.cli(*arguments)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertEqual(self.program.read_bytes(), first)
+
+    def test_doctor_verifies_c_and_cpp_probe_execution(self):
+        result = self.cli("doctor", "--check-native", "--json")
+        self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+        report = json.loads(result.stdout)
+        self.assertEqual(report["nativeCheckMode"], "compile-link-run")
+        self.assertEqual(report["checks"], {"c": "ok", "cpp": "ok"})
+
+    def test_qualified_cpp_overloads_take_y_arguments_by_name_and_type(self):
+        (self.directory / "math.hpp").write_text(
+            "namespace vendor::math {\n"
+            "inline int combine(int left, int right) { return left * 10 + right; }\n"
+            "inline double combine(double left, double right) { return left / right; }\n"
+            "}\n", encoding="utf-8",
+        )
+        source = self.directory / "qualified.y"
+        source.write_text(
+            '#include cpp "math.hpp"\n'
+            'extern cpp i32 vendor::math::combine(i32 left,i32 right);\n'
+            'extern cpp real vendor::math::combine(real left,real right);\n'
+            'int counter; int next(){counter+=1;return counter;}\n'
+            'int main(){outnum(vendor::math::combine(right=next(),left=next()));out("|");'
+            'outnum(vendor::math::combine(5.0,2.0));out("|");outnum(counter);return 0;}',
+            encoding="utf-8",
+        )
+        self.compile(source)
+        self.assert_run(self.run_native(), b"21|2.5|2")
+        source.write_text(
+            'extern cpp i32 vendor::math::combine(i32 left,i32 right);\n'
+            'extern cpp i64 vendor::math::combine(i64 left,i64 right);\n',
+            encoding="utf-8",
+        )
+        duplicate = self.cli("--check", source)
+        self.assertEqual(duplicate.returncode, 1)
+        self.assertIn(b"same Y parameter types", duplicate.stderr)
+
+    def test_doctor_skips_execution_for_cross_targets_and_reports_wrong_host_output(self):
+        from src.doctor import _check_native
+
+        target = LINUX if self.target == WINDOWS else WINDOWS
+        report = {"host": self.target, "target": target, "nativePackages": [], "linuxLibc": None,
+                  "c": "cc", "cpp": "c++", "checks": {}}
+        with patch("src.doctor.build") as compile_probe, patch("src.doctor.run") as run_probe:
+            _check_native(report, None, {}, None)
+            self.assertEqual(report["nativeCheckMode"], "compile-link")
+            self.assertEqual(report["checks"], {"c": "ok", "cpp": "ok"})
+            self.assertEqual([call.args[2] for call in compile_probe.call_args_list], [None, None])
+            run_probe.assert_not_called()
+
+            report["target"] = report["host"]
+            run_probe.return_value = SimpleNamespace(returncode=0, stdout=b"41", stderr=b"")
+            _check_native(report, None, {}, None)
+            self.assertEqual(report["nativeCheckMode"], "compile-link-run")
+            self.assertTrue(all(value.startswith("execution: expected output 42") for value in report["checks"].values()))
+
+    def test_compact_native_uses_checked_c_locals_for_fixed_arrays_and_reals(self):
+        from src.cli import compile_source
+        from src.compact_native import emit_compact
+        from src.ir import parse_ir
+
+        source = self.directory / "local array.y"
+        template = ('real read_at(int index){real values[3]=[1.5,2.5,3.5];'
+                    'values[index]+=0.5;return values[index];}\noutnum(read_at(INDEX));')
+        for index in (1, -1):
+            with self.subTest(index=index):
+                source.write_text(template.replace("INDEX", str(index)), encoding="utf-8")
+                generated = emit_compact(parse_ir(compile_source(source)))
+                self.assertIsNotNone(generated)
+                self.assertIn("y_check_index", generated)
+                self.assertIn('native_float64.h', generated)
+                self.compile(source)
+                actual = self.run_native()
+                vm = self.cli(source)
+                self.assertEqual((actual.returncode, actual.stdout), (vm.returncode, vm.stdout))
+                if index < 0:
+                    self.assertIn(b"array index out of bounds", actual.stderr)
+
+    def test_compact_native_accepts_scalar_c_and_cpp_with_source_diagnostics(self):
+        from src.cli import compile_source
+        from src.compact_native import emit_compact
+        from src.ir import parse_ir
+
+        c_header = self.directory / "scalar.h"
+        c_header.write_text("#include <stdint.h>\nstatic inline int64_t run(int8_t a){return a*2;}\n", encoding="utf-8")
+        (self.directory / "scalar.hpp").write_text(
+            "inline double half(double value){return value/2;}\n", encoding="utf-8",
+        )
+        source = self.directory / "main.y"
+        template = ('#include c "scalar.h"\n#include cpp "scalar.hpp"\n'
+                    'extern c i64 run(i8 value);\nextern cpp real half(real value);\n'
+                    'outnum(run(INPUT));out("|");outnum(half(3.5));')
+        for item in (3, 128):
+            with self.subTest(item=item):
+                source.write_text(template.replace("INPUT", str(item)), encoding="utf-8")
+                cpp_imports = {}
+                generated = emit_compact(parse_ir(compile_source(source)),
+                                         c_headers=(f'#include "{c_header.as_posix()}"',), cpp_imports=cpp_imports)
+                self.assertIsNotNone(generated)
+                self.assertNotIn("y_mem", generated)
+                self.assertIn("y_fail_foreign_at", generated)
+                self.assertEqual(len(cpp_imports), 1)
+                self.compile(source)
+                actual = self.run_native()
+                if item == 3:
+                    self.assert_run(actual, b"6|1.75")
+                else:
+                    self.assertEqual((actual.returncode, actual.stdout), (1, b""))
+                    self.assertIn(b"foreign argument 1 out of range for i8", actual.stderr)
+
     def test_source_corpus(self):
+        fixture = Path("manual book/examples/workbook/fixtures/python_lines.txt")
+        staged_fixture = self.directory / fixture
+        staged_fixture.parent.mkdir(parents=True)
+        shutil.copyfile(ROOT / fixture, staged_fixture)
         for filename, expected, skip in TEST_CASES:
             if skip:
                 continue
             with self.subTest(filename=filename):
                 self.compile(ROOT / "tests" / "cases" / filename)
                 self.assert_run(self.run_native(), expected.encode())
+
+    def test_integer_and_text_sets_match_python_from_saved_ir(self):
+        from tests.test_collection_contracts import set_model_program
+
+        code, expected = set_model_program()
+        source = self.directory / "set mutations.y"
+        source.write_text(code, encoding="utf-8")
+        intermediate = self.directory / "set mutations.ir"
+        result = self.cli(source, "--target", "ir", "-o", intermediate)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.compile(intermediate, "--from-ir")
+        self.assert_run(self.run_native(), expected.encode())
+
+    def test_loop_destructuring_matches_vm_through_saved_ir(self):
+        name = "t203_loop_destructuring.y"
+        source = ROOT / "tests" / "cases" / name
+        expected = next(text.encode() for filename, text, _ in TEST_CASES if filename == name)
+        ir = self.directory / "loop destructuring.ir"
+        result = self.cli(source, "--target", "ir", "-o", ir)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_run(self.cli("--from-ir", ir), expected)
+        self.compile(ir, "--from-ir")
+        self.assert_run(self.run_native(), expected)
+
+    def test_empty_slice_context_and_dictionary_rows_round_trip(self):
+        from tests.test_collection_contracts import EMPTY_SLICE_PROGRAM, EMPTY_SLICE_OUTPUT
+
+        source = self.directory / "empty slices.y"
+        source.write_text(EMPTY_SLICE_PROGRAM, encoding="utf-8")
+        expected = EMPTY_SLICE_OUTPUT.encode()
+        ir = self.directory / "empty slices.ir"
+        result = self.cli(source, "--target", "ir", "-o", ir)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_run(self.cli("--from-ir", ir), expected)
+        self.compile(ir, "--from-ir")
+        self.assert_run(self.run_native(), expected)
+        self.compile(source)
+        self.assert_run(self.run_native(), expected)
+
+    def test_empty_slice_keeps_runtime_element_bounds(self):
+        source = self.directory / "empty slice index.y"
+        source.write_text(
+            "int first(int values[]){return values[0];} int main(){return first([]);}", encoding="utf-8",
+        )
+        self.compile(source)
+        for result in (self.cli(source), self.run_native()):
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b"array index out of bounds (index 0, size 0)", result.stderr)
+
+    def test_comprehension_unpacking_matches_vm_from_saved_ir(self):
+        from tests.test_collection_contracts import UNPACKED_COMPREHENSION_OUTPUT, UNPACKED_COMPREHENSION_PROGRAM
+
+        source = self.directory / "unpacked comprehension.y"
+        source.write_text(UNPACKED_COMPREHENSION_PROGRAM, encoding="utf-8")
+        expected = UNPACKED_COMPREHENSION_OUTPUT.encode()
+        ir = self.directory / "unpacked comprehension.ir"
+        result = self.cli(source, "--target", "ir", "-o", ir)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_run(self.cli("--from-ir", ir), expected)
+        self.compile(ir, "--from-ir")
+        self.assert_run(self.run_native(), expected)
+
+    def test_option_bindings_use_the_actual_presence_flag_in_both_backends(self):
+        from tests.test_usability import OPTION_BINDINGS_OUTPUT, OPTION_BINDINGS_PROGRAM
+
+        source = self.directory / "optional bindings.y"
+        source.write_text(OPTION_BINDINGS_PROGRAM, encoding="utf-8")
+        expected = OPTION_BINDINGS_OUTPUT.encode()
+        self.assert_run(self.cli(source), expected)
+        self.compile(source)
+        self.assert_run(self.run_native(), expected)
+
+    def test_free_function_overload_fallback_matches_vm_from_saved_ir(self):
+        from tests.test_value_semantics import FREE_FUNCTION_FALLBACK_OUTPUT, FREE_FUNCTION_FALLBACK_PROGRAM
+
+        source = self.directory / "free function fallback.y"
+        source.write_text(FREE_FUNCTION_FALLBACK_PROGRAM, encoding="utf-8")
+        expected = FREE_FUNCTION_FALLBACK_OUTPUT.encode()
+        ir = self.directory / "free function fallback.ir"
+        result = self.cli(source, "--target", "ir", "-o", ir)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_run(self.cli("--from-ir", ir), expected)
+        self.compile(ir, "--from-ir")
+        self.assert_run(self.run_native(), expected)
+
+    def test_let_text_array_literals_compile_and_run_in_both_backends(self):
+        from tests.test_usability import LET_TEXT_ARRAYS_OUTPUT, LET_TEXT_ARRAYS_PROGRAM
+
+        source = self.directory / "let text arrays.y"
+        source.write_text(LET_TEXT_ARRAYS_PROGRAM, encoding="utf-8")
+        expected = LET_TEXT_ARRAYS_OUTPUT.encode()
+        self.assert_run(self.cli(source), expected)
+        self.compile(source)
+        self.assert_run(self.run_native(), expected)
+
+    def test_chained_array_slice_checks_its_own_runtime_bound(self):
+        source = self.directory / "chained slice bound.y"
+        source.write_text("int main(){auto values=[4,5,6];return values[2:][1];}", encoding="utf-8")
+        self.compile(source)
+        for result in (self.cli(source), self.run_native()):
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b"array index out of bounds (index 1, size 1)", result.stderr)
+
+    def test_default_println_overloads_coexist_with_legacy_stdio_on_native(self):
+        source = self.directory / "standard and legacy output.y"
+        source.write_text(
+            '#include <stdio.y>\n'
+            'int main(){println();println_int(7);println(false);println(3.25);println("梨🍐");'
+            'io::println();return 0;}',
+            encoding="utf-8",
+        )
+        expected = "\n7\nfalse\n3.25\n梨🍐\n\n".encode()
+        self.assert_run(self.cli(source), expected)
+        self.compile(source)
+        self.assert_run(self.run_native(), expected)
+
+    def test_typed_arithmetic_context_fills_missing_generic_results(self):
+        source = self.directory / "contextual arithmetic.y"
+        source.write_text(
+            'T initial<T>(){T value=5;return value;}\n'
+            'real fromReturn(){return initial()+0.25;}\n'
+            'real consume(real parameter){return parameter;}\n'
+            'real quotient=initial()/2;real assigned;assigned=-(initial()*1.5);\n'
+            'int parity=initial()%2;real explicitInt=initial<int>()/2;real unchanged=5/2;\n'
+            'real array[2]=[initial()/2,initial()+0.5];\n'
+            'outnum(quotient);out(32);outnum(assigned);out(32);outnum(fromReturn());out(32);'
+            'outnum(consume(initial()/2));out(32);outnum(parity);out(32);outnum(explicitInt);out(32);'
+            'outnum(unchanged);out(32);outnum(array[0]);out(32);outnum(array[1]);',
+            encoding="utf-8",
+        )
+        expected = b"2.5 -7.5 5.25 2.5 1 2 2 2.5 5.5"
+        intermediate = self.directory / "contextual arithmetic.ir"
+        result = self.cli(source, "--target", "ir", "-o", intermediate)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for path, options in ((source, ()), (intermediate, ("--from-ir",))):
+            self.assert_run(self.cli(path, *options), expected)
+            self.compile(path, *options)
+            self.assert_run(self.run_native(), expected)
+
+    def test_result_propagation_infers_generic_payload_from_destination(self):
+        source = self.directory / "contextual result.y"
+        source.write_text(
+            "import std.result as r;\n"
+            "r::Result<T> number<T>(int seed=8){ T item=seed; return r::ok(item); }\n"
+            "using Reply<T> = r::Result<T>;\n"
+            "Reply<T> greeting<T>(){ T item=u8\"早上好 🍎\"; return r::ok(item); }\n"
+            "r::Result<T> echo<T>(T value){ return r::ok(value); }\n"
+            "class Reader{ r::Result<T> read<T>() const { T item=5; return r::ok(item); } };\n"
+            "Reader reader(){return Reader();}\n"
+            "real half(real value){return value/2;}\n"
+            "r::Result<T> fail<T>(){return r::err<T>(43);}\n"
+            "r::Result<int> propagate(){int value=fail()?;return r::ok(value);}\n"
+            "r::Status main(){\n"
+            "    int count=number()?;\n"
+            "    real quotient;\n"
+            "    quotient=number(seed=7)?/2;\n"
+            "    text message=greeting()?;\n"
+            "    Reader handle;\n"
+            "    real input=half(value=handle.read()?);\n"
+            "    int chained=reader().read()?;\n"
+            "    real fromArgument=echo(3)?/2;\n"
+            "    outnum(count);out(\"|\");outnum(quotient);out(\"|\");out(message);out(\"|\");\n"
+            "    outnum(input);out(\"|\");outnum(chained);out(\"|\");outnum(fromArgument);out(\"|\");\n"
+            "    outnum(propagate().error().code);\n"
+            "    return r::success();\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        expected = "8|3.5|早上好 🍎|2.5|5|1|43".encode()
+        self.assert_run(self.cli(source, "--target", "vm"), expected)
+        self.compile(source)
+        self.assert_run(self.run_native(), expected)
+
+        missing = self.directory / "unknown result.y"
+        missing.write_text(
+            source.read_text(encoding="utf-8").replace("int count=number()?", "auto count=number()?"),
+            encoding="utf-8",
+        )
+        rejected = self.cli(missing, "--target", "vm")
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn(b"cannot infer type arguments T for 'number'", rejected.stderr)
+
+    def test_try_catch_cleans_scopes_before_running_the_nearest_handler(self):
+        source = self.directory / "recover.y"
+        source.write_text(
+            'import std.result as r;\n'
+            'int trace;\n'
+            'void mark(int code){trace=trace*10+code;}\n'
+            'class Resource{int id;void init(int value){id=value;}void close(){mark(id);}};\n'
+            'Resource acquire(int id){return Resource(id);}\n'
+            'r::Result<int> read<T>(T value){if(value==0){return r::err_with<int>(7,"缺少配置");}'
+            'return r::ok(12);}\n'
+            'auto pick(int value){try{return read(value)?;}'
+            'catch(r::Error error){return error.code;}}\n'
+            'int main(){using auto outer=acquire(9);\n'
+            'try{try{using auto inner=acquire(2);defer mark(3);read(0)?;mark(8);}'
+            'catch(r::Error error){out(error.message);out("|");outnum(trace);defer mark(4);'
+            'r::failure(6)?;}}catch(r::Error error){out("|");outnum(error.code);out("|");outnum(trace);}'
+            'out("|");outnum(pick(1));out("|");outnum(pick(0));return 0;}\n',
+            encoding="utf-8",
+        )
+        expected = "缺少配置|32|6|324|12|7".encode()
+        self.assert_run(self.cli("run", "--vm", source), expected)
+        self.compile(source)
+        self.assert_run(self.run_native(), expected)
+
+    def test_try_catch_discards_partly_evaluated_call_frames(self):
+        source = self.directory / "recover argument.y"
+        source.write_text(
+            'import std.result as r;\n'
+            'r::Result<int> missing(){return r::err<int>(2);} \n'
+            'int add(int first,int second){return first+second;}\n'
+            'int main(){int total=0;for(int i=0;i<20000;i++){'
+            'try{total+=add(1,missing()?);}catch(r::Error error){total+=error.code;}}'
+            'outnum(total);return 0;}\n',
+            encoding="utf-8",
+        )
+        self.assert_run(self.cli("run", "--vm", source), b"40000")
+        self.compile(source)
+        self.assert_run(self.run_native(), b"40000")
+
+    def test_typed_callable_results_use_storage_for_objects_arrays_and_lazy_defaults(self):
+        source = self.directory / "typed callable results.y"
+        source.write_text(
+            'import std.option as options;\n'
+            'class Reading{int value;void init(int n){value=n;}};'
+            'int calls;Reading create(int n=2){calls+=1;return Reading(n);}'
+            'auto factory(){return &create;}'
+            'Reading fallback(){return create(n=19);}'
+            'int[3] cells(int n=0){return [n,n+1,n+2];}'
+            'int main(){auto create_value=&create;auto value=create_value(42);'
+            'auto nested=factory()(11);auto array_value=&cells;auto values=array_value(8);'
+            'auto first=options::some(Reading(0)).value_or_else(&fallback);'
+            'auto last=options::none<Reading>().value_or_else(&fallback);'
+            'outnum(value.value);out("|");outnum(nested.value);out("|");'
+            'outnum(values[0]);outnum(values[1]);outnum(values[2]);out("|");'
+            'outnum(first.value);out("|");outnum(last.value);out("|");outnum(calls);return 0;}',
+            encoding="utf-8",
+        )
+        output = b"42|11|8910|0|19|3"
+        self.assert_run(self.cli(source, "--target", "vm"), output)
+        self.compile(source)
+        self.assert_run(self.run_native(), output)
+
+    def test_named_generics_keep_function_value_signatures_in_source_and_ir(self):
+        source = self.directory / "named callable.y"
+        source.write_text(
+            "int twice(int n){return n*2;} int increment(int n){return n+1;}\n"
+            "real scale(real n){return n+0.5;}\n"
+            "auto apply<F,V>(F fn,V value){return fn(value);}\n"
+            "F identity<F>(F fn){F copy=fn;return copy;}\n"
+            "F select<F>(int pick,F a,F b){return (pick != 0) ? a : b;}\n"
+            "auto optional<F>(F fn=&twice){return fn(5);}\n"
+            "void replace<F>(ref F slot,F next){slot=next;}\n"
+            "void restore(ref auto slot){ref auto alias=slot;alias=&twice;}\n"
+            "int inspect(const ref auto slot){return slot(9);}\n"
+            "class Runner{auto run<F>(F fn){return fn(3);} F bind<F>(F fn){return fn;}};\n"
+            "Runner runner;outnum(apply(&twice,21));out(32);"
+            "outnum(identity(&increment)(4));out(32);outnum(select(0,&twice,&increment)(8));out(32);"
+            "outnum(apply(&scale,1.0));out(32);outnum(optional());out(32);"
+            "outnum(runner.run(&increment));out(32);outnum(runner.bind(&twice)(6));out(32);"
+            "auto fn=&twice;replace(&fn,&increment);outnum(inspect(fn));out(32);"
+            "restore(&fn);outnum(fn(5));\n",
+            encoding="utf-8",
+        )
+        expected = b"42 5 9 1.5 10 4 12 10 10"
+        self.assert_run(self.cli(source, "--target", "vm"), expected)
+        intermediate = self.directory / "named callable.ir"
+        exported = self.cli(source, "--target", "ir", "--debug-symbols", "-o", intermediate)
+        self.assertEqual(exported.returncode, 0, exported.stderr)
+        self.assertIn("ref callable const", intermediate.read_text(encoding="utf-8"))
+        self.compile(source, "-O0")
+        self.assert_run(self.run_native(), expected)
+        self.compile(intermediate, "--from-ir", "-O3")
+        self.assert_run(self.run_native(), expected)
+
+    def test_cpp_adapter_exports_typed_wrappers_from_source_and_ir(self):
+        header = self.directory / "native adapter.hpp"
+        header.write_text(
+            "#include <cstdint>\n"
+            "namespace demo { inline int32_t scale(int32_t n) { return n * 2; } }\n",
+            encoding="utf-8",
+        )
+        source = self.directory / "adapter.y"
+        source.write_text(
+            '#include cpp "native adapter.hpp"\n'
+            'extern cpp i32 scale(i32 value) as demo::scale;\n'
+            'outnum(scale(6));\n',
+            encoding="utf-8",
+        )
+        adapter = self.directory / "exported.cpp"
+        result = self.cli(source, "--target", "cpp-adapter", "-o", adapter)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        generated = adapter.read_text(encoding="utf-8")
+        self.assertIn(f'#include "{header.as_posix()}"', generated)
+        self.assertIn("static_cast<int32_t (*)(int32_t)>(&::demo::scale)", generated)
+        self.assertIn("#line 2", generated)
+        self.assertIn('extern "C" int y_ffi_', generated)
+
+        intermediate = self.directory / "adapter.ir"
+        result = self.cli(source, "--target", "ir", "--debug-symbols", "-o", intermediate)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        result = self.cli("--from-ir", intermediate, "--target", "cpp-adapter", "-o", adapter)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(adapter.read_text(encoding="utf-8"), generated)
+
+        result = self.cli(source, "--target", "cpp-adapter", "-o", header)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b"output would overwrite header", result.stderr)
+
+    def test_header_binding_generation_round_trips_cpp_overloads_and_pointers(self):
+        from src.header_bindings import load_clang
+
+        try:
+            load_clang()
+        except OSError as error:
+            self.skipTest(str(error))
+        header = self.directory / "native api.hpp"
+        header.write_text(
+            "namespace api {\n"
+            "struct Counter { int value; };\n"
+            "inline Counter *counter() { static Counter data{4}; return &data; }\n"
+            "inline int increase(Counter &counter) { return ++counter.value; }\n"
+            "inline int scale(int);\n"
+            "inline int scale(int n) { return 3 * n; }\n"
+            "inline double scale(double n) { return n / 2; }\n"
+            "inline int unsized(int, ...) { return 0; }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        generated = self.directory / "import" / "api.y"
+        result = self.cli("bind-header", header, "--symbol", "api::counter", "--symbol", "api::increase",
+                          "--symbol", "api::scale", "--prefix", "native", "-o", generated)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        previous = generated.read_text(encoding="utf-8")
+        self.assertIn('#include cpp "../native api.hpp"', previous)
+        self.assertIn("as api::Counter;", previous)
+        self.assertIn("object_ref_native_pointer_", previous)
+        self.assertEqual(previous.count("as api::scale;"), 2)
+        source = self.directory / "caller.y"
+        source.write_text(
+            '#include "import/api.y"\n'
+            'outnum(native_api_increase(native_api_counter()));out(32);'
+            'outnum(native_api_scale_1(4));out(32);outnum(native_api_scale_2(3.5));',
+            encoding="utf-8",
+        )
+        self.compile(source)
+        self.assert_run(self.run_native(), b"5 12 1.75")
+
+        result = self.cli("bind-header", header, "--symbol", "api::unsized", "-o", generated)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b"variadic functions", result.stderr)
+        self.assertEqual(generated.read_text(encoding="utf-8"), previous)
+
+        result = self.cli("bind-header", header, "--symbol", "api::missing")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b"was not declared in the header", result.stderr)
+
+    def test_header_binding_generation_accepts_c_system_headers(self):
+        from src.header_bindings import load_clang
+
+        try:
+            load_clang()
+        except OSError as error:
+            self.skipTest(str(error))
+        generated = self.directory / "math.y"
+        result = self.cli("bind-header", "<math.h>", "--symbol", "fabs", "-o", generated)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("#include c <math.h>", generated.read_text(encoding="utf-8"))
+        source = self.directory / "absolute.y"
+        source.write_text('#include "math.y"\noutnum(ffi_fabs(-6.25));', encoding="utf-8")
+        self.compile(source)
+        self.assert_run(self.run_native(), b"6.25")
+
+    def test_header_binding_uses_the_requested_clang_target(self):
+        from src.header_bindings import load_clang
+
+        try:
+            load_clang()
+        except OSError as error:
+            self.skipTest(str(error))
+        header = self.directory / "platform.h"
+        header.write_text(
+            "#if defined(__aarch64__)\n"
+            "static inline long abi_value(void) { return 8; }\n"
+            "#else\n"
+            "static inline int abi_value(void) { return 4; }\n"
+            "#endif\n", encoding="utf-8",
+        )
+        for triple, scalar in (("aarch64-linux-gnu", "long"), ("x86_64-linux-gnu", "c_int")):
+            with self.subTest(triple=triple):
+                result = self.cli("bind-header", header, "--target", triple, "--symbol", "abi_value")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"extern c {scalar} ffi_abi_value()".encode(), result.stdout)
+        result = self.cli("bind-header", header, "--symbol", "abi_value", "--sysroot", header)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b"sysroot is not a directory", result.stderr)
+
+    def test_header_binding_imports_named_enum_constants_and_exact_64_bit_patterns(self):
+        from src.header_bindings import load_clang
+
+        try:
+            load_clang()
+        except OSError as error:
+            self.skipTest(str(error))
+        c_header = self.directory / "mask.h"
+        c_header.write_text("typedef enum { Negative=-3, Positive=17 } Mask;\n", encoding="utf-8")
+        c_bindings = self.directory / "mask-bindings.y"
+        result = self.cli("bind-header", c_header, "--enum", "Mask", "-o", c_bindings)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("const int ffi_Mask_Negative = -3;", c_bindings.read_text(encoding="utf-8"))
+        cpp_header = self.directory / "mode.hpp"
+        cpp_header.write_text(
+            "namespace api {\n"
+            "enum class Mode:unsigned long long { Normal=7, Max=~0ull, Flag=1ull<<63 };\n"
+            "inline unsigned long long bits(Mode m) { return static_cast<unsigned long long>(m); }\n"
+            "}\n", encoding="utf-8",
+        )
+        cpp_bindings = self.directory / "mode-bindings.y"
+        result = self.cli("bind-header", cpp_header, "--symbol", "api::bits", "--enum", "api::Mode", "-o", cpp_bindings)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("const int ffi_api_Mode_Flag = -9223372036854775808;", cpp_bindings.read_text(encoding="utf-8"))
+        source = self.directory / "mode.y"
+        source.write_text(
+            '#include "mask-bindings.y"\n#include "mode-bindings.y"\n'
+            'outnum(ffi_Mask_Negative);out(32);outnum(ffi_Mask_Positive);out(32);'
+            'outnum(ffi_api_bits(ffi_api_Mode_Normal));out(32);outnum(ffi_api_bits(ffi_api_Mode_Max));out(32);'
+            'outnum(ffi_api_bits(ffi_api_Mode_Flag));', encoding="utf-8",
+        )
+        self.compile(source)
+        self.assert_run(self.run_native(), b"-3 17 7 -1 -9223372036854775808")
+
+    def test_header_binding_imports_integer_macros_and_scoped_constants(self):
+        from src.header_bindings import load_clang
+
+        try:
+            load_clang()
+        except OSError as error:
+            self.skipTest(str(error))
+        header = self.directory / "limits.hpp"
+        header.write_text(
+            "#define MASK (~0ull)\n#define LONG_BYTES sizeof(long)\n"
+            "namespace config { struct Flags { static constexpr bool enabled = true; }; }\n",
+            encoding="utf-8",
+        )
+        bindings = self.directory / "limits.y"
+        result = self.cli("bind-header", header, "--target", "x86_64-pc-windows-msvc",
+                          "--constant", "MASK", "--constant", "LONG_BYTES",
+                          "--constant", "config::Flags::enabled", "-o", bindings)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        source = self.directory / "app.y"
+        source.write_text(
+            '#include "limits.y"\nint cells[ffi_LONG_BYTES];'
+            'outnum(ffi_MASK);out("|");outnum(len(cells));out("|");outnum(ffi_config_Flags_enabled);',
+            encoding="utf-8",
+        )
+        vm = self.cli("run", "--vm", source)
+        self.assertEqual((vm.returncode, vm.stdout, vm.stderr), (0, b"-1|4|1", b""))
+        header.write_text(header.read_text(encoding="utf-8").replace("~0ull", "9ull"), encoding="utf-8")
+        mismatch = self.cli(source, "--target", "native", "-o", self.program)
+        self.assertEqual(mismatch.returncode, 1)
+        self.assertIn(b"Native header constant MASK changed", mismatch.stderr)
+        self.assertFalse(self.program.exists())
+
+    def test_header_binding_copies_utf8_string_constants_and_detects_drift(self):
+        from src.header_bindings import load_clang
+
+        try:
+            load_clang()
+        except OSError as error:
+            self.skipTest(str(error))
+        c_header = self.directory / "words.h"
+        c_header.write_text(r'#define NOTICE "\u732b" "\0" "a"' "\n", encoding="utf-8")
+        cpp_header = self.directory / "words.hpp"
+        cpp_header.write_text(r'namespace label { constexpr char title[] = "\u679c" "\0" "b"; }' "\n",
+                              encoding="utf-8")
+        for header, name, output in ((c_header, "NOTICE", "c-words.y"), (cpp_header, "label::title", "cpp-words.y")):
+            result = self.cli("bind-header", header, "--constant", name, "-o", output)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        source = self.directory / "app.y"
+        source.write_text('#include "c-words.y"\n#include "cpp-words.y"\nout(ffi_NOTICE);out(ffi_label_title);',
+                          encoding="utf-8")
+        output = "猫\0a果\0b".encode()
+        self.assert_run(self.cli(source, "--target", "vm"), output)
+        self.compile(source)
+        self.assert_run(self.run_native(), output)
+
+        cpp_header.write_text(r'namespace label { constexpr char title[] = "\u84dd" "\0" "b"; }' "\n",
+                              encoding="utf-8")
+        failure = self.cli(source, "--target", "native", "-o", self.program)
+        self.assertEqual(failure.returncode, 1)
+        self.assertIn(b"Native header constant label::title changed", failure.stderr)
+        self.assert_run(self.run_native(), output)
+        cpp_header.write_text(r'namespace label { constexpr char title[] = "\u679c" "\0" "b"; }' "\n",
+                              encoding="utf-8")
+
+        c_header.write_text(r'#define NOTICE "\u72d7" "\0" "a"' "\n", encoding="utf-8")
+        self.compile(source)
+        failure = self.run_native()
+        self.assertEqual((failure.returncode, failure.stdout), (1, b""))
+        self.assertIn(b"before main: Native header constant NOTICE changed", failure.stderr)
+
+    def test_header_binding_uses_native_build_profile_and_command_line_overrides(self):
+        from src.header_bindings import load_clang
+
+        try:
+            load_clang()
+        except OSError as error:
+            self.skipTest(str(error))
+        include = self.directory / "native headers"
+        include.mkdir()
+        (include / "configuration.hpp").write_text("template<class T> concept Enabled = true;\n", encoding="utf-8")
+        header = self.directory / "mode.hpp"
+        header.write_text(
+            '#include <configuration.hpp>\n#if MODE == 2\ninline double mode(){return 3.5;}\n'
+            '#else\ninline long mode(){return 7;}\n#endif\n', encoding="utf-8",
+        )
+        manifest = self.directory / "yproject.toml"
+        manifest.write_text(
+            '[native]\ndefines=["MODE=1"]\n[profiles.debug.native]\n'
+            'include_dirs=["native headers"]\ndefines=["MODE=2"]\ncpp_standard="20"\n',
+            encoding="utf-8",
+        )
+        bindings = self.directory / "mode-bindings.y"
+        options = ("--project", manifest, "--build-profile", "debug", "--symbol", "mode")
+        result = self.cli("bind-header", header, *options, "-o", bindings)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("extern cpp real ffi_mode()", bindings.read_text(encoding="utf-8"))
+        override = self.cli("bind-header", header, *options, "-D", "MODE=3")
+        self.assertEqual(override.returncode, 0, override.stderr)
+        self.assertIn(b"extern cpp long ffi_mode()", override.stdout)
+        source = self.directory / "mode.y"
+        source.write_text('#include "mode-bindings.y"\noutnum(ffi_mode());', encoding="utf-8")
+        self.compile(source, "--project", manifest, "--build-profile", "debug")
+        self.assert_run(self.run_native(), b"3.5")
+
+    def test_header_binding_recipe_generates_and_packages_project_relative_files(self):
+        from src.header_bindings import load_clang
+
+        try:
+            load_clang()
+        except OSError as error:
+            self.skipTest(str(error))
+        manifest = self.directory / "yproject.toml"
+        contents = (
+            '[library]\nname="counter"\nversion="1.0.0"\n'
+            '[project]\ninclude_dirs=["lib"]\n'
+            '[bindings.counter]\nheader="vendor/counter.h"\nsymbols=["counter"]\n'
+            'prefix="native"\noutput="lib/internal/counter.y"\n'
+        )
+        manifest.write_text(contents, encoding="utf-8")
+        header = self.directory / "vendor" / "counter.h"
+        header.parent.mkdir()
+        header.write_text("static int counter(void) { return 42; }\n", encoding="utf-8")
+        generated = self.cli("bind-header", "--binding", "counter")
+        self.assertEqual(generated.returncode, 0, generated.stderr)
+        default = self.directory / "lib" / "internal" / "counter.y"
+        source = default.read_text(encoding="utf-8")
+        self.assertIn('#include c "../../vendor/counter.h"', source)
+        self.assertIn("native_counter() as counter;", source)
+
+        explicit = self.directory / "alternate.y"
+        override = self.cli("bind-header", "--binding", "counter", "--prefix", "alt", "-o", explicit)
+        self.assertEqual(override.returncode, 0, override.stderr)
+        self.assertIn("alt_counter() as counter;", explicit.read_text(encoding="utf-8"))
+        self.assertEqual(default.read_text(encoding="utf-8"), source)
+        rejected = self.cli("bind-header", "--binding", "counter", "-o", manifest)
+        self.assertEqual(rejected.returncode, 1)
+        self.assertEqual(manifest.read_text(encoding="utf-8"), contents)
+
+        bundle = self.directory / "counter.ylib"
+        packed = self.cli("lib", "pack", "--project", manifest, "-o", bundle)
+        self.assertEqual(packed.returncode, 0, packed.stderr)
+        with ZipFile(bundle) as archive:
+            self.assertEqual(archive.read("files/vendor/counter.h"), header.read_bytes())
+            self.assertEqual(archive.read("files/lib/internal/counter.y"), default.read_bytes())
+
+    def test_header_binding_imports_explicit_cpp_template_instances(self):
+        from src.header_bindings import load_clang
+
+        try:
+            load_clang()
+        except OSError as error:
+            self.skipTest(str(error))
+        header = self.directory / "templates.hpp"
+        header.write_text(
+            "namespace api {\n"
+            "template<class T, int Bias> T adjust(T value) { return value + Bias; }\n"
+            "struct Meter { int bias;\n"
+            "    template<class T> T read(T value) const & { return value + bias; }\n"
+            "};\n"
+            "inline const Meter* sensor() { static const Meter meter{4}; return &meter; }\n"
+            "template<class T> struct Box {\n"
+            "    template<class U> static U scale(U value) { return value * sizeof(T); }\n"
+            "};\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        bindings = self.directory / "templates-bindings.y"
+        result = self.cli("bind-header", header, "--symbol", "api::adjust<double, 2>",
+                          "--symbol", "api::Meter::read<double>", "--symbol", "api::sensor",
+                          "--symbol", "api::Box<char>::scale<int>", "-o", bindings)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = bindings.read_text(encoding="utf-8")
+        self.assertIn("as api::adjust<double,2>;", text)
+        self.assertIn("as const_method api::Meter::read<double> &;", text)
+        self.assertIn("as api::Box<char>::scale<int>;", text)
+        source = self.directory / "use-templates.y"
+        source.write_text(
+            '#include "templates-bindings.y"\n'
+            'outnum(ffi_api_adjust_double_2(1.25));out(32);'
+            'outnum(ffi_api_Meter_read_double(ffi_api_sensor(),2.5));out(32);'
+            'outnum(ffi_api_Box_char_scale_int(9));',
+            encoding="utf-8",
+        )
+        self.compile(source)
+        self.assert_run(self.run_native(), b"3.25 6.5 9")
+        failed = self.cli("bind-header", header, "--symbol", "api::adjust<double>", "-o", bindings)
+        self.assertEqual(failed.returncode, 1)
+        self.assertEqual(bindings.read_text(encoding="utf-8"), text)
+
+    def test_header_binding_selects_exact_cpp_overloads_by_signature(self):
+        from src.header_bindings import load_clang
+
+        try:
+            load_clang()
+        except OSError as error:
+            self.skipTest(str(error))
+        header = self.directory / "overloads.hpp"
+        header.write_text(
+            "namespace api {\n"
+            "inline int choose(int n) { return n + 2; }\n"
+            "inline double choose(double n) { return n + .25; }\n"
+            "template<class T> T combine(T value) { return value + 3; }\n"
+            "template<class T> T combine(T first,T second) { return first * second; }\n"
+            "struct Meter {\n"
+            "    double read(double n) const & { return n + .75; }\n"
+            "    int read(int n) const & { return n + 100; }\n"
+            "};\n"
+            "inline const Meter* sensor() { static const Meter m{}; return &m; }\n"
+            "}\n", encoding="utf-8")
+        output = self.directory / "selected-bindings.y"
+        result = self.cli("bind-header", header, "--symbol", "api::sensor",
+                          "--overload", "api::choose=double(double)", "--overload", "api::choose=int(int)",
+                          "--overload", "api::combine<int>=int(int,int)",
+                          "--overload", "api::Meter::read=double(api::Meter::*)(double) const &", "-o", output)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        generated = output.read_text(encoding="utf-8")
+        self.assertIn("real ffi_api_choose_1(real)", generated)
+        self.assertIn("c_int ffi_api_choose_2(c_int)", generated)
+        self.assertIn("c_int ffi_api_combine_int(c_int, c_int)", generated)
+        self.assertIn("as const_method api::Meter::read &;", generated)
+        source = self.directory / "selected.y"
+        source.write_text(
+            '#include "selected-bindings.y"\n'
+            'outnum(ffi_api_choose_1(1.25));out(32);outnum(ffi_api_choose_2(9));out(32);'
+            'outnum(ffi_api_combine_int(5,3));out(32);outnum(ffi_api_Meter_read(ffi_api_sensor(),2.5));',
+            encoding="utf-8")
+        self.compile(source)
+        self.assert_run(self.run_native(), b"1.5 11 15 3.25")
+        bad = self.cli("bind-header", header, "--overload", "api::choose=void(double)", "-o", output)
+        self.assertEqual(bad.returncode, 1)
+        self.assertEqual(output.read_text(encoding="utf-8"), generated)
+
+    def test_header_binding_explicit_c_text_parameters_and_results(self):
+        from src.header_bindings import load_clang
+
+        try:
+            load_clang()
+        except OSError as error:
+            self.skipTest(str(error))
+        header = self.directory / "native-text.h"
+        header.write_text(
+            "#include <stddef.h>\n#include <wchar.h>\n"
+            "static size_t bytes(const char* text) { size_t n=0; while(text[n]) ++n; return n; }\n"
+            "static const char* echo(const char* text) { return text; }\n"
+            "static const wchar_t* wide(const wchar_t* text) { return text; }\n",
+            encoding="utf-8",
+        )
+        bindings = self.directory / "text-bindings.y"
+        result = self.cli("bind-header", header, "--symbol", "bytes", "--symbol", "echo", "--symbol", "wide",
+                          "--c-string", "bytes:1", "--c-string", "echo:1", "--c-string", "echo:return",
+                          "--c-string", "wide:1", "--c-string", "wide:return", "-o", bindings)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        contents = bindings.read_text(encoding="utf-8")
+        self.assertIn("size_t ffi_bytes(auto_cstr)", contents)
+        self.assertIn("cstr ffi_echo(auto_cstr)", contents)
+        self.assertIn("wcstr ffi_wide(auto_wcstr)", contents)
+        source = self.directory / "use-text.y"
+        source.write_text(
+            '#include "text-bindings.y"\n'
+            'int decoded[3];outnum(ffi_bytes("雪😀"));out(32);'
+            'outnum(ffi_echo("雪😀",&decoded[0],3));out(32);out(decoded[0]);out(decoded[1]);out(32);'
+            'outnum(ffi_wide("😀雪",&decoded[0],3));out(32);out(decoded[0]);out(decoded[1]);',
+            encoding="utf-8",
+        )
+        self.compile(source)
+        self.assert_run(self.run_native(), "7 2 雪😀 2 😀雪".encode())
+        failed = self.cli("bind-header", header, "--symbol", "bytes", "--c-string", "bytes:return", "-o", bindings)
+        self.assertEqual(failed.returncode, 1)
+        self.assertIn(b"C string result requires", failed.stderr)
+        self.assertEqual(bindings.read_text(encoding="utf-8"), contents)
+
+    def test_header_binding_copies_text_into_an_array_with_inferred_capacity(self):
+        from src.header_bindings import load_clang
+
+        try:
+            load_clang()
+        except OSError as error:
+            self.skipTest(str(error))
+        header = self.directory / "message.h"
+        header.write_text("static const char* echo(const char* value) { return value; }\n", encoding="utf-8")
+        bindings = self.directory / "message.y"
+        result = self.cli("bind-header", header, "--symbol", "echo", "--c-string", "echo:1",
+                          "--text-output", "echo", "-o", bindings)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("auto_cstr ffi_echo(auto_cstr)", bindings.read_text(encoding="utf-8"))
+        source = self.directory / "text-caller.y"
+        source.write_text(
+            '#include "message.y"\n'
+            'int points[4]=[65,66,67,68];'
+            'outnum(ffi_echo("雪😀",slice(points,1,2)));out(32);'
+            'out(points[0]);out(points[1]);out(points[2]);out(points[3]);out(32);'
+            'outnum(ffi_echo("too long",points));out(32);out(points[1]);',
+            encoding="utf-8",
+        )
+        self.compile(source)
+        self.assert_run(self.run_native(), "2 A雪😀D -2 雪".encode())
+
+        source.write_text('#include "message.y"\nvoid reject(const int points[]) { ffi_echo("A",points); }',
+                          encoding="utf-8")
+        rejected = self.cli(source, "--target", "ir")
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn(b"read-only view", rejected.stderr)
+
+    def test_header_binding_imports_dynamic_and_fixed_cpp_spans(self):
+        from src.header_bindings import load_clang
+
+        try:
+            load_clang()
+        except OSError as error:
+            self.skipTest(str(error))
+        header = self.directory / "views.hpp"
+        header.write_text(
+            "#include <span>\n"
+            "namespace api {\n"
+            "inline int total(std::span<const int, 3> values) { return values[0]+values[1]+values[2]; }\n"
+            "inline void bump(std::span<double> values) { for (auto& value : values) value += 0.5; }\n"
+            "struct Item { double amount; };\n"
+            "inline const std::span<const Item, 2>& sample() {\n"
+            "    static constexpr Item values[]{{1.25}, {3.5}};\n"
+            "    static const std::span<const Item, 2> view(values); return view;\n"
+            "}\n"
+            "inline std::span<const int> tail(std::span<const int> values) { return values.subspan(1); }\n"
+            "using ReadView = std::span<const int>;\n"
+            "inline const ReadView& identity(const ReadView& values) { return values; }\n"
+            "inline void change(const std::span<double, 2>& values) { values[1] += 2.5; }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        bindings = self.directory / "spans.y"
+        result = self.cli("bind-header", header, "--cpp-standard", "20", "--symbol", "api::total",
+                          "--symbol", "api::bump", "--symbol", "api::sample", "--symbol", "api::tail",
+                          "--symbol", "api::identity", "--symbol", "api::change", "-o", bindings)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = bindings.read_text(encoding="utf-8")
+        self.assertIn("std_span_in_c_int_3", text)
+        self.assertIn("std_span_inout_real", text)
+        self.assertIn("std_span_ref_in_ffi_record_api_total_1_2", text)
+        self.assertIn("std_span_ref_in_c_int ffi_api_identity(std_span_ref_in_c_int)", text)
+        self.assertIn("std_span_ref_inout_real_2", text)
+        source = self.directory / "use-spans.y"
+        source.write_text(
+            '#include "spans.y"\n'
+            'auto values=[1,2,3];outnum(ffi_api_total(values));out(32);'
+            'auto realValues=[1.25,5.25];ffi_api_bump(realValues);outnum(realValues[1]);out(32);'
+            'auto items=ffi_api_sample();outnum(items[1].amount);out(32);'
+            'int output[2];outnum(ffi_api_tail(values,output));out(32);outnum(output[1]);out(32);'
+            'int whole[3];outnum(ffi_api_identity(values,whole));out(32);outnum(whole[2]);out(32);'
+            'ffi_api_change(realValues);outnum(realValues[1]);',
+            encoding="utf-8",
+        )
+        intermediate = self.directory / "span-references.ir"
+        exported = self.cli(source, "--target", "ir", "-o", intermediate)
+        self.assertEqual(exported.returncode, 0, exported.stderr)
+        self.compile(source)
+        self.assert_run(self.run_native(), b"6 5.75 3.5 2 3 3 3 8.25")
+        self.compile(intermediate, "--from-ir")
+        self.assert_run(self.run_native(), b"6 5.75 3.5 2 3 3 3 8.25")
+
+    def test_header_binding_reuses_c_cpp_compilation_database_settings(self):
+        from src.header_bindings import load_clang
+
+        try:
+            load_clang()
+        except OSError as error:
+            self.skipTest(str(error))
+        build_dir = self.directory / "native build"
+        include = build_dir / "generated headers"
+        include.mkdir(parents=True)
+        (include / "feature.hpp").write_text("#define VALUE 3\n", encoding="utf-8")
+        header = self.directory / "api.h"
+        header.write_text(
+            '#include <feature.hpp>\n'
+            '#if !defined(ENABLE_API) || (__cplusplus < 202002L && (!defined(_MSVC_LANG) || _MSVC_LANG < 202002L))\n'
+            '#error wrong compile settings\n#endif\n'
+            'namespace api { inline double read(double value){return value + VALUE + ENABLE_API;} }\n', encoding="utf-8",
+        )
+        cpp = self.directory / "source file.cpp"
+        cpp.write_text('#include "api.h"\n', encoding="utf-8")
+        other = self.directory / "other.c"
+        other.write_text("int other(void){return 0;}\n", encoding="utf-8")
+        database = build_dir / "compile_commands.json"
+        entry = {"directory": str(build_dir), "file": str(cpp), "arguments": [
+            "unused-c++", "-I", include.name, "-DENABLE_API=2", "-std=c++20", "-c", str(cpp), "-o", "native.o",
+        ]}
+        entries = [entry, {"directory": str(build_dir), "file": str(other), "arguments": ["unused-cc", str(other)]}]
+        database.write_text(json.dumps(entries), encoding="utf-8")
+        output = self.directory / "build-settings.y"
+        options = ("--symbol", "api::read", "-o", output)
+        ambiguous = self.cli("bind-header", header, "--compile-db", build_dir, *options)
+        self.assertEqual(ambiguous.returncode, 1)
+        self.assertIn(b"choose a source with --compile-unit", ambiguous.stderr)
+        generated = self.cli("bind-header", header, "--compile-db", database, "--compile-unit", cpp, *options)
+        self.assertEqual(generated.returncode, 0, generated.stderr)
+        self.assertIn("extern cpp real ffi_api_read(real) as api::read;", output.read_text(encoding="utf-8"))
+        database.write_text(json.dumps([entry]), encoding="utf-8")
+        single = self.cli("bind-header", header, "--compile-db", build_dir, "--symbol", "api::read")
+        self.assertEqual(single.returncode, 0, single.stderr)
+        self.assertFalse((build_dir / "native.o").exists())
+        caller = self.directory / "example.y"
+        caller.write_text('#include "build-settings.y"\noutnum(ffi_api_read(2.25));', encoding="utf-8")
+        self.compile(caller, "--native-include-dir", include, "--native-define", "ENABLE_API=2", "--cpp-standard", "20")
+        self.assert_run(self.run_native(), b"7.25")
+
+    def test_header_binding_infers_c_and_cpp_callback_signatures(self):
+        from src.header_bindings import load_clang
+
+        try:
+            load_clang()
+        except OSError as error:
+            self.skipTest(str(error))
+        c_header = self.directory / "callback.h"
+        c_header.write_text(
+            "typedef double (*TransformC)(const void *, double);\n"
+            "static inline double apply_c(TransformC fn, double x) { return fn(0, x); }\n"
+            "typedef double (*Bad)(double, ...);\n"
+            "static inline double unsupported(Bad fn, double x) { return fn(x); }\n",
+            encoding="utf-8",
+        )
+        cpp_header = self.directory / "callback.hpp"
+        cpp_header.write_text(
+            "#include <functional>\nnamespace api {\n"
+            "using Transform = std::function<double(double)>;\n"
+            "inline double apply(const Transform &fn, double x) { return fn(x) + 0.5; }\n"
+            "inline const int &modify(int &value) { value += 4; return value; }\n"
+            "inline const double &measure(const double &value) { return value; }\n}\n",
+            encoding="utf-8",
+        )
+        c_bindings = self.directory / "callback-c.y"
+        cpp_bindings = self.directory / "callback-cpp.y"
+        c_result = self.cli("bind-header", c_header, "--all", "--skip-unsupported", "-o", c_bindings)
+        self.assertEqual(c_result.returncode, 0, c_result.stderr)
+        self.assertIn(b"skipped unsupported: callback requires a non-variadic prototype", c_result.stderr)
+        self.assertIn("extern callback", c_bindings.read_text(encoding="utf-8"))
+        cpp_result = self.cli("bind-header", cpp_header, "--symbol", "api::apply",
+                              "--symbol", "api::modify", "--symbol", "api::measure", "-o", cpp_bindings)
+        self.assertEqual(cpp_result.returncode, 0, cpp_result.stderr)
+        bindings = cpp_bindings.read_text(encoding="utf-8")
+        self.assertIn("std_function_ref_ffi_callback_", bindings)
+        self.assertIn("constref_c_int ffi_api_modify(ref_c_int)", bindings)
+        self.assertIn("constref_real ffi_api_measure(constref_real)", bindings)
+        source = self.directory / "callback.y"
+        source.write_text(
+            '#include "callback-c.y"\n#include "callback-cpp.y"\n'
+            'real pass(int pointer,real x){return x+pointer;}real twice(real x){return x*2;}'
+            'auto c_callback(){return &pass;} auto cpp_callback(){return &twice;}'
+            'auto fn=cpp_callback();outnum(ffi_apply_c(c_callback(),2.25));out(32);outnum(ffi_api_apply(fn,3));out(32);'
+            'int integer=3;real number=1.25;outnum(ffi_api_modify(&integer));out(32);outnum(integer);out(32);'
+            'outnum(ffi_api_measure(number));',
+            encoding="utf-8",
+        )
+        self.compile(source)
+        self.assert_run(self.run_native(), b"2.25 6.5 7 7 1.25")
+
+    def test_header_binding_converts_cpp_strings_and_views(self):
+        from src.header_bindings import load_clang
+
+        try:
+            load_clang()
+        except OSError as error:
+            self.skipTest(str(error))
+        header = self.directory / "text.hpp"
+        header.write_text(
+            "#include <string>\n#include <string_view>\nnamespace api {\n"
+            'inline std::string greet(std::string name) { return "hi " + name; }\n'
+            "inline std::size_t bytes(std::string_view input) { return input.size(); }\n"
+            "inline std::size_t wide(const std::wstring &input) { return input.size(); }\n"
+            "inline const std::string_view& echo(const std::string_view& input) { return input; }\n"
+            "inline const std::wstring_view& wide_echo(const std::wstring_view& input) { return input; }\n"
+            "inline const std::u16string_view& utf16_echo(const std::u16string_view& input) { return input; }\n"
+            'inline std::string_view fixed() { return "OK"; }\n}\n',
+            encoding="utf-8",
+        )
+        bindings = self.directory / "text-bindings.y"
+        result = self.cli("bind-header", header, "--all", "--namespace", "api", "-o", bindings)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        generated = bindings.read_text(encoding="utf-8")
+        self.assertIn("std_string ffi_api_greet(auto_std_string)", generated)
+        self.assertIn("ffi_api_bytes(auto_std_string_view)", generated)
+        self.assertIn("ffi_api_wide(auto_std_wstring_ref)", generated)
+        self.assertIn("std_string_view_ref ffi_api_echo(auto_std_string_view_ref)", generated)
+        self.assertIn("std_wstring_view_ref ffi_api_wide_echo(auto_std_wstring_view_ref)", generated)
+        self.assertIn("std_u16string_view_ref ffi_api_utf16_echo(auto_std_u16string_view_ref)", generated)
+        source = self.directory / "text.y"
+        source.write_text(
+            '#include "text-bindings.y"\nint output[16];'
+            'int length=ffi_api_greet("雪",output,16);for(int i=0;i<length;i++){out(output[i]);}'
+            'out(32);outnum(ffi_api_bytes("雪"));out(32);outnum(ffi_api_wide("A雪"));out(32);'
+            'length=ffi_api_fixed(output,16);for(int i=0;i<length;i++){out(output[i]);}'
+            'out(32);length=ffi_api_echo("雪😀",output,16);for(int i=0;i<length;i++){out(output[i]);}'
+            'out(32);length=ffi_api_wide_echo("😀雪",output,16);for(int i=0;i<length;i++){out(output[i]);}'
+            'out(32);length=ffi_api_utf16_echo("A😀",output,16);for(int i=0;i<length;i++){out(output[i]);}',
+            encoding="utf-8",
+        )
+        self.compile(source)
+        self.assert_run(self.run_native(), "hi 雪 3 2 OK 雪😀 😀雪 A😀".encode("utf-8"))
+
+    def test_header_binding_infers_nested_cpp_value_containers(self):
+        from src.header_bindings import load_clang
+
+        try:
+            load_clang()
+        except OSError as error:
+            self.skipTest(str(error))
+        header = self.directory / "values.hpp"
+        header.write_text(
+            "#include <optional>\n#include <tuple>\n#include <utility>\n#include <variant>\nnamespace api {\n"
+            "using Result = std::optional<std::pair<int,double>>;\n"
+            "inline Result make(int n) { return std::pair<int,double>(n,n+0.25); }\n"
+            "inline void adjust(Result &entry) { entry->first+=2; entry->second+=1; }\n"
+            "inline std::tuple<int,std::optional<double>> tuple_value() { return {6,4.5}; }\n"
+            "inline std::variant<int,double> choice() { return 1.75; }\n}\n",
+            encoding="utf-8",
+        )
+        bindings = self.directory / "value-bindings.y"
+        result = self.cli("bind-header", header, "--all", "--namespace", "api", "-o", bindings)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        generated = bindings.read_text(encoding="utf-8")
+        for declaration in ("extern optional", "extern record value", "extern tuple", "extern variant"):
+            self.assertIn(declaration, generated)
+        source = self.directory / "values.y"
+        source.write_text(
+            '#include "value-bindings.y"\n'
+            'auto item=ffi_api_make(5);outnum(item.present);out(32);ffi_api_adjust(&item);'
+            'outnum(item.value.first);out(32);outnum(item.value.second);out(32);'
+            'auto tuple=ffi_api_tuple_value();outnum(tuple.item0);out(32);outnum(tuple.item1.value);out(32);'
+            'auto selected=ffi_api_choice();outnum(selected.index);out(32);outnum(selected.item1);',
+            encoding="utf-8",
+        )
+        self.compile(source)
+        self.assert_run(self.run_native(), b"1 7 6.25 6 4.5 1 1.75")
+
+    def test_c_complex_values_round_trip_float_formats_and_nested_arrays(self):
+        from src.header_bindings import load_clang
+
+        try:
+            load_clang()
+        except OSError as error:
+            self.skipTest(str(error))
+        if Path(compiler_command(self.target, None)[0]).stem.lower() == "cl":
+            self.skipTest("requires a native C compiler with C99 complex types")
+        header = self.directory / "waves.h"
+        header.write_text(r"""
+            typedef double _Complex Wave;
+            typedef float _Complex Ripple;
+            typedef long double _Complex DeepWave;
+            static inline Wave wave(double re, double im) {
+                Wave result; __real__ result=re; __imag__ result=im; return result;
+            }
+            static inline Ripple ripple(float re, float im) {
+                Ripple result; __real__ result=re; __imag__ result=im; return result;
+            }
+            static inline DeepWave deep(long double re, long double im) {
+                DeepWave result; __real__ result=re; __imag__ result=im; return result;
+            }
+            static inline Wave rotate(Wave value) { return wave(-__imag__ value,__real__ value); }
+            static inline Ripple twin(Ripple value) { return value; }
+            struct Tray { Wave points[2]; Ripple small; int marker; };
+            static inline struct Tray tray(void) {
+                struct Tray value={{wave(1,2),wave(3,4)},ripple(0.125f,-0.0f),9};
+                return value;
+            }
+            static inline struct Tray echo(struct Tray value) { return value; }
+            """, encoding="utf-8")
+        bound = self.directory / "binding.y"
+        symbols = ("wave", "ripple", "deep", "rotate", "twin", "tray", "echo")
+        arguments = [part for symbol in symbols for part in ("--symbol", symbol)]
+        result = self.cli("bind-header", header, *arguments, "-o", bound)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        declarations = bound.read_text(encoding="utf-8")
+        self.assertIn("(real32 re, real32 im) as float _Complex;", declarations)
+        self.assertIn("(real re, real im) as double _Complex;", declarations)
+        self.assertIn("(long_double re, long_double im) as long double _Complex;", declarations)
+        self.assertEqual(declarations.count(") as double _Complex;"), 1)
+
+        source = self.directory / "waves.y"
+        source.write_text(r"""
+            #include "binding.y"
+            int main() {
+                auto original=ffi_wave(1.25,-0.0);
+                auto rotated=ffi_rotate(original);
+                println(original.re);
+                println(real_bits(original.im));
+                println(real_bits(rotated.re));
+                println(rotated.im);
+                auto tiny=ffi_ripple(0.1,-0.0);
+                auto copied=ffi_twin(tiny);
+                println(real_bits(copied.re));
+                println(real_bits(copied.im));
+                auto storage=ffi_tray();
+                storage.points[0].re=12.5;
+                storage.points[1].im=-6.25;
+                auto mirrored=ffi_echo(storage);
+                println(mirrored.points[0].re);
+                println(mirrored.points[1].im);
+                println(mirrored.small.re);
+                println(real_bits(mirrored.small.im));
+                println(mirrored.marker);
+                auto long_value=ffi_deep(102.25,-17.5);
+                println(long_value.re);
+                println(long_value.im);
+                return 0;
+            }
+            """, encoding="utf-8")
+        intermediate = self.directory / "complex data.ir"
+        result = self.cli(source, "--target", "ir", "-o", intermediate)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("double%20_Complex", intermediate.read_text(encoding="utf-8"))
+        self.compile(intermediate, "--from-ir")
+        float32 = unpack("<f", pack("<f", 0.1))[0]
+        expected_bits, = unpack("<q", pack("<d", float32))
+        minus_zero = -(1 << 63)
+        expected = (f"1.25\n{minus_zero}\n0\n1.25\n{expected_bits}\n{minus_zero}\n"
+                    f"12.5\n-6.25\n0.125\n{minus_zero}\n9\n102.25\n-17.5\n")
+        self.assert_run(self.run_native(), expected.encode())
+
+    def test_header_binding_generates_cpp_complex_clock_and_bitset_records(self):
+        from src.header_bindings import load_clang
+
+        try:
+            load_clang()
+        except OSError as error:
+            self.skipTest(str(error))
+        header = self.directory / "numeric.hpp"
+        header.write_text(
+            "#include <bitset>\n#include <chrono>\n#include <complex>\n#include <optional>\nnamespace numeric {\n"
+            "using Segment = std::chrono::duration<double, std::ratio<1,100>>;\n"
+            "using Stamp = std::chrono::time_point<std::chrono::steady_clock, Segment>;\n"
+            "inline std::optional<std::complex<float>> wave() { return std::complex<float>(4,-2.5f); }\n"
+            "inline void conjugate(std::complex<float>& value) { value = std::conj(value); }\n"
+            "inline Stamp stamp() { return Stamp(Segment(22.5)); }\n"
+            "inline double ticks(const Stamp& stamp) { return stamp.time_since_epoch().count(); }\n"
+            "inline std::bitset<70> mask() { return std::bitset<70>().set(66); }\n"
+            "inline bool marked(const std::bitset<70>& mask) { return mask.test(66) && mask.test(0); }\n}\n",
+            encoding="utf-8",
+        )
+        bindings = self.directory / "numeric-bindings.y"
+        result = self.cli("bind-header", header, "--all", "--namespace", "numeric", "-o", bindings)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        generated = bindings.read_text(encoding="utf-8")
+        for declaration in ("std::complex<float>", "real32 re, real32 im", "std::chrono::duration<",
+                            "std::chrono::time_point<", "bool bits[70]", "std::bitset<70>"):
+            self.assertIn(declaration, generated)
+        source = self.directory / "numeric.y"
+        source.write_text(
+            '#include "numeric-bindings.y"\n'
+            'auto got=ffi_numeric_wave();outnum(got.present);out(32);'
+            'auto wave=got.value;ffi_numeric_conjugate(&wave);'
+            'outnum(wave.re);out(32);outnum(wave.im);out(32);'
+            'auto stamp=ffi_numeric_stamp();outnum(stamp.sinceEpoch.ticks);out(32);'
+            'stamp.sinceEpoch.ticks=7.25;outnum(ffi_numeric_ticks(stamp));out(32);'
+            'auto bits=ffi_numeric_mask();outnum(bits.bits[66]);out(32);'
+            'bits.bits[0]=true;outnum(ffi_numeric_marked(bits));',
+            encoding="utf-8",
+        )
+        self.compile(source)
+        self.assert_run(self.run_native(), b"1 4 2.5 22.5 7.25 1 1")
+
+    def test_header_binding_imports_typed_float_and_boolean_references(self):
+        from src.header_bindings import load_clang
+
+        try:
+            load_clang()
+        except OSError as error:
+            self.skipTest(str(error))
+        header = self.directory / "typed-references.hpp"
+        header.write_text(
+            "namespace scalars {\n"
+            "inline const float &modify(float &value,const float &initial) {\n"
+            "    value += &value==&initial ? 0.5f : 10.0f;\n    return value;\n}\n"
+            "inline const bool &flip(bool &value,const bool &initial) {\n"
+            "    value = &value==&initial ? !initial : true;\n    return value;\n}\n}\n",
+            encoding="utf-8",
+        )
+        c_source = self.directory / "multiply.c"
+        c_source.write_text("void times_two(float *value) { *value *= 2; }\n", encoding="utf-8")
+        bindings = self.directory / "typed-references.y"
+        result = self.cli("bind-header", header, "--all", "--namespace", "scalars", "-o", bindings)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        generated = bindings.read_text(encoding="utf-8")
+        self.assertIn("constref_real32 ffi_scalars_modify(ref_real32, constref_real32)", generated)
+        self.assertIn("constref_boolean ffi_scalars_flip(ref_boolean, constref_boolean)", generated)
+        source = self.directory / "use-references.y"
+        source.write_text(
+            '#include "typed-references.y"\n'
+            'extern c void times_two(inout_real32 value);\n'
+            'extern cpp constref_f32 legacy_float(ref_f32 value,constref_f32 initial) as scalars::modify;\n'
+            'extern cpp constref_bool legacy_bool(ref_bool value,constref_bool initial) as scalars::flip;\n'
+            'real value=2.25;auto result=ffi_scalars_modify(&value,value);outnum(result);out(32);'
+            'times_two(&value);outnum(value);out(32);'
+            'bool enabled=true;auto flipped=ffi_scalars_flip(&enabled,enabled);outnum(flipped);out(32);'
+            'outnum(enabled);out(32);int bits=0x40100000;outnum(legacy_float(&bits,&bits));out(32);'
+            'int flag=0;outnum(legacy_bool(&flag,&flag));',
+            encoding="utf-8",
+        )
+        intermediate = self.directory / "typed-references.ir"
+        result = self.cli(source, "--target", "ir", "--debug-symbols", "-o", intermediate)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("constref_real32", intermediate.read_text(encoding="utf-8"))
+        for path, options in ((source, ()), (intermediate, ("--from-ir",))):
+            self.compile(path, *options, "--native-source", c_source)
+            self.assert_run(self.run_native(), b"2.75 5.5 0 0 1076887552 1")
+
+    def test_header_binding_imports_native_pointer_output_parameters(self):
+        from src.header_bindings import load_clang
+
+        try:
+            load_clang()
+        except OSError as error:
+            self.skipTest(str(error))
+        c_header = self.directory / "c-handles.h"
+        c_header.write_text(
+            "typedef struct Counter {int value;} Counter;\n"
+            "static Counter c_value={37};\n"
+            "static inline void fill_handle(Counter **slot) { *slot=&c_value; }\n"
+            "static inline int read_handle(Counter *const *slot) { return (*slot)->value; }\n",
+            encoding="utf-8",
+        )
+        cpp_header = self.directory / "cpp-handles.hpp"
+        cpp_header.write_text(
+            "namespace cpp {\nstruct Cell {int value;};\n"
+            "inline const Cell stored{51};\n"
+            "inline void fill(const Cell *&slot) { slot=&stored; }\n"
+            "inline const Cell *const &view(const Cell *const &slot) { return slot; }\n"
+            "inline int read(const Cell *slot) { return slot->value; }\n}\n",
+            encoding="utf-8",
+        )
+        for header, binding, prefix in ((c_header, "bind-c.y", "capi"), (cpp_header, "bind-cpp.y", "cppapi")):
+            output = self.directory / binding
+            result = self.cli("bind-header", header, "--all", "--prefix", prefix, "-o", output)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        c_bindings = (self.directory / "bind-c.y").read_text(encoding="utf-8")
+        self.assertIn("fill_handle(inout_capi_pointer_", c_bindings)
+        self.assertIn("read_handle(in_capi_pointer_", c_bindings)
+        cpp_bindings = (self.directory / "bind-cpp.y").read_text(encoding="utf-8")
+        self.assertIn("cppapi_cpp_fill(ref_cppapi_pointer_", cpp_bindings)
+        self.assertIn("cppapi_cpp_view(constref_cppapi_pointer_", cpp_bindings)
+        source = self.directory / "handles.y"
+        source.write_text(
+            '#include "bind-c.y"\n#include "bind-cpp.y"\n'
+            'int cHandle=0;capi_fill_handle(&cHandle);outnum(capi_read_handle(cHandle));out(32);'
+            'int cppHandle=0;cppapi_cpp_fill(&cppHandle);'
+            'auto observed=cppapi_cpp_view(cppHandle);outnum(cppapi_cpp_read(observed));',
+            encoding="utf-8",
+        )
+        intermediate = self.directory / "handles.ir"
+        result = self.cli(source, "--target", "ir", "--debug-symbols", "-o", intermediate)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for path, options in ((source, ()), (intermediate, ("--from-ir",))):
+            self.compile(path, *options)
+            self.assert_run(self.run_native(), b"37 51")
+
+    def test_header_binding_copies_back_mutable_cpp_strings_and_preserves_aliases(self):
+        from src.header_bindings import load_clang
+
+        try:
+            load_clang()
+        except OSError as error:
+            self.skipTest(str(error))
+        header = self.directory / "text editing.hpp"
+        header.write_text(
+            "#include <string>\nnamespace text {\n"
+            "inline std::string &append(std::string &a,std::string &b) {"
+            'a+=u8"汉";b+=u8"😀";return a;}\n'
+            'inline void wide(std::wstring &a) {a+=L"😀";}\n'
+            'inline void utf16(std::u16string &a) {a+=u"汉";}\n'
+            'inline void utf32(std::u32string &a) {a+=U"😀";}\n'
+            "inline void empty(std::string &a) {a.clear();}\n"
+            "inline void grow(std::string &a) {a.append(70,'x');}\n"
+            "inline void invalid(std::string &a) {a.assign(1,static_cast<char>(0xFF));}\n"
+            "inline void nul(std::string &a) {a.assign(1, '\\0');}\n}\n",
+            encoding="utf-8",
+        )
+        bindings = self.directory / "text-bindings.y"
+        result = self.cli("bind-header", header, "--all", "--namespace", "text", "-o", bindings)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        generated = bindings.read_text(encoding="utf-8")
+        self.assertIn("std_string_mut ffi_text_append(auto_std_string_mut, auto_std_string_mut)", generated)
+        self.assertIn("ffi_text_wide(auto_std_wstring_mut)", generated)
+        source = self.directory / "text.y"
+        source.write_text(
+            '#include <system.y>\n#include "text-bindings.y"\n'
+            'int value[8]="A";int other[8];'
+            'if(args_count()==1){ffi_text_grow(value);}'
+            'if(args_count()==2){ffi_text_invalid(value);}'
+            'if(args_count()==3){ffi_text_nul(value);}'
+            'if(args_count()==4){ffi_text_append(slice(value,0,4),slice(value,1,4),&other[0],len(other));}'
+            'outnum(ffi_text_append(value,value,&other[0],len(other)));out(32);'
+            'outnum(value[1]);out(32);outnum(value[2]);out(32);outnum(value[3]);out(32);outnum(other[2]);out(32);'
+            'int wide[4]="B";ffi_text_wide(wide);outnum(wide[1]);out(32);'
+            'int shortText[4]="C";ffi_text_utf16(shortText);outnum(shortText[1]);out(32);'
+            'int longText[4]="D";ffi_text_utf32(longText);outnum(longText[1]);out(32);'
+            'ffi_text_empty(value);outnum(value[0]);',
+            encoding="utf-8",
+        )
+        intermediate = self.directory / "mutable text.ir"
+        result = self.cli(source, "--target", "ir", "--debug-symbols", "-o", intermediate)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for path, options in ((source, ()), (intermediate, ("--from-ir",))):
+            self.compile(path, *options)
+            self.assert_run(self.run_native(), b"3 27721 128512 0 128512 128512 27721 128512 0")
+        for count, message in (
+            (1, b"updated foreign text does not fit the Y buffer"),
+            (2, b"invalid Unicode or embedded NUL in updated foreign text"),
+            (3, b"invalid Unicode or embedded NUL in updated foreign text"),
+            (4, b"overlapping foreign buffers must share type, address and length"),
+        ):
+            with self.subTest(count=count):
+                failed = subprocess.run([str(self.program), *(["test"] * count)], capture_output=True, timeout=5)
+                self.assertEqual((failed.returncode, failed.stdout), (1, b""))
+                self.assertIn(message, failed.stderr)
+
+    def test_header_binding_adapts_annotated_scalar_pointer_arguments(self):
+        from src.header_bindings import load_clang
+
+        try:
+            load_clang()
+        except OSError as error:
+            self.skipTest(str(error))
+        bindings = self.directory / "math pointers.y"
+        command = ("bind-header", "<math.h>", "--symbol", "frexp", "--symbol", "modf", "-o", bindings)
+        generated = self.cli(*command, "--pointer-arg", "frexp:2=out", "--pointer-arg", "modf:2=out")
+        self.assertEqual(generated.returncode, 0, generated.stderr)
+        declarations = bindings.read_text(encoding="utf-8")
+        self.assertIn("ffi_frexp(real, out_c_int)", declarations)
+        self.assertIn("ffi_modf(real, out_real)", declarations)
+        source = self.directory / "scalars.y"
+        source.write_text(
+            '#include "math pointers.y"\n'
+            'int exponent=0;real integer=0;outnum(ffi_frexp(12.0,&exponent));out(32);outnum(exponent);out(32);'
+            'outnum(ffi_modf(-3.75,&integer));out(32);outnum(integer);',
+            encoding="utf-8",
+        )
+        self.compile(source)
+        self.assert_run(self.run_native(), b"0.75 4 -0.75 -3")
+        for flag, expected in (
+            ("frexp:1=out", b"requires a pointer parameter"),
+            ("modf:2=in", b"requires a const pointee"),
+            ("frexp:3=out", b"exceeds the function's 2 arguments"),
+        ):
+            with self.subTest(flag=flag):
+                rejected = self.cli(*command, "--pointer-arg", flag)
+                self.assertEqual(rejected.returncode, 1, rejected.stdout)
+                self.assertIn(expected, rejected.stderr)
+        self.assertEqual(bindings.read_text(encoding="utf-8"), declarations)
+
+    def test_public_c_status_bindings_lift_scalar_output_and_preserve_codes(self):
+        from src.header_bindings import load_clang
+
+        try:
+            load_clang()
+        except OSError as error:
+            self.skipTest(str(error))
+        header = self.directory / "sensor.h"
+        header.write_text(
+            'typedef enum { OK=1, MISSING=-9 } SensorStatus;\n'
+            'static inline SensorStatus probe(int channel, double *value) {\n'
+            '    *value = channel + 0.25; return channel < 0 ? MISSING : OK;\n}\n'
+            'static inline int check(int channel) { return channel == 42 ? 0 : -17; }\n', encoding="utf-8",
+        )
+        (self.directory / "yproject.toml").write_text(
+            '[project]\nsource="main.y"\nentry="main"\n[modules]\nsensor="sensor.y"\n'
+            '[bindings.sensor]\nheader="sensor.h"\noutput="sensor.y"\n'
+            'exports={probe="read",check="check"}\npointer_args=["probe:2=out"]\n'
+            'status_results=["probe=1","check"]\n', encoding="utf-8",
+        )
+        generated = self.cli("bind-header", "--project", self.directory, "--binding", "sensor")
+        self.assertEqual(generated.returncode, 0, generated.stderr)
+        source = self.directory / "main.y"
+        source.write_text(
+            'import sensor;\nimport std.result as r;\n'
+            'r::Status main(){auto value=sensor::read(channel=23)?;outnum(value);out("|");'
+            'outnum(sensor::read(-1).error().code);out("|");sensor::check(42)?;'
+            'outnum(sensor::check(1).error().code);return r::success();}\n', encoding="utf-8",
+        )
+        self.compile(source)
+        self.assert_run(self.run_native(), b"23.25|-9|-17")
+        rejected = self.cli("bind-header", header, "--symbol", "probe", "--status-result", "probe=1")
+        self.assertEqual(rejected.returncode, 1, rejected.stdout)
+        self.assertIn(b"requires a public --export", rejected.stderr)
+
+    def test_c_resource_recipe_releases_failed_acquisitions_and_shared_handles_once(self):
+        from src.header_bindings import load_clang
+
+        try:
+            load_clang()
+        except OSError as error:
+            self.skipTest(str(error))
+        (self.directory / "item.h").write_text(
+            '#include <stdlib.h>\ntypedef struct {int value;} Item;\nstatic int releases;\n'
+            'static inline int acquire(int value, Item **out) {\n'
+            '    *out=malloc(sizeof(Item)); if (!*out) return -2;\n'
+            '    (*out)->value=value; return value<0 ? -21 : 0;\n}\n'
+            'static inline void release(Item *item){++releases;free(item);}\n'
+            'static inline int read_item(const Item *item){return item->value;}\n'
+            'static inline int released(void){return releases;}\n', encoding="utf-8",
+        )
+        (self.directory / "yproject.toml").write_text(
+            '[project]\nsource="main.y"\nentry="main"\n[modules]\nitem="item.y"\n'
+            '[bindings.item]\nheader="item.h"\noutput="item.y"\nexports={acquire="open",released="released"}\n'
+            '[bindings.item.resources.Item]\nacquire="acquire"\noutput=2\nrelease="release"\n'
+            'release_on_error=true\nmethods={read_item="read"}\n', encoding="utf-8",
+        )
+        generated = self.cli("bind-header", "--project", self.directory, "--binding", "item")
+        self.assertEqual(generated.returncode, 0, generated.stderr)
+        source = self.directory / "main.y"
+        source.write_text(
+            'import item;\nimport std.result as r;\n'
+            'r::Status main(){outnum(item::open(-1).error().code);outnum(item::released());'
+            '{using auto local=item::open(2)?;outnum(local.read()?);}outnum(item::released());'
+            'auto first=item::open(9)?;auto second=first;second.close();first.close();'
+            'outnum(first.read().error().code);outnum(item::released());return r::success();}\n', encoding="utf-8",
+        )
+        self.compile(source)
+        self.assert_run(self.run_native(), b"-21122-13")
+
+    def test_c_resource_recipe_keeps_a_parent_alive_for_its_children(self):
+        from src.header_bindings import load_clang
+
+        try:
+            load_clang()
+        except OSError as error:
+            self.skipTest(str(error))
+        (self.directory / "owners.h").write_text(
+            '#include <stdlib.h>\n'
+            'typedef struct {int value;} Parent;\n'
+            'typedef struct {const Parent *parent;} Child;\n'
+            'static int parents,children;\n'
+            'static inline Parent *open_parent(int val){Parent *p=malloc(sizeof(Parent));'
+            'if(p) p->value=val;return p;}\n'
+            'static inline void close_parent(Parent *p){++parents;free(p);}\n'
+            'static inline int open_child(const Parent *p, int id, Child **out, const Parent **info){'
+            'if(id!=1)return -9;*out=malloc(sizeof(Child));if(!*out)return -2;'
+            '(*out)->parent=p;*info=p;return 0;}\n'
+            'static inline int read_child(const Child *c){return c->parent->value;}\n'
+            'static inline void close_child(Child *c){++children;free(c);}\n'
+            'static inline int releases(void){return 10*parents+children;}\n', encoding="utf-8",
+        )
+        (self.directory / "yproject.toml").write_text(
+            '[project]\nsource="main.y"\nentry="main"\n[modules]\nowners="owners.y"\n'
+            '[bindings.owners]\nheader="owners.h"\noutput="owners.y"\n'
+            'exports={open_parent="open",releases="releases"}\n'
+            'argument_values=["open_child:2=1"]\ndiscard_outputs=["open_child:4"]\n'
+            '[bindings.owners.resources.Parent]\nacquire="open_parent"\nrelease="close_parent"\n'
+            '[bindings.owners.resources.Child]\nreceiver="Parent"\nmethod="child"\n'
+            'acquire="open_child"\noutput=3\nrelease="close_child"\nmethods={read_child="read"}\n',
+            encoding="utf-8",
+        )
+        generated = self.cli("bind-header", "--project", self.directory, "--binding", "owners")
+        self.assertEqual(generated.returncode, 0, generated.stderr)
+        source = self.directory / "main.y"
+        source.write_text(
+            'import owners;\nimport std.result as r;\n'
+            'r::Status main(){auto p=owners::open(23)?;auto a=p.child()?;auto b=p.child()?;p.close();'
+            'outnum(p.child().error().code);out("|");outnum(owners::releases());out("|");'
+            'outnum(a.read()?);out("|");a.close();outnum(owners::releases());out("|");'
+            'outnum(b.read()?);out("|");b.close();outnum(owners::releases());return r::success();}\n',
+            encoding="utf-8",
+        )
+        self.compile(source)
+        self.assert_run(self.run_native(), b"-1|0|23|1|23|12")
+
+    def test_header_binding_adapts_c_buffers_with_the_declared_integer_length(self):
+        from src.header_bindings import load_clang
+
+        try:
+            load_clang()
+        except OSError as error:
+            self.skipTest(str(error))
+        header = self.directory / "byte buffers.h"
+        header.write_text(
+            "typedef unsigned char small_count;\n"
+            "static inline void fill(unsigned char *bytes, unsigned int count, unsigned char base) {\n"
+            "    for (unsigned int i = 0; i < count; ++i) bytes[i] = base + i;\n}\n"
+            "static inline int sum(const unsigned char *bytes, small_count count) {\n"
+            "    int sum = 0; for (small_count i = 0; i < count; ++i) sum += bytes[i]; return sum;\n}\n"
+            "int bad_length(const unsigned char *bytes, double count);\n",
+            encoding="utf-8",
+        )
+        bindings = self.directory / "bytes.y"
+        result = self.cli("bind-header", header, "--symbol", "fill", "--symbol", "sum", "--buffer-arg", "fill:1=out",
+                          "--buffer-arg", "sum:1=in", "-o", bindings)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        generated = bindings.read_text(encoding="utf-8")
+        self.assertIn("ffi_fill(array_out_u8_count_c_uint, u8)", generated)
+        self.assertIn("ffi_sum(array_in_u8_count_u8)", generated)
+        source = self.directory / "main.y"
+        source.write_text(
+            '#include <system.y>\n#include "bytes.y"\n'
+            'if(args_count()){int tooMany[256];outnum(ffi_sum(tooMany));}'
+            'int data[6];ffi_fill(slice(data,1,4),7);outnum(data[0]);out(32);outnum(data[4]);out(32);'
+            'outnum(ffi_sum(slice(data,1,4)));out(32);outnum(data[5]);',
+            encoding="utf-8",
+        )
+        intermediate = self.directory / "main.ir"
+        result = self.cli(source, "--target", "ir", "-o", intermediate)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for path, options in ((source, ()), (intermediate, ("--from-ir",))):
+            self.compile(path, *options)
+            self.assert_run(self.run_native(), b"0 10 34 0")
+            oversized = subprocess.run([str(self.program), "large"], capture_output=True, timeout=5)
+            self.assertEqual((oversized.returncode, oversized.stdout), (1, b""))
+            self.assertIn(b"buffer length at slot 1", oversized.stderr)
+        for symbol, annotation, extra, expected in (
+            ("bad_length", "bad_length:1=in", (), b"requires an integer length parameter"),
+            ("sum", "sum:2=in", (), b"requires an immediately following length argument"),
+            ("sum", "sum:1=in", ("--pointer-arg", "sum:2=out"), b"overlapping annotations"),
+        ):
+            with self.subTest(annotation=annotation, extra=extra):
+                result = self.cli("bind-header", header, "--symbol", symbol, "--buffer-arg", annotation, *extra)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn(expected, result.stderr)
+
+    def test_header_binding_applies_c_promotions_to_annotated_variadic_types(self):
+        from src.header_bindings import load_clang
+
+        try:
+            load_clang()
+        except OSError as error:
+            self.skipTest(str(error))
+        header = self.directory / "variadic import.h"
+        header.write_text(
+            "#include <stdarg.h>\n#include <string.h>\n"
+            "static inline int adjust(int base, ...) {\n"
+            "    va_list args; va_start(args, base);\n"
+            "    int offset=va_arg(args,int);double scale=va_arg(args,double);\n"
+            "    const char *word=va_arg(args,const char *);va_end(args);\n"
+            "    return base+offset+(int)(scale*10)+(int)strlen(word);\n}\n"
+            "static inline int passthrough(int value, ...) {return value;}\n",
+            encoding="utf-8",
+        )
+        bindings = self.directory / "variadic bindings.y"
+        command = ("bind-header", header, "--all", "-o", bindings)
+        result = self.cli(*command, "--variadic", "adjust=i8,real32,auto_cstr", "--variadic", "passthrough=")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        generated = bindings.read_text(encoding="utf-8")
+        self.assertIn("ffi_adjust(c_int, ..., i8, real32, auto_cstr)", generated)
+        source = self.directory / "use variadic.y"
+        source.write_text('#include "variadic bindings.y"\noutnum(ffi_adjust(8,-2,1.25,"雪"));out(32);'
+                          'outnum(ffi_passthrough(8));', encoding="utf-8")
+        intermediate = self.directory / "variadic.ir"
+        exported = self.cli(source, "--target", "ir", "-o", intermediate)
+        self.assertEqual(exported.returncode, 0, exported.stderr)
+        for path, options in ((source, ()), (intermediate, ("--from-ir",))):
+            self.compile(path, *options)
+            self.assert_run(self.run_native(), b"21 8")
+        invalid = self.cli(*command, "--variadic", "adjust=i8,void")
+        self.assertEqual(invalid.returncode, 1)
+        self.assertIn(b"unsupported variadic argument type", invalid.stderr)
+
+    def test_header_binding_imports_pointer_values_inside_cpp_results(self):
+        from src.header_bindings import load_clang
+
+        try:
+            load_clang()
+        except OSError as error:
+            self.skipTest(str(error))
+        header = self.directory / "pointer results.hpp"
+        header.write_text(
+            "#include <optional>\n#include <tuple>\n#include <utility>\n#include <variant>\n"
+            "namespace handles {\n"
+            "struct Entry {int score;}; inline Entry entry{37};\n"
+            "inline std::optional<const Entry*> select(int mode) {\n"
+            "    if (mode == 0) return std::nullopt;\n"
+            "    if (mode == 1) return static_cast<const Entry*>(nullptr);\n"
+            "    return &entry;\n}\n"
+            "inline int inspect(const std::optional<const Entry*> &value) {"
+            "return value ? (*value ? (*value)->score : -1) : -2;}\n"
+            "inline int read(const Entry* value) {return value ? value->score : -1;}\n"
+            "inline std::pair<Entry*, int> paired() {return {&entry, 16};}\n"
+            "inline std::tuple<const Entry*, bool> tupled() {return {&entry, true};}\n"
+            "inline std::variant<const Entry*, int> varied(int mode) {"
+            "if (mode == 0) return &entry; return 85;}\n}\n",
+            encoding="utf-8",
+        )
+        bindings = self.directory / "pointer result bindings.y"
+        generated = self.cli("bind-header", header, "--all", "--namespace", "handles", "-o", bindings)
+        self.assertEqual(generated.returncode, 0, generated.stderr)
+        declarations = bindings.read_text(encoding="utf-8")
+        self.assertIn("extern optional", declarations)
+        self.assertIn("std::pair<", declarations)
+        source = self.directory / "test pointer results.y"
+        source.write_text(
+            '#include "pointer result bindings.y"\n'
+            'auto absent=ffi_handles_select(0);auto empty=ffi_handles_select(1);auto selected=ffi_handles_select(2);'
+            'outnum(absent.present);out(32);outnum(empty.present);out(32);outnum(empty.value);out(32);'
+            'outnum(ffi_handles_inspect(absent));out(32);outnum(ffi_handles_inspect(empty));out(32);'
+            'outnum(ffi_handles_inspect(selected));out(32);'
+            'auto pair=ffi_handles_paired();outnum(ffi_handles_read(pair.first));out(32);outnum(pair.second);out(32);'
+            'auto tuple=ffi_handles_tupled();outnum(ffi_handles_read(tuple.item0));out(32);outnum(tuple.item1);out(32);'
+            'auto variant=ffi_handles_varied(0);outnum(ffi_handles_read(variant.item0));out(32);'
+            'outnum(ffi_handles_varied(1).item1);',
+            encoding="utf-8",
+        )
+        intermediate = self.directory / "pointer results.ir"
+        exported = self.cli(source, "--target", "ir", "--debug-symbols", "-o", intermediate)
+        self.assertEqual(exported.returncode, 0, exported.stderr)
+        for path, options in ((source, ()), (intermediate, ("--from-ir",))):
+            self.compile(path, *options)
+            self.assert_run(self.run_native(), b"0 1 0 -2 -1 37 37 16 37 1 37 85")
+
+    def test_header_binding_preserves_stateful_unique_pointer_deleters(self):
+        from src.header_bindings import load_clang
+
+        try:
+            load_clang()
+        except OSError as error:
+            self.skipTest(str(error))
+        header = self.directory / "custom-owners.hpp"
+        header.write_text(
+            "#include <memory>\nnamespace storage {\n"
+            "inline int released=0; struct Entry {int score;};\n"
+            "struct Closer {int weight; explicit Closer(int value):weight(value){}\n"
+            "    void operator()(Entry* value) const {released+=weight;delete value;}\n};\n"
+            "using Owner=std::unique_ptr<Entry,Closer>;\n"
+            "inline Owner make(int score,int weight) {return Owner(score ? new Entry{score} : nullptr,Closer(weight));}\n"
+            "inline int inspect(const Owner &handle) {return handle ? handle->score : -1;}\n"
+            "inline int read(const Entry *handle) {return handle ? handle->score : -1;}\n"
+            "inline void replace(Owner &handle,int score) {handle.reset(new Entry{score});}\n"
+            "inline int consume(Owner handle) {return handle ? handle->score : -1;}\n"
+            "inline int consume_two(Owner left,Owner right) {return inspect(left)+inspect(right);}\n"
+            "inline int total() {return released;}\n}\n",
+            encoding="utf-8",
+        )
+        bindings = self.directory / "custom owner bindings.y"
+        generated = self.cli("bind-header", header, "--all", "--namespace", "storage", "-o", bindings)
+        self.assertEqual(generated.returncode, 0, generated.stderr)
+        declarations = bindings.read_text(encoding="utf-8")
+        self.assertIn("ffi_storage_consume(take_unique_ptr_owner_", declarations)
+        self.assertIn("ffi_storage_inspect(object_constref_", declarations)
+        source = self.directory / "custom owners.y"
+        source.write_text(
+            '#include <system.y>\n#include "custom owner bindings.y"\n'
+            'int owner=ffi_storage_make(15,4);int missing=0;'
+            'if(args_count()==1){ffi_storage_consume_two(&owner,&owner);}'
+            'if(args_count()==2){ffi_storage_consume(&missing);}'
+            'outnum(ffi_storage_inspect(owner));out(32);'
+            'outnum(ffi_storage_read(ffi_borrow_custom_owners_1(owner)));out(32);'
+            'ffi_storage_replace(owner,20);outnum(ffi_storage_total());out(32);'
+            'outnum(ffi_storage_consume(&owner));out(32);outnum(owner);out(32);outnum(ffi_storage_total());out(32);'
+            'int empty=ffi_storage_make(0,5);outnum(ffi_storage_inspect(empty));out(32);'
+            'ffi_release_custom_owners_1(empty);'
+            'int final=ffi_storage_make(9,7);ffi_release_custom_owners_1(final);outnum(ffi_storage_total());',
+            encoding="utf-8",
+        )
+        intermediate = self.directory / "custom owners.ir"
+        exported = self.cli(source, "--target", "ir", "--debug-symbols", "-o", intermediate)
+        self.assertEqual(exported.returncode, 0, exported.stderr)
+        for path, options in ((source, ()), (intermediate, ("--from-ir",))):
+            self.compile(path, *options)
+            self.assert_run(self.run_native(), b"15 15 4 20 0 8 -1 15")
+        for arguments, expected in (
+            (["duplicate"], b"cannot transfer the same native pointer twice"),
+            (["missing", "owner"], b"has no native owner"),
+        ):
+            failed = subprocess.run([str(self.program), *arguments], capture_output=True, timeout=5)
+            self.assertEqual((failed.returncode, failed.stdout), (1, b""))
+            self.assertIn(expected, failed.stderr)
+
+    def test_header_binding_generates_cpp_smart_pointer_ownership_helpers(self):
+        from src.header_bindings import load_clang
+
+        try:
+            load_clang()
+        except OSError as error:
+            self.skipTest(str(error))
+        header = self.directory / "ownership.hpp"
+        header.write_text(
+            "#include <memory>\nnamespace api {\n"
+            "inline int live=0; struct Item{int value; explicit Item(int n):value(n){++live;}~Item(){--live;}};\n"
+            "inline std::unique_ptr<Item> make_unique(int n){return std::make_unique<Item>(n);}\n"
+            "inline int take(std::unique_ptr<Item> item){return item->value;}\n"
+            "inline std::shared_ptr<Item> make_shared(int n){return std::make_shared<Item>(n);}\n"
+            "inline std::shared_ptr<Item> copy(std::shared_ptr<Item> item){return item;}\n"
+            "inline long count(const std::shared_ptr<Item>& item){return item.use_count();}\n"
+            "inline int read(const Item *item){return item->value;}\n"
+            "inline int living(){return live;}\n}\n",
+            encoding="utf-8",
+        )
+        bindings = self.directory / "ownership-bindings.y"
+        result = self.cli("bind-header", header, "--all", "--namespace", "api", "-o", bindings)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        generated = bindings.read_text(encoding="utf-8")
+        for declaration in ("take_unique_ptr_", "shared_ptr_ref_", "ffi_release_ownership_1", "ffi_borrow_ownership_2"):
+            self.assertIn(declaration, generated)
+        source = self.directory / "ownership.y"
+        source.write_text(
+            '#include "ownership-bindings.y"\n'
+            'auto one=ffi_api_make_unique(12);outnum(ffi_api_take(&one));out(32);'
+            'outnum(one);out(32);outnum(ffi_api_living());out(32);'
+            'auto two=ffi_api_make_unique(13);ffi_release_ownership_1(two);outnum(ffi_api_living());out(32);'
+            'auto first=ffi_api_make_shared(7);auto second=ffi_api_copy(first);outnum(ffi_api_count(first));out(32);'
+            'outnum(ffi_api_read(ffi_borrow_ownership_2(second)));out(32);ffi_release_ownership_2(first);'
+            'outnum(ffi_api_count(second));out(32);ffi_release_ownership_2(second);outnum(ffi_api_living());',
+            encoding="utf-8",
+        )
+        self.compile(source)
+        self.assert_run(self.run_native(), b"12 0 0 0 2 7 1 0")
+
+    def test_header_binding_imports_cpp_public_members_and_qualifiers(self):
+        from src.header_bindings import load_clang
+
+        try:
+            load_clang()
+        except OSError as error:
+            self.skipTest(str(error))
+        header = self.directory / "counter.hpp"
+        header.write_text(
+            "namespace api {\n"
+            "class Counter {\n"
+            "    int value;\n"
+            "    int hidden() const { return value; }\n"
+            "public:\n"
+            "    explicit Counter(int n) : value(n) {}\n"
+            "    explicit Counter(double n) : value(static_cast<int>(n * 2)) {}\n"
+            "    ~Counter() = default;\n"
+            "    int next(int n) & { return value += n; }\n"
+            "    double next(double n) & { return value + n; }\n"
+            "    int read() const & { return value; }\n"
+            "    int take() && { return value * 2; }\n"
+            "    static int limit() { return 80; }\n"
+            "};\n}\n",
+            encoding="utf-8",
+        )
+        symbols = ("Counter", "next", "read", "take", "limit", "~Counter")
+        options = [option for symbol in symbols for option in ("--symbol", f"api::Counter::{symbol}")]
+        binding = self.directory / "counter.y"
+        result = self.cli("bind-header", header, *options, "-o", binding)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        declarations = binding.read_text(encoding="utf-8")
+        self.assertIn("as new api::Counter;", declarations)
+        self.assertIn("as method api::Counter::next &;", declarations)
+        self.assertIn("as const_method api::Counter::read &;", declarations)
+        self.assertIn("as method api::Counter::take &&;", declarations)
+        self.assertIn("as delete api::Counter;", declarations)
+        source = self.directory / "counter-caller.y"
+        source.write_text(
+            '#include "counter.y"\n'
+            'auto first=ffi_api_Counter_Counter_1(5);auto second=ffi_api_Counter_Counter_2(1.5);'
+            'outnum(ffi_api_Counter_next_1(first,3));out(32);outnum(ffi_api_Counter_next_2(first,2.25));out(32);'
+            'outnum(ffi_api_Counter_read(second));out(32);outnum(ffi_api_Counter_take(first));out(32);'
+            'outnum(ffi_api_Counter_limit());ffi_api_Counter_destroy_Counter(first);'
+            'ffi_api_Counter_destroy_Counter(second);', encoding="utf-8",
+        )
+        self.compile(source)
+        self.assert_run(self.run_native(), b"8 10.25 3 16 80")
+        private = self.cli("bind-header", header, "--symbol", "api::Counter::hidden")
+        self.assertEqual(private.returncode, 1)
+        self.assertIn(b"only public C++ members", private.stderr)
+
+    def test_bulk_header_binding_limits_to_local_functions_and_reports_unsupported_types(self):
+        from src.header_bindings import load_clang
+
+        try:
+            load_clang()
+        except OSError as error:
+            self.skipTest(str(error))
+        indirect = self.directory / "indirect.hpp"
+        indirect.write_text("namespace api { inline int score(double) { return 80; } }\n", encoding="utf-8")
+        header = self.directory / "bulk.hpp"
+        header.write_text(
+            '#include "indirect.hpp"\n'
+            'namespace api { inline int score(int n) { return n * 2; } inline int skip(int, ...) { return 0; } }\n'
+            'namespace another { inline int ignore() { return 99; } }\n', encoding="utf-8",
+        )
+        binding = self.directory / "bulk.y"
+        strict = self.cli("bind-header", header, "--all", "--namespace", "api", "-o", binding)
+        self.assertEqual(strict.returncode, 1)
+        self.assertFalse(binding.exists())
+        result = self.cli("bind-header", header, "--all", "--namespace", "api", "--skip-unsupported", "-o", binding)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(b"skipped api::skip", result.stderr)
+        declarations = binding.read_text(encoding="utf-8")
+        self.assertEqual(declarations.count("extern cpp "), 1)
+        self.assertIn("ffi_api_score(c_int)", declarations)
+        source = self.directory / "bulk-caller.y"
+        source.write_text('#include "bulk.y"\noutnum(ffi_api_score(7));', encoding="utf-8")
+        self.compile(source)
+        self.assert_run(self.run_native(), b"14")
+
+    def test_header_binding_generation_preserves_cpp_sequence_types(self):
+        from src.header_bindings import load_clang
+
+        try:
+            load_clang()
+        except OSError as error:
+            self.skipTest(str(error))
+        header = self.directory / "sequences.hpp"
+        header.write_text(
+            "#include <array>\n#include <deque>\n#include <memory_resource>\n#include <vector>\n"
+            "namespace api {\n"
+            "using Queue = std::deque<int>;\n"
+            "inline std::array<int,2> check(const Queue& items,std::vector<int>& result) {\n"
+            "    result[0]=items.front()+items.back();return {items.back(),items.front()};\n}\n"
+            "inline std::deque<double> copy(const std::array<double,2>& input) { return {input[1],input[0]}; }\n"
+            "inline int custom(const std::pmr::deque<int>& input) { return input.front(); }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        binding = self.directory / "sequences.y"
+        result = self.cli("bind-header", header, "--symbol", "api::check", "--symbol", "api::copy", "-o", binding)
+        if result.returncode and b"provide matching Clang builtin headers" in result.stderr:
+            self.skipTest("requires Clang builtin headers")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        declarations = binding.read_text(encoding="utf-8")
+        self.assertIn("std_deque_ref_c_int", declarations)
+        self.assertIn("std_vector_mut_c_int", declarations)
+        self.assertIn("std_array_c_int_2", declarations)
+        self.assertIn("std_array_ref_real_2", declarations)
+        source = self.directory / "sequences-caller.y"
+        source.write_text(
+            '#include "sequences.y"\nint input[3]=[7,8,9];int result[1];auto endpoints=ffi_api_check(input,result);'
+            'outnum(result[0]);out(32);outnum(endpoints[0]);out(32);outnum(endpoints[1]);out(32);'
+            'real values[2]=[2.5,4.75];real output[2];outnum(ffi_api_copy(values,output));out(32);'
+            'outnum(output[0]);out(32);outnum(output[1]);', encoding="utf-8",
+        )
+        self.compile(source)
+        self.assert_run(self.run_native(), b"16 9 7 2 4.75 2.5")
+        rejected = self.cli("bind-header", header, "--symbol", "api::custom")
+        self.assertEqual(rejected.returncode, 1)
+        self.assertIn(b"custom allocator", rejected.stderr)
+
+    def test_header_binding_generation_preserves_nested_c_records_and_fixed_arrays(self):
+        from src.header_bindings import load_clang
+
+        try:
+            load_clang()
+        except OSError as error:
+            self.skipTest(str(error))
+        header = self.directory / "records.h"
+        header.write_text(
+            "struct Point { int code; double reading; };\n"
+            "typedef struct { struct Point items[2]; unsigned short count; } Report;\n"
+            "static inline Report inspect(int start) {\n"
+            "    Report value = {{{start, 1.25}, {start + 1, 2.75}}, 2};\n"
+            "    return value;\n"
+            "}\n"
+            "union Flags { unsigned int mask; int value; };\n"
+            "static inline int flags(union Flags input) { return input.value; }\n",
+            encoding="utf-8",
+        )
+        bindings = self.directory / "records.y"
+        result = self.cli("bind-header", header, "--symbol", "inspect", "-o", bindings)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        previous = bindings.read_text(encoding="utf-8")
+        self.assertIn("as struct Point;", previous)
+        self.assertIn("items[2]", previous)
+        self.assertIn("as Report;", previous)
+        source = self.directory / "records-caller.y"
+        source.write_text(
+            '#include "records.y"\nauto r=ffi_inspect(8);'
+            'outnum(r.count);out(32);outnum(r.items[1].code);out(32);outnum(r.items[1].reading);',
+            encoding="utf-8",
+        )
+        self.compile(source)
+        self.assert_run(self.run_native(), b"2 9 2.75")
+
+        rejected = self.cli("bind-header", header, "--symbol", "flags", "-o", bindings)
+        self.assertEqual(rejected.returncode, 1)
+        self.assertIn(b"union", rejected.stderr)
+        self.assertEqual(bindings.read_text(encoding="utf-8"), previous)
+
+    def test_header_binding_value_records_preserve_c_and_cpp_bit_field_ranges(self):
+        from src.header_bindings import load_clang
+
+        try:
+            load_clang()
+        except OSError as error:
+            self.skipTest(str(error))
+        c_header = self.directory / "bits.h"
+        c_header.write_text(
+            'struct Flags { unsigned int bit : 1; signed int phase : 4; unsigned int : 0; unsigned int count : 7; };\n'
+            'static inline struct Flags start(void){ struct Flags item = {1, -5, 127}; return item; }\n'
+            'static inline struct Flags transform(struct Flags item){ item.phase -= 1; return item; }\n', encoding="utf-8",
+        )
+        cpp_header = self.directory / "mode.hpp"
+        cpp_header.write_text(
+            'namespace bits { struct Mode { bool enabled : 1; signed char delta : 5; unsigned int mask : 12; };\n'
+            'inline Mode start(){return {true,-13,4095};}\n'
+            'inline Mode next(Mode mode){ mode.delta += 1; mode.enabled = !mode.enabled; return mode; } }\n', encoding="utf-8",
+        )
+        c_binding = self.directory / "flags.y"
+        cpp_binding = self.directory / "mode.y"
+        imported = self.cli("bind-header", c_header, "--symbol", "start", "--symbol", "transform", "-o", c_binding)
+        self.assertEqual(imported.returncode, 0, imported.stderr)
+        self.assertIn("bit_c_uint_1 bit, bit_c_int_4 phase, bit_c_uint_7 count", c_binding.read_text(encoding="utf-8"))
+        imported = self.cli("bind-header", cpp_header, "--symbol", "bits::start", "--symbol", "bits::next", "-o", cpp_binding)
+        self.assertEqual(imported.returncode, 0, imported.stderr)
+        self.assertIn("bit_bool_1 enabled, bit_i8_5 delta, bit_c_uint_12 mask", cpp_binding.read_text(encoding="utf-8"))
+        source = self.directory / "main.y"
+        source.write_text(
+            '#include <system.y>\n#include "flags.y"\n#include "mode.y"\n'
+            'auto flags=ffi_start(); if(args_count()){ flags.phase=-9; ffi_transform(flags); }\n'
+            'auto updated=ffi_transform(flags); outnum(updated.bit);out(32);outnum(updated.phase);out(32);outnum(updated.count);\n'
+            'auto mode=ffi_bits_start(); if(mode.enabled){out(32);outnum(mode.mask);} '
+            'auto change=ffi_bits_next(mode); if(!change.enabled){out(32);outnum(change.delta);}', encoding="utf-8",
+        )
+        intermediate = self.directory / "bitfields.ir"
+        encoded = self.cli(source, "--target", "ir", "-o", intermediate)
+        self.assertEqual(encoded.returncode, 0, encoded.stderr)
+        self.assertIn("bits[c_int/4]:phase", intermediate.read_text(encoding="utf-8"))
+        self.compile(intermediate, "--from-ir")
+        self.assert_run(self.run_native(), b"1 -6 127 4095 -12")
+        failure = subprocess.run([str(self.program), "bad"], cwd=self.directory, capture_output=True, timeout=5)
+        self.assertEqual((failure.returncode, failure.stdout), (1, b""))
+        self.assertIn(b"field phase out of range for 4-bit field", failure.stderr)
+
+    def test_auto_binding_respects_plain_char_abi_and_cpp_bitfield_padding(self):
+        from src.header_bindings import load_clang
+
+        try:
+            load_clang()
+        except OSError as error:
+            self.skipTest(str(error))
+        c_header = self.directory / "character_bits.h"
+        c_header.write_text(
+            'typedef char Phase;\n'
+            'struct Frame { Phase phase:5; signed char shade:3; unsigned int mark:7; };\n'
+            'static inline int char_is_signed(void){ return (char)-1 < 0; }\n'
+            'static inline struct Frame plain(void){ struct Frame f={char_is_signed() ? -16 : 0,-4,127}; return f; }\n'
+            'static inline struct Frame reflect(struct Frame f){ return f; }\n',
+            encoding="utf-8",
+        )
+        cpp_header = self.directory / "padding_bits.hpp"
+        tag_width, delta_width = (8, 8) if self.target == WINDOWS else (12, 13)
+        cpp_header.write_text(
+            'namespace bit { struct Mode { '
+            f'unsigned char tag:{tag_width}; bool shown:4; signed char delta:{delta_width}; char phase:5; }};\n'
+            'inline Mode padded(){ return {255,true,-128,static_cast<char>(-1) < 0 ? 15 : 31}; }\n'
+            'inline Mode reflect(Mode value){ return value; } }\n',
+            encoding="utf-8",
+        )
+        for header, symbols, name, signature in (
+            (c_header, ("char_is_signed", "plain", "reflect"), "character.y", "bit_char_5 phase"),
+            (cpp_header, ("bit::padded", "bit::reflect"), "padding.y",
+             "bit_u8_8 tag, bit_bool_1 shown, bit_i8_8 delta, bit_char_5 phase"),
+        ):
+            binding = self.directory / name
+            arguments = [part for symbol in symbols for part in ("--symbol", symbol)]
+            result = self.cli("bind-header", header, *arguments, "-o", binding)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(signature, binding.read_text(encoding="utf-8"))
+
+        source = self.directory / "character fields.y"
+        source.write_text(r"""
+            #include <stdio.y>
+            #include <system.y>
+            #include "character.y"
+            #include "padding.y"
+            int main() {
+                auto c=ffi_plain();
+                auto cpp=ffi_bit_padded();
+                if (args_count()) {
+                    c.phase=read_int();
+                    cpp.tag=read_int();
+                }
+                auto reflected=ffi_reflect(c);
+                auto padded=ffi_bit_reflect(cpp);
+                outnum(ffi_char_is_signed());out(32);outnum(reflected.phase);out(32);
+                outnum(reflected.shade);out(32);outnum(reflected.mark);out(32);
+                outnum(padded.tag);out(32);outnum(padded.shown);out(32);
+                outnum(padded.delta);out(32);outnum(padded.phase);out(10);
+                return 0;
+            }
+            """, encoding="utf-8")
+        intermediate = self.directory / "character fields.ir"
+        result = self.cli(source, "--target", "ir", "-o", intermediate)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("bits[char/5]:phase", intermediate.read_text(encoding="utf-8"))
+        self.compile(intermediate, "--from-ir")
+        preferred = self.run_native()
+        allowed = (b"1 -16 -4 127 255 1 -128 15\n", b"0 0 -4 127 255 1 -128 31\n")
+        self.assertIn(preferred.stdout, allowed)
+        self.assert_run(preferred, preferred.stdout)
+        signed = preferred.stdout.startswith(b"1")
+        limits = (-16, 15) if signed else (0, 31)
+        for value, tag, message in ((limits[0] - 1, 0, b"phase"), (limits[1] + 1, 0, b"phase"),
+                                    (limits[1], 256, b"tag")):
+            with self.subTest(value=value, tag=tag):
+                failed = subprocess.run([str(self.program), "test"], cwd=self.directory, capture_output=True,
+                                        input=f"{value} {tag}\n".encode(), timeout=5)
+                self.assertEqual((failed.returncode, failed.stdout), (1, b""))
+                self.assertIn(b"field " + message + b" out of range", failed.stderr)
+
+    def test_header_binding_generation_preserves_c_and_scoped_cpp_enums(self):
+        from src.header_bindings import load_clang
+
+        try:
+            load_clang()
+        except OSError as error:
+            self.skipTest(str(error))
+        c_header = self.directory / "states.h"
+        c_header.write_text(
+            "enum State { Broken = -3, Ready = 4 };\n"
+            "typedef enum { Off = -2, On = 5 } Switch;\n"
+            "static inline Switch flip(enum State state) { return state == Ready ? Off : On; }\n",
+            encoding="utf-8",
+        )
+        cpp_header = self.directory / "status.hpp"
+        cpp_header.write_text(
+            "namespace api {\n"
+            "enum class Status : unsigned char { initial = 2, complete = 240 };\n"
+            "struct Job { Status status; };\n"
+            "inline Job finish(Status input) { return {input == Status::initial ? Status::complete : input}; }\n"
+            "enum Legacy { stale = 4 };\n"
+            "inline int legacy(Legacy input) { return input; }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        c_bindings = self.directory / "states.y"
+        cpp_bindings = self.directory / "status.y"
+        result = self.cli("bind-header", c_header, "--symbol", "flip", "-o", c_bindings)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        declarations = c_bindings.read_text(encoding="utf-8")
+        self.assertIn("(i32) as enum State;", declarations)
+        self.assertIn("(i32) as Switch;", declarations)
+        result = self.cli("bind-header", cpp_header, "--symbol", "api::finish", "-o", cpp_bindings)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        declarations = cpp_bindings.read_text(encoding="utf-8")
+        self.assertEqual(declarations.count("(u8) as api::Status;"), 1)
+        self.assertLess(declarations.index("extern scalar"), declarations.index("extern record"))
+        source = self.directory / "enums.y"
+        source.write_text(
+            '#include "states.y"\n#include "status.y"\n'
+            'auto job=ffi_api_finish(2);outnum(job.status);out(32);outnum(ffi_flip(4));',
+            encoding="utf-8",
+        )
+        self.compile(source)
+        self.assert_run(self.run_native(), b"240 -2")
+        result = self.cli("bind-header", cpp_header, "--symbol", "api::legacy")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b"unscoped C++ enums", result.stderr)
 
     def test_native_excludes_dead_launch_and_keeps_reachable_worker_and_indirect_dispatch(self):
         programs = (
@@ -85,6 +2898,19 @@ class NativeTests(unittest.TestCase):
                 self.assert_run(self.cli(program, "--from-ir"), expected)
                 self.compile(program, "--from-ir")
                 self.assert_run(self.run_native(), expected)
+
+    def test_indirect_ir_calls_use_absolute_entrances_and_check_target_bounds(self):
+        source = self.directory / "indirect-call.ir"
+        ir = "ALLOC 1\nMOV %0 {entry}\nFRAME\nPUSH 5\nCALLI %0\nOUTNUM EAX\nJMP 4\nMOV EAX $0\nMUL EAX 2\nRET\n"
+        source.write_text(ir.format(entry=7), encoding="utf-8")
+        self.assert_run(self.cli(source, "--from-ir"), b"10")
+        self.compile(source, "--from-ir")
+        self.assert_run(self.run_native(), b"10")
+        source.write_text(ir.format(entry=40), encoding="utf-8")
+        self.compile(source, "--from-ir")
+        for result in (self.cli(source, "--from-ir"), self.run_native()):
+            self.assertEqual(result.returncode, 1)
+            self.assertIn(b"indirect call target is outside the program", result.stderr)
 
     def test_unreachable_indirect_jump_does_not_force_dynamic_dispatch(self):
         dead = "JMP 4\nMOV EIP EAX\nOUT 88\nSYS 32\nOUTNUM EIP\n"
@@ -121,7 +2947,7 @@ class NativeTests(unittest.TestCase):
         self.assert_run(self.cli(source, "--from-ir"), b"ABC", status=7)
         self.compile(source, "--from-ir", "--native-debug", "-O2")
         self.assert_run(self.run_native(), b"ABC", status=7)
-        readelf = shutil.which("readelf") if self.target == LINUX else None
+        readelf = shutil.which("readelf") if self.target in LINUX_TARGETS else None
         if readelf:
             line_table = subprocess.run([readelf, "--debug-dump=decodedline", str(self.program)],
                                         check=True, capture_output=True, timeout=10).stdout
@@ -161,14 +2987,22 @@ class NativeTests(unittest.TestCase):
         result = self.cli(source, "--target", "ir", "--debug-symbols", "-o", exported)
         self.assertEqual(result.returncode, 0, result.stderr)
 
-        readelf = shutil.which("readelf") if self.target == LINUX else None
+        readelf = shutil.which("readelf") if self.target in LINUX_TARGETS else None
         cache = self.directory / "cache"
+        metadata = self.directory / "locals.json"
         for input_file, options, output in ((source, (), b"2"),
                                              (exported, ("--from-ir",), b"2"),
                                              (raw_ir, ("--from-ir",), b"A")):
             with self.subTest(input=str(input_file)):
-                self.compile(input_file, *options, "--native-debug", "--cache-dir", cache)
+                editor_options = ("--native-debug-metadata", metadata) if input_file == source else ()
+                self.compile(input_file, *options, *editor_options, "--native-debug", "--cache-dir", cache)
                 self.assert_run(self.run_native(), output)
+                if editor_options:
+                    editor = json.loads(metadata.read_text(encoding="utf-8"))
+                    self.assertEqual(editor["memorySize"], MEMORY_SIZE)
+                    self.assertIn((included, 2), [(Path(file), line) for _, file, line in editor["locations"]])
+                    self.assertTrue(any(dict(function["variables"]).get("n", {}).get("kind") == "int"
+                                        for function in editor["functions"]))
                 if readelf is None:
                     continue
                 result = subprocess.run(
@@ -186,13 +3020,59 @@ class NativeTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('"yc-generated.c"', generated.read_text(encoding="utf-8"))
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "requires a Linux GDB or LLDB")
+    def test_native_debugger_checks_y_conditions_and_forwards_exit_status(self):
+        backends = [name for name in ("gdb", "lldb") if os.environ.get(f"Y_{name.upper()}")]
+        if not backends:
+            self.skipTest("set Y_GDB or Y_LLDB to a debugger with Python 3.11 or newer")
+        included = self.directory / "计数 器.y"
+        included.write_text("int twice(int n){\n    int product=n*2;\n    return product;\n}\n", encoding="utf-8")
+        source = self.directory / "main.y"
+        source.write_text('#include "计数 器.y"\n#include <process.y>\noutnum(twice(10));outnum(twice(21));exit_process(7);\n',
+                          encoding="utf-8")
+        for backend in backends:
+            with self.subTest(backend=backend):
+                command = ("debug-native", source, "--backend", backend, "--batch")
+                stopped = self.cli(*command, "--breakpoint", f"{included}:3 if n == 21 && product >= 42")
+                self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
+                self.assertIn(f"{included}:3".encode(), stopped.stdout)
+                self.assertIn(b"[twice]", stopped.stdout)
+                self.assertIn(b" = 42", stopped.stdout)
+                result = self.cli(*command)
+                self.assertEqual(result.returncode, 7, result.stdout + result.stderr)
+
+    @unittest.skipUnless(sys.platform == "win32", "requires the Windows Console Debugger")
+    def test_windows_native_debugger_breaks_in_an_included_source_using_pdb(self):
+        from src.native_debugger import _cdb_path
+
+        debugger = _cdb_path()
+        compiler = discover_msvc()
+        if debugger is None or compiler is None:
+            self.skipTest("requires CDB and MSVC")
+        included = self.directory / "计数 器.y"
+        included.write_text("int twice(int n){\n    int product=n*2;\n    return product;\n}\n", encoding="utf-8")
+        source = self.directory / "main.y"
+        source.write_text('#include "计数 器.y"\n#include <process.y>\noutnum(twice(21));exit_process(7);\n',
+                          encoding="utf-8")
+        command = ("debug-native", source, "--backend", "cdb", "--debugger", debugger, "--cc", compiler[0], "--batch")
+        stopped = self.cli(*command, "--breakpoint", f"{included}:3")
+        self.assertEqual(stopped.returncode, 0, stopped.stderr)
+        self.assertIn(b"Y_SOURCE_BREAKPOINT 1", stopped.stdout)
+        self.assertIn(f"Stopped at {included}:3".encode(), stopped.stdout)
+        self.assertIn(b"Call Site", stopped.stdout)
+        missing = self.cli(*command, "--breakpoint", f"{included}:99")
+        self.assertEqual(missing.returncode, 1, missing.stdout)
+        self.assertIn(b"the PDB has no instruction", missing.stderr)
+        result = self.cli(*command)
+        self.assertEqual(result.returncode, 7, result.stdout + result.stderr)
+
     def test_native_size_mode_strips_symbols_and_keeps_requested_line_tables(self):
         source = self.directory / "size.y"
         source.write_text("\n\nout(65);\n", encoding="utf-8")
         self.compile(source, "-Os", "--native-debug")
         self.assert_run(self.run_native(), b"A")
         debug_size = self.program.stat().st_size
-        readelf = shutil.which("readelf") if self.target == LINUX else None
+        readelf = shutil.which("readelf") if self.target in LINUX_TARGETS else None
         if readelf:
             sections = subprocess.run([readelf, "--sections", self.program],
                                       capture_output=True, text=True, timeout=15, check=True)
@@ -206,6 +3086,20 @@ class NativeTests(unittest.TestCase):
                                       capture_output=True, text=True, timeout=15, check=True)
             self.assertNotIn(".debug_line", sections.stdout)
             self.assertNotIn(".symtab", sections.stdout)
+
+    def test_zig_release_build_is_independent_of_the_staging_directory(self):
+        configured = os.environ.get("Y_CC", "")
+        zig = configured if Path(configured).stem.lower() == "zig" else shutil.which("zig")
+        if zig is None:
+            self.skipTest("requires Zig for Linux cross-linking")
+        source = self.directory / "repeatable.y"
+        source.write_text("outnum(42);\n", encoding="utf-8")
+        executables = [self.directory / name / "program" for name in ("one", "two")]
+        for output in executables:
+            result = self.cli(source, "--target", LINUX_ARM64, "--cc", zig, "--linux-libc", "musl", "-o", output)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            check_executable(output, LINUX_ARM64)
+        self.assertEqual(executables[0].read_bytes(), executables[1].read_bytes())
 
     def test_windows_zig_debug_preserves_source_lines_in_published_pe(self):
         configured = os.environ.get("Y_CC", "")
@@ -232,13 +3126,23 @@ class NativeTests(unittest.TestCase):
             self.assertRegex(lines.stdout, r"line witness\.y\s+3\s+0x")
 
     def test_windows_gui_subsystem_is_selected_only_on_request(self):
-        compiler = os.environ.get("Y_CC") or shutil.which("zig")
-        if not compiler:
-            self.skipTest("requires a Windows C toolchain")
+        if self.target == WINDOWS:
+            options = ()
+        else:
+            configured = os.environ.get("Y_CC", "")
+            driver = Path(configured).stem.lower()
+            cross = (configured if driver == "zig" or driver.startswith("x86_64-w64-mingw32-") else
+                     shutil.which("x86_64-w64-mingw32-gcc") or shutil.which("zig"))
+            if cross is None:
+                self.skipTest("requires a Windows cross compiler")
+            options = ("--cc", cross)
         source = self.directory / "exit.y"
         source.write_text("out(65);\n", encoding="utf-8")
         program = self.directory / "desktop.exe"
-        result = self.cli(source, "--target", WINDOWS, "--windows-gui", "--cc", compiler, "-o", program)
+        result = self.cli(source, "--target", WINDOWS, "-o", program, *options)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        check_executable(program, WINDOWS)
+        result = self.cli(source, "--target", WINDOWS, "--windows-gui", "-o", program, *options)
         self.assertEqual(result.returncode, 0, result.stderr)
         check_executable(program, WINDOWS, windows_gui=True)
         with self.assertRaises(NativeError):
@@ -318,6 +3222,168 @@ class NativeTests(unittest.TestCase):
         self.assertEqual((result.returncode, result.stdout), (1, b""))
         self.assertIn(b"array index out of bounds (index 4, size 2)", result.stderr)
         self.assertIn(f"{helper}:3".encode("utf-8"), result.stderr)
+
+    def test_native_ffi_failure_reports_binding_and_caller_locations(self):
+        binding = self.directory / "binding.y"
+        binding.write_text('#include c <stdlib.h>\nextern c i32 checked_abs(i32 value) as abs;\n',
+                           encoding="utf-8")
+        source = self.directory / "应用.y"
+        source.write_text('#include "binding.y"\nint large=2147483648;\noutnum(checked_abs(large));\n',
+                          encoding="utf-8")
+        result = self.cli(source, "--run-native")
+        self.assertEqual((result.returncode, result.stdout), (1, b""), result.stderr)
+        self.assertIn(b"foreign argument 1 out of range for i32", result.stderr)
+        self.assertIn(f"{binding}:2".encode("utf-8"), result.stderr)
+        self.assertIn(f"called from {source}:3".encode("utf-8"), result.stderr)
+
+    def test_run_native_reports_current_source_and_raw_ir_locations(self):
+        helper = self.directory / "除零.y"
+        helper.write_text("int quotient(int n){\n    return 3/n;\n}\n", encoding="utf-8")
+        entry = self.directory / "source.y"
+        entry.write_text(f'#include "{helper.name}"\noutnum(quotient(0));\n', encoding="utf-8")
+        cache = self.directory / "cache"
+        first = self.cli(entry, "--run-native", "--cache-dir", cache)
+        self.assertEqual((first.returncode, first.stdout), (1, b""))
+        self.assertIn(b"division by zero", first.stderr)
+        self.assertIn(f"{helper}:2".encode("utf-8"), first.stderr)
+
+        helper.write_text("\n" + helper.read_text(encoding="utf-8"), encoding="utf-8")
+        cached = self.cli(entry, "--run-native", "--cache-dir", cache)
+        self.assertEqual((cached.returncode, cached.stdout), (1, b""))
+        self.assertIn(f"{helper}:3".encode("utf-8"), cached.stderr)
+        self.assertEqual(len(list((cache / "ir").glob("*.bin"))), 1)
+
+        ir = self.directory / "raw.ir"
+        ir.write_text("// first comment\nMOV EAX 1\n\nDIV EAX 0\n", encoding="utf-8")
+        direct = self.cli(ir, "--from-ir", "--run-native")
+        self.assertEqual((direct.returncode, direct.stdout), (1, b""))
+        self.assertIn(b"division by zero", direct.stderr)
+        self.assertIn(f"{ir}:4".encode("utf-8"), direct.stderr)
+
+    def test_assertion_from_saved_ir_evaluates_once_and_reports_text_and_location(self):
+        helper = self.directory / "断言条件.y"
+        helper.write_text(
+            r'''int count;
+bool next() { count++; return count == 1; }
+text message() { println(count); return "第 2 次\0🍐"; }
+void verify() {
+    assert next(), message();
+    assert len("梨" + "桃") == 2;
+    assert next(), message();
+    println("unreachable");
+}
+''', encoding="utf-8",
+        )
+        source = self.directory / "assertions.y"
+        source.write_text(f'#include "{helper.name}"\nint main() {{ verify(); return 0; }}\n', encoding="utf-8")
+        ir = self.directory / "assertions.ir"
+        generated = self.cli(source, "--target", "ir", "--debug-symbols", "-o", ir)
+        self.assertEqual(generated.returncode, 0, generated.stderr)
+        self.assertIn("TASSERT", ir.read_text(encoding="utf-8"))
+        self.compile(ir, "--from-ir", "--native-debug")
+        executions = {"source VM": self.cli(source), "saved IR VM": self.cli(ir, "--from-ir"),
+                      "standalone native debug": self.run_native()}
+        for mode, execution in executions.items():
+            with self.subTest(mode=mode):
+                self.assertEqual((execution.returncode, execution.stdout), (1, b"2\n"), execution.stderr)
+                self.assertIn("assertion failed: 第 2 次\0🍐".encode("utf-8"), execution.stderr)
+                self.assertIn(f"{helper}:7".encode("utf-8"), execution.stderr)
+
+    def test_text_literal_defaults_work_in_native_and_saved_ir(self):
+        from tests.test_value_semantics import TEXT_DEFAULTS_OUTPUT, TEXT_DEFAULTS_PROGRAM
+
+        source = self.directory / "text defaults.y"
+        source.write_text(TEXT_DEFAULTS_PROGRAM, encoding="utf-8")
+        ir = self.directory / "text defaults.ir"
+        generated = self.cli(source, "--target", "ir", "-o", ir)
+        self.assertEqual(generated.returncode, 0, generated.stderr)
+        self.compile(ir, "--from-ir")
+        self.assert_run(self.run_native(), TEXT_DEFAULTS_OUTPUT.encode("utf-8"))
+
+    def test_computed_defaults_preserve_text_through_defer_and_early_errors(self):
+        from tests.test_value_semantics import COMPUTED_DEFAULTS_OUTPUT, COMPUTED_DEFAULTS_PROGRAM
+
+        source = self.directory / "computed defaults.y"
+        source.write_text(COMPUTED_DEFAULTS_PROGRAM, encoding="utf-8")
+        self.compile(source)
+        self.assert_run(self.run_native(), COMPUTED_DEFAULTS_OUTPUT.encode("utf-8"))
+
+    def test_project_runner_compares_non_utf8_native_streams(self):
+        (self.directory / "raw.h").write_text("int copy_raw(void);\n", encoding="utf-8")
+        (self.directory / "raw.c").write_text(
+            """#include "raw.h"
+#include <stdio.h>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
+int copy_raw(void) {
+#ifdef _WIN32
+    if (_setmode(_fileno(stdin), _O_BINARY) == -1 ||
+        _setmode(_fileno(stdout), _O_BINARY) == -1 ||
+        _setmode(_fileno(stderr), _O_BINARY) == -1) return 4;
+#endif
+    int byte;
+    while ((byte = getchar()) != EOF)
+        if (putchar(byte) == EOF) return 5;
+    return ferror(stdin) || fputc(255, stderr) == EOF;
+}
+""", encoding="utf-8",
+        )
+        source = self.directory / "raw.y"
+        source.write_text('#include c "raw.h"\nextern c i32 copy_raw();\nint main(){return copy_raw();}',
+                          encoding="utf-8")
+        (self.directory / "yproject.toml").write_text(
+            '[native]\nsources=["raw.c"]\n[tests.bytes]\nsource="raw.y"\ntarget="native"\ntimeout=120\n'
+            'stdin_file="input.dat"\nstdout_file="output.dat"\nstderr_file="error.dat"\n',
+            encoding="utf-8",
+        )
+        data = bytes(range(256)) * 2
+        (self.directory / "input.dat").write_bytes(data)
+        output = self.directory / "output.dat"
+        output.write_bytes(data)
+        (self.directory / "error.dat").write_bytes(b"\xff")
+        passed = self.cli("test", "--json")
+        self.assertEqual(passed.returncode, 0, (passed.stdout, passed.stderr))
+        output.write_bytes(data[:255] + b"\xfe" + data[256:])
+        failed = self.cli("test", "--json")
+        self.assertEqual(failed.returncode, 1, (failed.stdout, failed.stderr))
+        detail, = json.loads(failed.stdout)[0]["failures"]
+        self.assertIn("stdout differs at byte 255", detail)
+        self.assertIn(r"expected b'\xfe", detail)
+        self.assertIn(r"got b'\xff", detail)
+
+        with (self.directory / "yproject.toml").open("a", encoding="utf-8") as manifest:
+            manifest.write(
+                '\n[tests.text]\nsource="raw.y"\ntarget="native"\ntimeout=120\n'
+                'stdin_file="text.dat"\nstdout="前�"\nstderr="�"\n'
+            )
+        text_input = self.directory / "text.dat"
+        text_input.write_bytes("前".encode() + b"\xff")
+        invalid = self.cli("test", "text", "--json")
+        self.assertEqual(invalid.returncode, 1, (invalid.stdout, invalid.stderr))
+        self.assertEqual(json.loads(invalid.stdout)[0]["failures"], [
+            "stdout is not valid UTF-8 at byte 3; use stdout_file for binary output",
+            "stderr is not valid UTF-8 at byte 0; use stderr_file for binary output",
+        ])
+        text_input.write_bytes("前�".encode())
+        valid = self.cli("test", "text", "--json")
+        self.assertEqual(valid.returncode, 1, (valid.stdout, valid.stderr))
+        self.assertEqual(json.loads(valid.stdout)[0]["failures"], [
+            "stderr is not valid UTF-8 at byte 0; use stderr_file for binary output",
+        ])
+
+    def test_binary_repeats_and_padding_match_python_from_saved_ir(self):
+        from tests.test_library_contracts import repeated_binary_fields_program
+
+        code, expected = repeated_binary_fields_program()
+        source = self.directory / "binary layout.y"
+        source.write_text(code, encoding="utf-8")
+        ir = self.directory / "binary layout.ir"
+        saved = self.cli(source, "--target", "ir", "-o", ir)
+        self.assertEqual(saved.returncode, 0, saved.stderr)
+        self.compile(ir, "--from-ir")
+        self.assert_run(self.run_native(), expected.encode("utf-8"))
 
     def test_ir_call_and_return_restore_the_caller_and_result(self):
         ir = self.directory / "call frame.ir"
@@ -465,7 +3531,7 @@ class NativeTests(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get("YC_TEST_GUI") == "1", "requires an enabled Tk display")
     def test_gui_list_activates_only_a_selected_or_clicked_row(self):
-        from src.gui import GuiServices
+        from src.vm.gui import GuiServices
 
         services = GuiServices()
         self.addCleanup(services.close)
@@ -856,6 +3922,26 @@ class NativeTests(unittest.TestCase):
         self.assert_run(self.cli(ir, "--from-ir", stdin=payload), expected)
         self.assert_run(self.run_native(), b"Enter your name: ", 1)
         self.assert_run(self.cli(ir, "--from-ir"), b"Enter your name: ", 1)
+
+    def test_standard_input_lines_keep_empty_values_and_recover_after_a_rejected_line(self):
+        source = self.directory / "read input.y"
+        source.write_text(
+            '#include <stdio.y>\nimport std.io as io;\nimport std.result as r;\n'
+            'r::Status main(){'
+            'using auto first=io::read_line(7)?;out(first.value()?);out("|");'
+            'using auto blank=io::read_line(0)?;outnum(blank.is_some());outnum(len(blank.value()?));out("|");'
+            'outnum(io::read_line(2).error().code);outnum(io::read_line().error().code);out("|");'
+            'outnum(read_char());out("|");'
+            'using auto last=io::read_line()?;out(last.value()?);out("|");'
+            'using auto eof=io::read_line()?;outnum(eof.is_some());outnum(eof.value().error().code);'
+            'return r::success();}',
+            encoding="utf-8",
+        )
+        payload = "甲🍎\r\n\r\nabc\n".encode() + b"bad\xe2\n\r\nend\0"
+        expected = "甲🍎|10|-2-3|10|end\0|0-1".encode()
+        self.assert_run(self.cli(source, "--target", "vm", stdin=payload), expected)
+        self.compile(source)
+        self.assert_run(self.run_native(payload), expected)
 
     def test_buffered_stdout_flushes_before_input_and_stderr(self):
         ir = self.directory / "buffered.ir"
@@ -1434,6 +4520,43 @@ class NativeTests(unittest.TestCase):
         self.compile(source)
         self.assert_run(self.run_native(), b"2")
 
+    def test_typed_csv_rows_match_vm_and_python(self):
+        from tests.test_data_formats import assert_typed_csv_output, typed_csv_contract
+
+        program, expected, destination, abandoned = typed_csv_contract(self.directory)
+        source = self.directory / "std-csv.y"
+        source.write_text(program, encoding="utf-8")
+        self.compile(source)
+        for run in (lambda: self.cli(source), self.run_native):
+            destination.write_bytes(b"old")
+            self.assert_run(run(), expected.encode("utf-8"))
+            assert_typed_csv_output(self, destination, abandoned)
+
+    def test_csv_custom_delimiters_match_vm_and_python(self):
+        from tests.test_data_formats import assert_delimited_csv_files, delimited_csv_contract
+
+        program, expected, outputs, sentinel, rows, cases = delimited_csv_contract(self.directory)
+        source = self.directory / "csv-delimiters.y"
+        source.write_text(program, encoding="utf-8")
+        self.compile(source)
+        for run in (lambda: self.cli(source), self.run_native):
+            for output in outputs:
+                output.write_bytes(b"old")
+            self.assert_run(run(), expected.encode("utf-8"))
+            assert_delimited_csv_files(self, outputs, sentinel, rows, cases)
+
+    def test_csv_buffer_bounds_and_initialization_match_vm(self):
+        from tests.test_data_formats import assert_csv_buffer_output, csv_buffer_contract
+
+        program, expected, output = csv_buffer_contract(self.directory)
+        source = self.directory / "csv-bounds.y"
+        source.write_text(program, encoding="utf-8")
+        self.compile(source)
+        for run in (lambda: self.cli(source), self.run_native):
+            output.write_bytes(b"old")
+            self.assert_run(run(), expected.encode())
+            assert_csv_buffer_output(self, output)
+
     def test_csv_reader_streams_quoted_records_and_handles_errors(self):
         fixture = self.directory / "表格 🙂.csv"
         rows = [["雪🙂", '"quoted"', "line\r\nbreak", "", "comma,embedded"],
@@ -1820,6 +4943,41 @@ class NativeTests(unittest.TestCase):
                 self.assert_run(backend(import_file, "1", "--bom"), b"")
                 self.assertEqual(export_file.read_bytes(), b"\xef\xbb\xbf" + without_bom)
 
+    def test_iso_offsets_match_the_host_calendar_from_saved_ir(self):
+        from tests.test_calendar_contracts import iso_offset_program
+
+        code, expected = iso_offset_program()
+        source = self.directory / "calendar with fixed offsets.y"
+        source.write_text(code, encoding="utf-8")
+        intermediate = self.directory / "fixed offsets.ir"
+        result = self.cli(source, "--target", "ir", "-o", intermediate)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.compile(intermediate, "--from-ir")
+        self.assert_run(self.run_native(), expected.encode())
+
+    def test_utc_text_conversions_match_the_host_calendar_after_linking(self):
+        from tests.test_calendar_contracts import utc_text_program
+
+        code, expected = utc_text_program()
+        source = self.directory / "utc-text.y"
+        source.write_text(code, encoding="utf-8")
+        self.compile(source)
+        self.assert_run(self.run_native(), expected.encode())
+
+    def test_embedded_time_zones_match_python_on_native_target(self):
+        from zoneinfo import ZoneInfoNotFoundError
+
+        from tests.test_calendar_contracts import timezone_comparison_program
+
+        try:
+            code, expected = timezone_comparison_program()
+        except ZoneInfoNotFoundError as error:
+            self.skipTest(f"requires Python IANA time zone data: {error}")
+        source = self.directory / "local-time-zones.y"
+        source.write_text(code, encoding="utf-8")
+        self.compile(source)
+        self.assert_run(self.run_native(), expected.encode())
+
     def test_utc_time_matches_calendar_across_epoch_and_leap_centuries(self):
         from datetime import datetime, timedelta, timezone
 
@@ -1962,9 +5120,9 @@ class NativeTests(unittest.TestCase):
             'original[0]=512;'
             'if(base64_decode(bytes,size,original,1024)!=BASE64_INVALID || original[0]!=512){exit_process(7);}}'
             'bytes[0]=1;bytes[1]=255;bytes[2]=3;'
-            'if(base64_encode(bytes,3,&bytes[1],5)!=BASE64_INVALID || bytes[1]!=255){exit_process(8);}'
+            'if(base64_encode(bytes,3,slice(bytes,1,5),5)!=BASE64_INVALID || bytes[1]!=255){exit_process(8);}'
             'bytes[0]=81;bytes[1]=81;bytes[2]=61;bytes[3]=61;'
-            'if(base64_decode(bytes,4,&bytes[1],1)!=BASE64_INVALID || bytes[1]!=81){exit_process(9);}'
+            'if(base64_decode(bytes,4,slice(bytes,1,1),1)!=BASE64_INVALID || bytes[1]!=81){exit_process(9);}'
             'if(base64_decode(bytes,4,original,0)!=BASE64_SHORT || original[0]!=512){exit_process(10);}'
             '\n',
             encoding="utf-8",
@@ -1974,6 +5132,36 @@ class NativeTests(unittest.TestCase):
         self.assert_run(self.cli(source, "-o", self.directory / "base64.ir", stdin=stdin), output)
         self.compile(source)
         self.assert_run(self.run_native(stdin=stdin), output)
+
+    def test_codec_slice_extents_and_adjacent_cells_match_vm(self):
+        from tests.test_data_formats import codec_buffer_program
+
+        source = self.directory / "codec spans.y"
+        source.write_text(codec_buffer_program(), encoding="utf-8")
+        self.compile(source)
+        self.assert_run(self.run_native(), b"codec bounds ok\n")
+
+    def test_typed_encoders_match_python_from_saved_ir(self):
+        from tests.test_data_formats import typed_encoding_program
+
+        code, expected = typed_encoding_program(self.directory)
+        source = self.directory / "typed encoding.y"
+        source.write_text(code, encoding="utf-8")
+        intermediate = self.directory / "encoding.ir"
+        result = self.cli(source, "--target", "ir", "-o", intermediate)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.compile(intermediate, "--from-ir")
+        self.assert_run(self.run_native(), expected.encode())
+
+    def test_url_form_quoting_matches_vm_and_python(self):
+        from tests.test_data_formats import form_quoting_program
+
+        code, expected = form_quoting_program()
+        source = self.directory / "url-form.y"
+        source.write_text(code, encoding="utf-8")
+        self.compile(source)
+        self.assert_run(self.cli(source), expected.encode())
+        self.assert_run(self.run_native(), expected.encode())
 
     def test_byte_pipe_keeps_variable_length_records_atomic_with_concurrent_senders(self):
         source = self.directory / "byte-pipe.y"
@@ -2383,6 +5571,8 @@ class NativeTests(unittest.TestCase):
             'int remaining;remaining=limit.remaining();'
             'if(remaining<0 || remaining>30 || sleep_millis(50)!=0 || limit.remaining()!=0 || limit.expired()!=1){exit_process(8);}'
             'if(limit.start(9223372036854775807)!=(-1) || limit.expired()!=1){exit_process(9);}'
+            'for(int i=0;i<12;i++){int before=monotonic_millis();'
+            'if(sleep_millis(2)!=0 || monotonic_millis()-before<2){exit_process(10);}}'
             'outnum(1);\n',
             encoding="utf-8",
         )
@@ -2480,7 +5670,7 @@ class NativeTests(unittest.TestCase):
             'int invalid[8]="S0fzz";'
             'if(hex_decode(invalid,5,buffer,256)!=HEX_BAD || hex_decode(invalid,4,buffer,256)!=HEX_BAD ||'
             'buffer[0]!=255){exit_process(6);}'
-            'if(hex_encode(buffer,3,&buffer[1],7)!=HEX_BAD || buffer[1]!=160){exit_process(7);}'
+            'if(hex_encode(buffer,3,slice(buffer,1,7),7)!=HEX_BAD || buffer[1]!=160){exit_process(7);}'
             'if(hex_encode(buffer,0,buffer,1)!=0 || buffer[0]!=0){exit_process(8);}\n',
             encoding="utf-8",
         )
@@ -2741,6 +5931,182 @@ class NativeTests(unittest.TestCase):
                     with csv_file.open("w", newline="", encoding="utf-8-sig") as target:
                         csv.writer(target).writerows(records)
                     self.assert_run(runner(csv_file), expected, status)
+
+    def test_text_repetition_matches_python_from_saved_ir(self):
+        from tests.test_text_boundaries import repeated_text_program
+
+        code, expected = repeated_text_program()
+        source = self.directory / "text repetition.y"
+        source.write_text(code, encoding="utf-8")
+        intermediate = self.directory / "text repetition.ir"
+        result = self.cli(source, "--target", "ir", "-o", intermediate)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("TREPEAT", intermediate.read_text(encoding="utf-8"))
+        self.compile(intermediate, "--from-ir")
+        self.assert_run(self.run_native(), expected.encode())
+
+    def test_whitespace_split_matches_python_from_saved_ir(self):
+        from tests.test_text_boundaries import whitespace_split_program
+
+        code, expected = whitespace_split_program()
+        source = self.directory / "whitespace split.y"
+        source.write_text(code, encoding="utf-8")
+        intermediate = self.directory / "whitespace split.ir"
+        result = self.cli(source, "--target", "ir", "-o", intermediate)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("TSPLITWS", intermediate.read_text(encoding="utf-8"))
+        self.compile(intermediate, "--from-ir")
+        self.assert_run(self.run_native(), expected.encode())
+
+    def test_bounded_split_matches_python_and_reads_old_three_operand_ir(self):
+        from tests.test_text_boundaries import bounded_delimiter_split_program
+
+        code, expected = bounded_delimiter_split_program()
+        source = self.directory / "bounded split.y"
+        source.write_text(code, encoding="utf-8")
+        intermediate = self.directory / "bounded split.ir"
+        result = self.cli(source, "--target", "ir", "-o", intermediate)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.compile(intermediate, "--from-ir")
+        self.assert_run(self.run_native(), expected.encode("utf-8"))
+
+        intermediate.write_text(
+            "TEXT 417c427c43\nMOV %90 EAX\nTEXT 7c\nMOV %91 EAX\n"
+            "TSPLIT %90 %91 0\nMOV %92 EAX\nMOV %93 EBX\nTVIEW %92\nTOUT EAX\nTCLOSE %92\nOUT 10\n"
+            "TSPLIT %90 %91 %93 1\nMOV %92 EAX\nTVIEW %92\nTOUT EAX\nTCLOSE %92\nOUT 10\n",
+            encoding="utf-8",
+        )
+        self.assert_run(self.cli(intermediate, "--from-ir"), b"A\nB|C\n")
+        self.compile(intermediate, "--from-ir")
+        self.assert_run(self.run_native(), b"A\nB|C\n")
+
+    def test_splitlines_matches_python_from_saved_ir(self):
+        from tests.test_text_boundaries import line_split_program
+
+        code, expected = line_split_program()
+        source = self.directory / "line boundaries.y"
+        source.write_text(code, encoding="utf-8")
+        intermediate = self.directory / "line boundaries.ir"
+        result = self.cli(source, "--target", "ir", "-o", intermediate)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("TSPLITLN", intermediate.read_text(encoding="utf-8"))
+        self.compile(intermediate, "--from-ir")
+        self.assert_run(self.run_native(), expected.encode("utf-8"))
+
+    def test_recursive_glob_matches_vm_python_and_does_not_traverse_directory_links(self):
+        from tests.test_library_reliability import recursive_glob_contract, recursive_glob_links_contract
+
+        for make_fixture in (recursive_glob_contract, recursive_glob_links_contract):
+            with self.subTest(fixture=make_fixture.__name__):
+                fixture = self.directory / make_fixture.__name__
+                fixture.mkdir()
+                code, expected = make_fixture(fixture)
+                source = self.directory / "recursive paths.y"
+                source.write_text(code, encoding="utf-8")
+                intermediate = self.directory / "recursive paths.ir"
+                result = self.cli(source, "--target", "ir", "-o", intermediate)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.compile(intermediate, "--from-ir")
+                self.assert_run(self.run_native(), expected.encode("utf-8"))
+
+    def test_sha256_incremental_state_and_padding_match_python_from_saved_ir(self):
+        from tests.test_hash import sha256_reference_program
+
+        code, expected = sha256_reference_program()
+        source = self.directory / "sha256 vectors.y"
+        source.write_text(code, encoding="utf-8")
+        intermediate = self.directory / "sha256 vectors.ir"
+        compiled = self.cli(source, "--target", "ir", "-o", intermediate)
+        self.assertEqual(compiled.returncode, 0, compiled.stderr)
+        self.compile(intermediate, "--from-ir")
+        self.assert_run(self.run_native(), expected.encode("ascii"))
+
+    def test_directory_mkdir_typed_path_and_concurrent_parent_creation(self):
+        from tests.test_library_reliability import MKDIR_CONTRACT, MKDIR_OUTPUT, assert_mkdir_tree, mkdir_fixture
+
+        source = self.directory / "create directory.y"
+        source.write_text(MKDIR_CONTRACT, encoding="utf-8")
+        intermediate = self.directory / "create directory.ir"
+        result = self.cli(source, "--target", "ir", "-o", intermediate)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.compile(intermediate, "--from-ir")
+        for name, run in (
+            ("vm", lambda root: self.cli(intermediate, "--from-ir", f"--arg={root}")),
+            ("native", lambda root: subprocess.run([self.program, root], capture_output=True, timeout=10)),
+        ):
+            with self.subTest(target=name):
+                root = self.directory / name
+                mkdir_fixture(root)
+                self.assert_run(run(root), MKDIR_OUTPUT.encode("ascii"))
+                assert_mkdir_tree(self, root)
+
+        source.write_text(
+            'result::Status main(){using auto requested=args::get(0)?;'
+            'return fs::mkdir(requested.view(),parents=true,exist_ok=true);}',
+            encoding="utf-8",
+        )
+        self.compile(source)
+        deep_path = self.directory / "shared" / "中" / "🍐"
+        children = []
+        try:
+            for _ in range(6):
+                children.append(subprocess.Popen([self.program, deep_path],
+                                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE))
+            for child in children:
+                self.assertEqual(child.communicate(timeout=10), (b"", b""))
+                self.assertEqual(child.returncode, 0)
+        finally:
+            for child in children:
+                if child.poll() is None:
+                    child.kill()
+                    child.communicate()
+        self.assertTrue(deep_path.is_dir())
+
+    def test_list_search_and_reverse_match_python_in_native_programs(self):
+        from tests.test_collection_contracts import list_edit_helpers_program
+
+        code, expected = list_edit_helpers_program()
+        source = self.directory / "list queries.y"
+        source.write_text(code, encoding="utf-8")
+        self.compile(source)
+        self.assert_run(self.run_native(), expected.encode("utf-8"))
+
+    def test_stable_list_sort_preserves_equal_key_and_nan_order_from_saved_ir(self):
+        from tests.test_collection_contracts import stable_sort_program
+
+        code, expected = stable_sort_program()
+        source = self.directory / "stable sort.y"
+        source.write_text(code, encoding="utf-8")
+        intermediate = self.directory / "stable sort.ir"
+        artifact = self.cli(source, "--target", "ir", "-o", intermediate)
+        self.assertEqual(artifact.returncode, 0, artifact.stderr)
+        self.compile(intermediate, "--from-ir")
+        self.assert_run(self.run_native(), expected.encode("ascii"))
+
+    def test_text_strip_and_affixes_match_python_and_preserve_legacy_trim_ir(self):
+        from tests.test_text_boundaries import strip_and_affix_program
+
+        code, expected = strip_and_affix_program()
+        source = self.directory / "strip text.y"
+        source.write_text(code, encoding="utf-8")
+        intermediate = self.directory / "strip text.ir"
+        result = self.cli(source, "--target", "ir", "-o", intermediate)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("TSTRIP", intermediate.read_text(encoding="utf-8"))
+        self.compile(intermediate, "--from-ir")
+        self.assert_run(self.run_native(), expected.encode("utf-8"))
+
+        intermediate.write_text(
+            "TEXT 20e6a2a8e38080\nMOV %90 EAX\n"
+            "TTRIM %90\nMOV %91 EAX\nTVIEW %91\nTOUT EAX\nTCLOSE %91\nOUT 10\n"
+            "TSTRIP %90 0\nOUTNUM EAX\nOUT 10\n"
+            "TSTRIP %90 4\nOUTNUM EAX\nOUT 10\n",
+            encoding="ascii",
+        )
+        expected_ir = "梨\n-2\n-2\n".encode()
+        self.assert_run(self.cli(intermediate, "--from-ir"), expected_ir)
+        self.compile(intermediate, "--from-ir")
+        self.assert_run(self.run_native(), expected_ir)
 
     def test_text_splitter_retains_empty_fields_and_retries_small_buffers(self):
         source = self.directory / "text-splitter.y"
@@ -3438,6 +6804,56 @@ class NativeTests(unittest.TestCase):
         self.assertEqual(invalid.returncode, 1)
         self.assertIn(b":1:1: error: debug symbol 'Counter.read' is outside the IR", invalid.stderr)
 
+    def test_namespaces_round_trip_debug_symbols_and_native_calls(self):
+        source = ROOT / "tests/cases/t148_namespaces.y"
+        ir = self.directory / "namespaces.ir"
+        exported = self.cli(source, "--target", "ir", "--debug-symbols", "-o", ir)
+        self.assertEqual(exported.returncode, 0, exported.stderr)
+        text = ir.read_text(encoding="utf-8")
+        self.assertIn("// y-symbol second::Point.previous ", text)
+        self.assertIn('// y-object second::Point.previous this ', text)
+        self.assertIn("// y-symbol $inferred_copy ", text)
+        commands = self.directory / "debug-commands.txt"
+        commands.write_text("bt\nprint this.x\nc\n", encoding="utf-8")
+        debugged = self.cli(ir, "--from-ir", "--debug-commands", commands,
+                            "--breakpoint", "second::Point.previous")
+        expected = b"12 22 105 13 7 4 2.5 3.75 4.5"
+        self.assertEqual((debugged.returncode, debugged.stdout), (0, expected), debugged.stderr)
+        self.assertIn(b"[second::Point.previous]", debugged.stderr)
+        self.assertRegex(debugged.stderr, rb"this\.x \[\d+\] = 2\.5")
+        self.compile(ir, "--from-ir")
+        self.assert_run(self.run_native(), expected)
+
+    def test_generic_classes_round_trip_debug_layout_and_native_results(self):
+        source = ROOT / "tests/cases/t149_generic_classes.y"
+        ir = self.directory / "generic classes.ir"
+        exported = self.cli(source, "--target", "ir", "--debug-symbols", "-o", ir)
+        self.assertEqual(exported.returncode, 0, exported.stderr)
+        commands = self.directory / "debug-commands.txt"
+        commands.write_text("print this.second\nc\n", encoding="utf-8")
+        result = self.cli(ir, "--from-ir", "--debug-commands", commands,
+                          "--breakpoint", "collections::Pair<int,real>.copied")
+        expected = b"4 2.5 2.5 10 2.5"
+        self.assertEqual((result.returncode, result.stdout), (0, expected), result.stderr)
+        self.assertRegex(result.stderr, rb"this\.second \[\d+\] = 2\.5")
+        self.compile(ir, "--from-ir")
+        self.assert_run(self.run_native(), expected)
+
+    def test_generic_methods_round_trip_receiver_and_argument_debug_symbols(self):
+        source = ROOT / "tests/cases/t166_generic_methods.y"
+        ir = self.directory / "generic methods.ir"
+        exported = self.cli(source, "--target", "ir", "--debug-symbols", "-o", ir)
+        self.assertEqual(exported.returncode, 0, exported.stderr)
+        commands = self.directory / "debug-commands.txt"
+        commands.write_text("print this.bias\nprint a\nc\nc\n", encoding="utf-8")
+        result = self.cli(ir, "--from-ir", "--debug-commands", commands, "--breakpoint", "Calc.sum<int,int>")
+        expected = b"11 5.75 14 2.75 7.5 8.25 5.75 2.5"
+        self.assertEqual((result.returncode, result.stdout), (0, expected), result.stderr)
+        self.assertRegex(result.stderr, rb"this\.bias \[\d+\] = 2")
+        self.assertRegex(result.stderr, rb"a \[\d+\] = 4")
+        self.compile(ir, "--from-ir")
+        self.assert_run(self.run_native(), expected)
+
     def test_switch_evaluates_computed_selector_once(self):
         source = self.directory / "switch.y"
         source.write_text(
@@ -3962,7 +7378,7 @@ class NativeTests(unittest.TestCase):
         records = [entry("junction", stat.FILE_ATTRIBUTE_REPARSE_POINT), entry("directory", 0)]
         services.directories[1] = [iter(records), None]
         memory = [0] * MEMORY_SIZE
-        with patch("src.system.sys", SimpleNamespace(platform="win32")):
+        with patch("src.vm.system.sys", SimpleNamespace(platform="win32")):
             self.assertEqual(services._directory_call(12, memory, (1, 10, 20, 40)), 8)
             self.assertEqual(memory[40], 3)
             self.assertEqual(services._directory_call(12, memory, (1, 10, 20, 40)), 9)
@@ -4127,7 +7543,7 @@ class NativeTests(unittest.TestCase):
         os.utime(path, ns=(moment, moment))
         actual = path.stat().st_mtime_ns // 1_000_000
         (self.directory / "目录").mkdir()
-        if self.target == LINUX:
+        if self.target in LINUX_TARGETS:
             (self.directory / "链接").symlink_to(path)
         source = self.directory / "info.y"
         source.write_text(
@@ -4142,7 +7558,7 @@ class NativeTests(unittest.TestCase):
             'if(host_platform()==2){out(32);outnum(info.read_path(link,2));outnum(info.kind());outnum(info.size());}',
             encoding="utf-8",
         )
-        link = " 130" if self.target == LINUX else ""
+        link = " 130" if self.target in LINUX_TARGETS else ""
         expected = f"116 {actual} 0-1 16{actual} 120{link}".encode()
         self.assert_run(self.cli(source), expected)
         self.compile(source)
@@ -4266,10 +7682,11 @@ class NativeTests(unittest.TestCase):
             'value=!(3<=2 || touch(1)!=1);outnum(value);'
             'outnum(greater(4,5));outnum(greater(4,4));outnum(calls);'
             'outnum(2+3);outnum(!0);'
-            'int echo(int n){return n;}outnum(echo(4>=3 && 0==0));',
+            'int echo(int n){return n;}outnum(echo(4>=3 && 0==0));'
+            'outnum(!(!(touch(3)>2)));outnum(calls);',
             encoding="utf-8",
         )
-        expected = b"0110015-11"
+        expected = b"0110015-1112"
         self.assert_run(self.cli(source), expected)
         self.compile(source)
         self.assert_run(self.run_native(), expected)
@@ -4316,6 +7733,46 @@ class NativeTests(unittest.TestCase):
         )
         expected = b"0 0 1 -1 0"
         self.assert_run(self.cli(source), expected)
+        self.compile(source)
+        self.assert_run(self.run_native(), expected)
+
+    def test_dictionary_rehash_preserves_keys_and_values_in_vm_and_native(self):
+        source = ROOT / "tests" / "cases" / "t183_dictionary_growth.y"
+        expected = b"19900 105 5 6 -1 1 10"
+        self.assert_run(self.cli("run", "--vm", source), expected)
+        self.compile(source)
+        self.assert_run(self.run_native(), expected)
+
+    def test_number_buffers_grow_past_vm_memory_and_preserve_typed_cells(self):
+        source = self.directory / "number-buffers.y"
+        source.write_text(
+            '#include <number_buffer.y>\n'
+            'IntBuffer ints;outnum(ints.open());out(32);'
+            'int chunk[1000];chunk[0]=7;chunk[999]=-9223372036854775808;'
+            'int total=0;for(int i=0;i<110;i++){total+=ints.extend(chunk);}'
+            'outnum(total);out(32);outnum(ints.length());out(32);'
+            'int saved=0;outnum(ints.get(109999,&saved));out(32);outnum(saved);out(32);'
+            'int dest[3]=[11,22,33];outnum(ints.read(109999,dest));out(32);outnum(dest[0]);out(32);'
+            'outnum(ints.read(109999,slice(dest,1,1)));out(32);outnum(dest[1]);out(32);'
+            'outnum(ints.write(110000,[9]));out(32);outnum(ints.read(110000,slice(dest,3,0)));out(32);'
+            'outnum(ints.resize(110001));out(32);ints.get(110000,&saved);outnum(saved);out(32);'
+            'outnum(ints.close());out(32);outnum(ints.get(0,&saved));out(10);'
+            'RealBuffer numbers;outnum(numbers.open(2));out(32);'
+            'outnum(numbers.extend([1.25,-0.0]));out(32);'
+            'real nan=real_from_bits(0x7ff8_0000_0000_0007);outnum(numbers.append(nan));out(32);'
+            'real values[4]=[7.5,7.5,7.5,7.5];outnum(numbers.read(0,slice(values,1,3)));out(32);'
+            'outnum(values[0]);out(32);outnum(values[1]);out(32);'
+            'outnum(real_bits(values[2])==0x8000_0000_0000_0000);out(32);'
+            'outnum(real_bits(values[3])==0x7ff8_0000_0000_0007);out(32);'
+            'outnum(numbers.set(0,6));out(32);real first;outnum(numbers.get(0,&first));out(32);'
+            'outnum(first);out(32);outnum(numbers.close());',
+            encoding="utf-8",
+        )
+        expected = (
+            b"0 110000 110000 1 -9223372036854775808 -1 11 1 -9223372036854775808 -1 0 0 0 0 -1\n"
+            b"0 2 1 3 7.5 1.25 1 1 1 1 6 0"
+        )
+        self.assert_run(self.cli(source, "-o", self.directory / "number-buffers.ir"), expected)
         self.compile(source)
         self.assert_run(self.run_native(), expected)
 
@@ -4395,6 +7852,3339 @@ class NativeTests(unittest.TestCase):
             options += ("--native-lib", "user32")
         self.compile(source, *options)
         self.assert_run(self.run_native(), b"37 -17 1 6")
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux shared-library runtime paths")
+    def test_linux_native_program_can_move_with_its_dynamic_library(self):
+        bundle = self.directory / "bundle"
+        libraries = bundle / "libs, shared"
+        libraries.mkdir(parents=True)
+        header = self.directory / "score.hpp"
+        header.write_text("namespace metrics { int score(int); }\n", encoding="utf-8")
+        library_source = self.directory / "score.cpp"
+        library_source.write_text('#include "score.hpp"\nint metrics::score(int value){return value + 7;}\n',
+                                  encoding="utf-8")
+        shared = libraries / "libyc_fixture.so.7"
+        command = cplusplus_command(compiler_command(self.target, None, dynamic_linux=True))
+        completed = subprocess.run([*command, "-fPIC", "-shared", "-Wl,-soname," + shared.name,
+                                    str(library_source), "-o", str(shared)], capture_output=True, timeout=120)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        source = self.directory / "caller.y"
+        source.write_text('#include cpp "score.hpp"\nextern cpp c_int score(c_int) as metrics::score;\noutnum(score(5));',
+                          encoding="utf-8")
+        manifest = self.directory / "yproject.toml"
+        manifest.write_text('[project]\nsource="caller.y"\ntarget="native"\noutput="bundle/program"\n'
+                            '[native]\nlibraries=["bundle/libs, shared/libyc_fixture.so.7"]\n'
+                            'rpaths=["$ORIGIN/libs, shared"]\n', encoding="utf-8")
+        result = self.cli("run")
+        self.assert_run(result, b"12")
+        if readelf := shutil.which("readelf"):
+            tags = subprocess.run([readelf, "-d", str(bundle / "program")], capture_output=True, timeout=15, check=True)
+            self.assertIn(b"$ORIGIN/libs, shared", tags.stdout)
+        relocated = self.directory / "relocated"
+        bundle.rename(relocated)
+        result = subprocess.run([str(relocated / "program")], cwd=self.directory,
+                                env={key: value for key, value in os.environ.items() if key != "LD_LIBRARY_PATH"},
+                                capture_output=True, timeout=15)
+        self.assert_run(result, b"12")
+
+    def test_typed_c_and_cpp_imports_link_a_prebuilt_library(self):
+        source = self.directory / "library calls.y"
+        source.write_text(
+            'extern c i32 abs(i32 value);\n'
+            'extern c ptr get_token();extern c i16 check_token(ptr token);\n'
+            'extern c void set_number(u8 value);extern c i32 read_number();\n'
+            'extern cpp i32 project(i32 x) as vendor::metrics::project;\n'
+            'extern cpp u64 wide(u64 x) as vendor::metrics::project;\n'
+            'extern cpp i32 combine(i32,i32,i32,i32,i32,i32,i32);\n'
+            'set_number(42);outnum(read_number());out(32);outnum(check_token(get_token()));out(32);'
+            'outnum(abs(-12));out(32);outnum(project(-10));out(32);outnum(wide(-3));out(32);'
+            'outnum(combine(1,2,3,4,5,6,7));',
+            encoding="utf-8",
+        )
+        c_source, cpp_source = self.directory / "fixture.c", self.directory / "fixture.cpp"
+        c_source.write_text(
+            '#include <stdint.h>\n'
+            'static uint8_t number;\n'
+            'void *get_token(void) { return &number; }\n'
+            'int16_t check_token(void *token) { return token == &number ? -7 : 0; }\n'
+            'void set_number(uint8_t value) { number = value; }\n'
+            'int32_t read_number(void) { return number; }\n',
+            encoding="utf-8",
+        )
+        cpp_source.write_text(
+            '#include <stdint.h>\n'
+            'namespace vendor { namespace metrics {\n'
+            'int32_t project(int32_t value) { return value + 33; }\n'
+            'uint64_t project(uint64_t value) { return value + 1; }\n'
+            '} }\n'
+            'int32_t combine(int32_t a,int32_t b,int32_t c,int32_t d,int32_t e,int32_t f,int32_t g) {\n'
+            '    return a + 2*b + 3*c + 4*d + 5*e + 6*f + 7*g;\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        environment = None
+        try:
+            command = compiler_command(self.target, None, dynamic_linux=True)
+        except NativeError:
+            discovered = discover_msvc() if self.target == WINDOWS and not os.environ.get("Y_CC") else None
+            if discovered is None:
+                raise
+            compiler, environment = discovered
+            command = [compiler]
+        driver_name = Path(command[0]).stem.lower()
+        if driver_name == "cl":
+            librarian = Path(command[0]).with_name("lib.exe")
+            if not librarian.is_file():
+                tool = shutil.which("lib")
+                if tool is None:
+                    self.skipTest("requires the MSVC librarian")
+                librarian = Path(tool)
+            if environment is None and not (os.environ.get("INCLUDE") and os.environ.get("LIB")):
+                discovered = discover_msvc()
+                environment = discovered[1] if discovered is not None else None
+            units = ((c_source, "fixture-c.obj", ["/TC", "/std:c11"]),
+                     (cpp_source, "fixture-cpp.obj", ["/TP", "/std:c++17", "/EHsc"]))
+            objects = []
+            for unit, filename, flags in units:
+                obj = self.directory / filename
+                run_compiler([*command, "/nologo", "/utf-8", "/MD", "/O2", "/c", *flags, "/Fo" + str(obj), str(unit)],
+                             timeout=120, environment=environment)
+                objects.append(str(obj))
+            library = self.directory / "vendor library.lib"
+            run_compiler([str(librarian), "/NOLOGO", "/OUT:" + str(library), *objects], timeout=120,
+                         environment=environment)
+        else:
+            if driver_name == "zig":
+                archive = [command[0], "ar"]
+            elif tool := shutil.which("ar"):
+                archive = [tool]
+            else:
+                self.skipTest("requires an archive tool")
+            objects = [self.directory / "fixture-c.o", self.directory / "fixture-cpp.o"]
+            for driver, unit, obj in zip((command, cplusplus_command(command)), (c_source, cpp_source), objects):
+                # Build a release archive without Zig's debug-mode sanitizer dependency.
+                run_compiler([*driver, "-O2", "-c", str(unit), "-o", str(obj)], timeout=120)
+            library = self.directory / "vendor library.a"
+            run_compiler([*archive, "rcs", str(library), *map(str, objects)], timeout=120)
+        ir = self.directory / "library calls.ir"
+        emitted = self.cli(source, "--target", "ir", "-o", ir)
+        self.assertEqual(emitted.returncode, 0, emitted.stderr)
+        vm = self.cli(ir, "--from-ir")
+        self.assertEqual(vm.returncode, 1)
+        self.assertIn(b"foreign function 'set_number' requires a native target", vm.stderr)
+        self.compile(ir, "--from-ir", "--native-lib", library)
+        self.assert_run(self.run_native(), b"42 -7 12 23 -2 140")
+
+    def test_typed_c_import_links_without_cpp_and_can_be_exported_as_c(self):
+        source = self.directory / "c-imports.y"
+        program = 'extern c i32 absolute(i32 value) as abs;outnum(absolute(-19));'
+        options = ()
+        if self.target == WINDOWS:
+            program += 'extern c u32 click_interval() as GetDoubleClickTime;outnum(click_interval()>0);'
+            options = ("--native-lib", "user32")
+        source.write_text(program, encoding="utf-8")
+        c_output = self.directory / "c-imports.c"
+        emitted = self.cli(source, "--target", "c", "-o", c_output)
+        self.assertEqual(emitted.returncode, 0, emitted.stderr)
+        self.assertIn("extern int32_t abs(int32_t);", c_output.read_text(encoding="utf-8"))
+        self.compile(source, *options)
+        self.assert_run(self.run_native(), b"191" if self.target == WINDOWS else b"19")
+
+    def test_typed_foreign_import_reports_narrowing_and_cpp_exceptions(self):
+        library = self.directory / "fixture.cpp"
+        library.write_text(
+            '#include <stdint.h>\n#include <stdexcept>\n'
+            'int32_t checked(uint8_t value) {\n'
+            '    if (value == 7) throw value;\n'
+            '    if (value == 8) throw std::runtime_error("invalid state\\nplease retry");\n'
+            '    return value;\n}\n',
+            encoding="utf-8",
+        )
+        source = self.directory / "foreign error.y"
+        source.write_text(
+            '#include <system.y>\n'
+            'extern cpp i32 checked(u8 value);\n'
+            'int value=256;if(args_count()==1){value=7;}if(args_count()==2){value=8;}outnum(checked(value));\n',
+            encoding="utf-8",
+        )
+        self.compile(source, "--native-source", library, "--native-debug")
+        for args, diagnostic in (([], b"foreign argument 1 out of range for u8"),
+                                 (["throw"], b"C++ foreign function threw an exception in checked"),
+                                 (["throw", "std"], b"in checked: invalid state please retry")):
+            with self.subTest(args=args):
+                result = subprocess.run([str(self.program), *args], capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, b"")
+                self.assertIn(diagnostic, result.stderr)
+                self.assertIn(f"{source}:2".encode("utf-8"), result.stderr)
+
+    def test_native_headers_bind_c_float_and_cpp_overloads_and_templates(self):
+        source = self.directory / "floating-imports.y"
+        source.write_text(
+            'extern c f32 scale_c(f32 value,i32 factor);\n'
+            'extern cpp f32 choose32(f32 left,f64 right) as vendor::numeric::choose;\n'
+            'extern cpp f64 choose64(f64 left,f32 right) as vendor::numeric::choose;\n'
+            'extern cpp f64 doubled(f64 value) as vendor::numeric::twice;\n'
+            'int a=scale_c(f32bits(1.25),2);'
+            'int b=choose32(a,f64bits(0.5));'
+            'int c=choose64(f64bits(-1.5),b);'
+            'outnum(a==f32bits(2.5));outnum(b==f32bits(3.0));'
+            'outnum(c==f64bits(-4.5));outnum(doubled(c)==f64bits(-9.0));'
+            'outnum(doubled(f64bits(-0.0))==f64bits(-0.0));',
+            encoding="utf-8",
+        )
+        headers = self.directory / "native includes"
+        headers.mkdir()
+        (headers / "scale.h").write_text(
+            "#include <stdint.h>\nfloat scale_c(float value, int32_t factor);\n", encoding="utf-8"
+        )
+        cpp_header = headers / "numeric.hpp"
+        cpp_header.write_text(
+            "namespace vendor::numeric {\n"
+            "float choose(float left, double right);\n"
+            "double choose(double left, float right);\n"
+            "template<class T> T twice(T value) { return value + value; }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        unit_c = self.directory / "scale.c"
+        unit_c.write_text(
+            '#include <scale.h>\nfloat scale_c(float value, int32_t factor) { return value * factor; }\n',
+            encoding="utf-8",
+        )
+        unit_cpp = self.directory / "numeric.cpp"
+        unit_cpp.write_text(
+            '#include <numeric.hpp>\nnamespace vendor::numeric {\n'
+            'float choose(float left, double right) { return left + static_cast<float>(right); }\n'
+            'double choose(double left, float right) { return left - right; }\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        self.compile(source, "--native-source", unit_c, "--native-source", unit_cpp,
+                     "--native-include-dir", headers, "--native-c-header", "<scale.h>",
+                     "--native-cpp-header", cpp_header)
+        self.assert_run(self.run_native(), b"11111")
+
+    def test_native_headers_reject_signatures_before_replacing_an_executable(self):
+        self.program.write_bytes(b"previous build")
+        header = self.directory / "numbers.h"
+        header.write_text("static inline float score(float value) { return value; }\n", encoding="utf-8")
+        source = self.directory / "bad-header.y"
+        declaration = self.directory / "binding-declaration.y"
+        source.write_text('#include "binding-declaration.y"\noutnum(score(4));\n', encoding="utf-8")
+        for linkage, option, diagnostic in (
+            ("c", "--native-c-header", b"Y foreign signature mismatch for score"),
+            ("cpp", "--native-cpp-header", b"static_cast"),
+        ):
+            with self.subTest(linkage=linkage):
+                declaration.write_text(
+                    f"// A binding declared in an included file.\n\nextern {linkage} i32 score(i32 value);\n",
+                    encoding="utf-8",
+                )
+                result = self.cli(source, "--target", "native", option, header, "-o", self.program)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(diagnostic, result.stderr)
+                self.assertRegex(result.stderr, rb"binding-declaration\.y(?::3:|\(3(?:,\d+)?\))")
+                self.assertEqual(self.program.read_bytes(), b"previous build")
+
+                intermediate = self.directory / f"bad-header-{linkage}.ir"
+                exported = self.cli(source, "--target", "ir", "--debug-symbols", "-o", intermediate)
+                self.assertEqual(exported.returncode, 0, exported.stderr)
+                from_ir = self.cli(intermediate, "--from-ir", "--check-native", option, header)
+                self.assertEqual(from_ir.returncode, 1, from_ir.stderr)
+                self.assertRegex(from_ir.stderr, rb"binding-declaration\.y(?::3:|\(3(?:,\d+)?\))")
+
+    def test_check_native_validates_bindings_without_running_or_publishing(self):
+        source = self.directory / "check-native.y"
+        header = self.directory / "numbers.h"
+        header.write_text("int score(int value);\n", encoding="utf-8")
+        implementation = self.directory / "numbers.c"
+        implementation.write_text(
+            '#include "numbers.h"\nint score(int value) { return value + 1; }\n',
+            encoding="utf-8",
+        )
+        source.write_text(
+            "extern c i32 score(i32 value); outnum(score(4));",
+            encoding="utf-8",
+        )
+        output = self.directory / "output"
+        output.mkdir()
+        previous = output / (source.stem + self.program.suffix)
+        previous.write_bytes(b"previous build")
+        flags = ("--check-native", "--diagnostic-format", "json", "--native-c-header", header)
+        self.assert_run(self.cli(source, *flags, "--native-source", implementation), b"")
+        self.assertEqual(previous.read_bytes(), b"previous build")
+        self.assertEqual(list(output.iterdir()), [previous])
+
+        missing_definition = self.cli(source, *flags)
+        self.assertEqual(missing_definition.returncode, 1)
+        diagnostic = json.loads(missing_definition.stderr)
+        self.assertEqual(diagnostic["severity"], "error")
+        self.assertIn("toolchain failed", diagnostic["message"])
+        self.assertIn("score", "\n".join(diagnostic["details"]))
+
+        header.write_text("float score(float value);\n", encoding="utf-8")
+        mismatch = self.cli(source, *flags)
+        self.assertEqual(mismatch.returncode, 1)
+        diagnostic = json.loads(mismatch.stderr)
+        self.assertIn("Y foreign signature mismatch for score", "\n".join(diagnostic["details"]))
+        self.assertEqual(previous.read_bytes(), b"previous build")
+
+    def test_run_native_forwards_arguments_stdin_and_exit_status(self):
+        source = self.directory / "run-native.y"
+        source.write_text(
+            '#include <stdio.y>\n#include <system.y>\n'
+            'int text[32];read_arg(0,text,32);int number=0;try_read_int(&number);'
+            'outnum(args_count());out(32);out(text[0]);out(32);outnum(number);asm("EXIT 7\\n");',
+            encoding="utf-8",
+        )
+        expected = "1 前 7".encode("utf-8")
+        options = ("--run-native", "--arg", "前 缀")
+        self.assert_run(self.cli(source, *options, stdin=b"7\n"), expected, 7)
+        self.assertFalse((self.directory / "output").exists())
+        self.assert_run(self.cli(source, *options, "-o", self.program, stdin=b"7\n"), expected, 7)
+        check_executable(self.program, self.target)
+
+        manifest = self.directory / "yproject.toml"
+        manifest.write_text('[project]\nsource="run-native.y"\ntarget="native"\n', encoding="utf-8")
+        args = ("run", "--project", manifest)
+        self.assert_run(self.cli(*args, "--", "前 缀", "--flag", "", stdin=b"7\n"), "3 前 7".encode(), 7)
+        self.assert_run(self.cli(*args, "--target", "vm", "--", "前 缀", stdin=b"7\n"), expected, 7)
+        self.assertFalse((self.directory / "output").exists())
+        generated = self.cli(*args, "--target", "ir")
+        self.assertEqual(generated.returncode, 2)
+        self.assertIn(b"requires vm or a native target matching this host", generated.stderr)
+
+    def test_native_defines_are_shared_by_cpp_sources_and_generated_code(self):
+        (self.directory / "configured.h").write_text(
+            "static inline int from_c(void) { return BASE; }\n",
+            encoding="utf-8",
+        )
+        (self.directory / "configured.hpp").write_text(
+            "namespace demo { int from_cpp(); }\n",
+            encoding="utf-8",
+        )
+        (self.directory / "configured.cpp").write_text(
+            '#include "configured.hpp"\nint demo::from_cpp() { return BASE * SCALE; }\n',
+            encoding="utf-8",
+        )
+        source = self.directory / "defines.y"
+        source.write_text(
+            '#include c "configured.h"\n#include cpp "configured.hpp"\n'
+            "extern c c_int fromC() as from_c;extern cpp c_int fromCpp() as demo::from_cpp;\n"
+            "outnum(fromC());out(32);outnum(fromCpp());",
+            encoding="utf-8",
+        )
+        manifest = self.directory / "yproject.toml"
+        manifest.write_text(
+            '[project]\nsource="defines.y"\n'
+            '[native]\nsources=["configured.cpp"]\ndefines=["BASE=3","SCALE=2"]\n'
+            '[profiles.dev.native]\ndefines=["BASE=5","SCALE=(2 + 1)"]\n'
+            '[tests.linkage]\nsource="defines.y"\ntarget="native"\nstdout="5 15"\n',
+            encoding="utf-8",
+        )
+        result = self.cli("--project", manifest, "--build-profile", "dev", "--native-define", "BASE=7", "--run-native")
+        self.assertEqual((result.returncode, result.stdout), (0, b"7 21"), result.stderr)
+        result = self.cli("test", "--project", manifest, "--build-profile", "dev")
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, b"PASS linkage"), result.stderr)
+        invalid = self.cli("--project", manifest, "--native-define", "bad-macro=1", "--check-native")
+        self.assertEqual(invalid.returncode, 1)
+        self.assertIn(b"invalid native macro definition", invalid.stderr)
+
+    @unittest.skipUnless(os.name == "posix", "requires pkg-config and system zlib development files")
+    def test_project_packages_link_system_zlib_through_a_local_dependency(self):
+        pkg = shutil.which("pkg-config")
+        if not pkg or subprocess.run([pkg, "--exists", "zlib"], timeout=10).returncode:
+            self.skipTest("pkg-config cannot locate zlib")
+        library = self.directory / "compression library"
+        (library / "lib").mkdir(parents=True)
+        (library / "lib" / "compression.y").write_text(
+            '#include c <zlib.h>\nextern c ulong bound(ulong n) as compressBound;', encoding="utf-8",
+        )
+        (library / "yproject.toml").write_text(
+            '[library]\nname="compression"\nversion="1.0.0"\n[native]\npackages=["zlib >= 1.0"]\n', encoding="utf-8",
+        )
+        source = self.directory / "zlib.y"
+        source.write_text('#include <compression.y>\noutnum(bound(100));', encoding="utf-8")
+        manifest = self.directory / "yproject.toml"
+        manifest.write_text(
+            '[project]\nsource="zlib.y"\n[dependencies]\ncompression={path="compression library"}\n', encoding="utf-8",
+        )
+        self.compile(source, "--project", manifest)
+        self.assert_run(self.run_native(), b"113")
+        doctor = self.cli("doctor", "--project", manifest, "--check-native", "--json")
+        self.assertEqual(doctor.returncode, 0, doctor.stderr)
+        self.assertEqual(json.loads(doctor.stdout)["nativePackages"], ["zlib >= 1.0"])
+        missing = self.cli("--project", manifest, "--package", "yc_test_missing_pkg_5395", "--check-native")
+        self.assertEqual(missing.returncode, 1)
+        self.assertIn(b"pkg-config could not resolve", missing.stderr)
+        incompatible = self.cli("--project", manifest, "--target", "native", "--package", "zlib<0.1",
+                                "-o", self.program)
+        self.assertEqual(incompatible.returncode, 1)
+        self.assertIn(b"zlib < 0.1", incompatible.stderr)
+        self.assert_run(self.run_native(), b"113")
+
+    def test_project_tests_can_verify_vm_and_native_with_separate_artifacts(self):
+        (self.directory / "number.y").write_text("outnum(5*9);", encoding="utf-8")
+        (self.directory / "text.y").write_text("out(89);", encoding="utf-8")
+        manifest = self.directory / "yproject.toml"
+        manifest.write_text(
+            '[project]\nsource="number.y"\n'
+            '[tests.arithmetic]\ntarget="both"\nstdout="45"\n'
+            '[tests.output]\nsource="text.y"\ntarget="vm"\nstdout="Y"\n',
+            encoding="utf-8",
+        )
+        result = self.cli("test", "--project", manifest, "--jobs", "2", "--target", "both", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([(item["name"], item["passed"]) for item in json.loads(result.stdout)],
+                         [("arithmetic", True), ("output", True)])
+        manifest.write_text(manifest.read_text(encoding="utf-8").replace('stdout="45"', 'stdout="46"'),
+                            encoding="utf-8")
+        wrong = self.cli("test", "--project", manifest, "arithmetic", "--json")
+        self.assertEqual(wrong.returncode, 1, wrong.stderr)
+        self.assertEqual([failure.split(": ", 1)[0] for failure in json.loads(wrong.stdout)[0]["failures"]],
+                         ["vm", "native"])
+
+    def test_project_uses_manifest_paths_and_allows_command_line_overrides(self):
+        project = self.directory / "project with spaces"
+        for name in ("src", "include", "native"):
+            (project / name).mkdir(parents=True)
+        (project / "src/main.y").write_text(
+            '#include <version.y>\nextern cpp i32 version(i32 value) as demo::version;\n'
+            'outnum(version(RELEASE));', encoding="utf-8",
+        )
+        (project / "include/version.y").write_text("#define RELEASE 17\n", encoding="utf-8")
+        (project / "native/api.hpp").write_text(
+            "#include <concepts>\n#include <stdint.h>\n"
+            "namespace demo { static_assert(std::integral<int32_t>); int32_t version(int32_t); }\n",
+            encoding="utf-8",
+        )
+        (project / "native/api.cpp").write_text(
+            '#include "api.hpp"\nint32_t demo::version(int32_t value) {return value + 1;}\n',
+            encoding="utf-8",
+        )
+        manifest = project / "yproject.toml"
+        manifest.write_text(
+            '[project]\nsource = "src/main.y"\ntarget = "native"\n'
+            f'output = "build/{self.program.name}"\n'
+            'include_dirs = ["include"]\nstrict_includes = true\n'
+            '[native]\ncpp_standard = 20\nsources = ["native/api.cpp"]\n'
+            'cpp_headers = ["native/api.hpp"]\ninclude_dirs = ["native"]\n',
+            encoding="utf-8-sig",
+        )
+        built = self.cli("--project", project)
+        self.assertEqual(built.returncode, 0, built.stderr)
+        self.assertEqual(built.stdout, b"")
+        executable = project / "build" / self.program.name
+        check_executable(executable, self.target)
+        self.assert_run(subprocess.run([str(executable)], capture_output=True, timeout=5), b"18")
+        previous = executable.read_bytes()
+        self.assert_run(self.cli("--project", project, "--check"), b"")
+        self.assert_run(self.cli("--project", project, "--check-native"), b"")
+        alternate = self.directory / "export.ir"
+        exported = self.cli("--project", manifest, "--target", "ir", "-o", alternate)
+        self.assertEqual(exported.returncode, 0, exported.stderr)
+        self.assertIn("demo::version", alternate.read_text(encoding="utf-8"))
+        exported = self.cli("--project", project, "--target", "ir")
+        self.assertEqual(exported.returncode, 0, exported.stderr)
+        self.assertTrue((project / "output/IR.txt").is_file())
+        self.assertEqual(executable.read_bytes(), previous)
+
+        manifest.write_text("[project]\nsoruce = 'src/main.y'\n", encoding="utf-8")
+        result = self.cli("--project", project, "--check", "--diagnostic-format", "json")
+        self.assertEqual(result.returncode, 1)
+        diagnostic = json.loads(result.stderr)
+        self.assertEqual(Path(diagnostic["path"]), manifest)
+        self.assertIn("unknown setting project.soruce", diagnostic["message"])
+
+    def test_cpp_vectors_accept_y_arrays_and_preserve_aliases_and_output_capacity(self):
+        header = self.directory / "vectors.hpp"
+        header.write_text(
+            "#pragma once\n#include <stdint.h>\n#include <vector>\nnamespace demo {\n"
+            "inline std::vector<double> scale(const std::vector<double>& input, double factor) {\n"
+            "    auto copy = input; for (auto& item : copy) item *= factor; return copy;\n}\n"
+            "inline int32_t touch(std::vector<int32_t>& left, const std::vector<int32_t>& right) {\n"
+            "    if (&left != &right) return -99; left[0] += 5; return right[0];\n}\n"
+            "inline std::vector<int32_t> ends(std::vector<int32_t> input) {\n"
+            "    return {input.back(), input.front()};\n}\n"
+            "inline const std::vector<int32_t>& constants() {\n"
+            "    static const std::vector<int32_t> result = {13, 17}; return result;\n}\n"
+            "inline void grow(std::vector<int32_t>& input) { input.push_back(0); }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        source = self.directory / "vectors.y"
+        source.write_text(
+            '#include cpp "vectors.hpp"\n'
+            'extern cpp std_vector_real scale(std_vector_ref_real input,real factor) as demo::scale;'
+            'extern cpp i32 touch(std_vector_mut_i32 left,std_vector_ref_i32 right) as demo::touch;'
+            'extern cpp std_vector_i32 ends(std_vector_i32 input) as demo::ends;'
+            'extern cpp std_vector_ref_i32 constants() as demo::constants;'
+            'auto values=[1.5,2,3];real result[3];real shortResult[2]=[87,88];'
+            'outnum(scale(values,2,result));out(32);outnum(result[0]);out(32);'
+            'outnum(scale(values,2,shortResult));out(32);outnum(shortResult[1]);out(32);'
+            'auto ints=[4,8,12];int selected[2];'
+            'outnum(touch(ints,ints));out(32);outnum(ints[0]);out(32);'
+            'outnum(ends(ints,selected));out(32);outnum(selected[0]);out(32);outnum(selected[1]);out(32);'
+            'outnum(constants(selected));out(32);outnum(selected[1]);',
+            encoding="utf-8",
+        )
+        expected = b"3 3 -2 88 9 9 2 12 9 2 17"
+        self.compile(source)
+        self.assert_run(self.run_native(), expected)
+        intermediate = self.directory / "vectors.ir"
+        exported = self.cli(source, "--target", "ir", "-o", intermediate)
+        self.assertEqual(exported.returncode, 0, exported.stderr)
+        self.compile(intermediate, "--from-ir")
+        self.assert_run(self.run_native(), expected)
+
+        source.write_text(
+            '#include cpp "vectors.hpp"\n'
+            'extern cpp void grow(std_vector_mut_i32 input) as demo::grow;'
+            'int input[1]=[5];grow(input);',
+            encoding="utf-8",
+        )
+        self.compile(source)
+        failure = self.run_native()
+        self.assertEqual(failure.returncode, 1)
+        self.assertIn(b"foreign vector changed its fixed Y array length", failure.stderr)
+
+        for text, message in (
+            ("extern c void wrong(std_vector_i32 value);", b"std::vector bindings require C++ linkage"),
+            ("extern cpp void grow(std_vector_mut_i32 input);"
+             "int[1] sample(){return [1];}grow(sample());", b"requires a writable fixed-length array"),
+        ):
+            with self.subTest(text=text):
+                source.write_text(text, encoding="utf-8")
+                rejected = self.cli(source, "--check")
+                self.assertEqual(rejected.returncode, 1)
+                self.assertIn(message, rejected.stderr)
+
+    def test_cpp_deques_round_trip_arrays_and_check_mutable_aliases(self):
+        header = self.directory / "deques.hpp"
+        header.write_text(
+            "#include <cstdint>\n#include <deque>\n#include <vector>\nnamespace demo {\n"
+            "inline std::deque<int32_t> ends(std::deque<int32_t> input) { return {input.back(),input.front()}; }\n"
+            "inline int32_t touch(std::deque<int32_t>& a,const std::deque<int32_t>& b) {\n"
+            "    a[0]+=4; return &a==&b ? b[0] : -1;\n}\n"
+            "inline void mixed(std::deque<int32_t>& a,const std::vector<int32_t>& b) { a[0]=b[0]; }\n"
+            "inline void grow(std::deque<int32_t>& input) { input.push_front(0); }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        source = self.directory / "deques.y"
+        preface = ('#include cpp "deques.hpp"\n'
+                   'extern cpp std_deque_i32 ends(std_deque_i32 v) as demo::ends;'
+                   'extern cpp i32 touch(std_deque_mut_i32 a,std_deque_ref_i32 b) as demo::touch;'
+                   'extern cpp void mixed(std_deque_mut_i32 a,std_vector_ref_i32 b) as demo::mixed;'
+                   'extern cpp void grow(std_deque_mut_i32 v) as demo::grow;'
+                   'int values[3]=[5,6,7];')
+        source.write_text(
+            preface + 'int output[2];int shortOutput[1]=[17];outnum(touch(values,values));out(32);'
+            'outnum(ends(values,output));out(32);outnum(output[0]);out(32);outnum(output[1]);out(32);'
+            'outnum(ends(values,shortOutput));out(32);outnum(shortOutput[0]);out(32);'
+            'mixed(values,output);outnum(values[0]);',
+            encoding="utf-8",
+        )
+        intermediate = self.directory / "deques.ir"
+        self.assertEqual(self.cli(source, "--target", "ir", "-o", intermediate).returncode, 0)
+        self.compile(intermediate, "--from-ir")
+        self.assert_run(self.run_native(), b"9 2 7 9 -2 17 7")
+
+        for code, diagnostic in (("mixed(values,values);", b"overlapping foreign buffers"),
+                                 ("grow(values);", b"foreign deque changed its fixed Y array length")):
+            with self.subTest(code=code):
+                source.write_text(preface + code, encoding="utf-8")
+                self.compile(source)
+                failure = self.run_native()
+                self.assertEqual(failure.returncode, 1)
+                self.assertIn(diagnostic, failure.stderr)
+
+    def test_real32_foreign_sequences_convert_each_element_for_c_and_cpp(self):
+        (self.directory / "float-array.h").write_text(
+            "#include <stddef.h>\n"
+            "static inline void scale(float *values, size_t count) {\n"
+            "    for (size_t i = 0; i < count; ++i) values[i] *= 2.0f;\n}\n",
+            encoding="utf-8",
+        )
+        (self.directory / "float-vector.hpp").write_text(
+            "#include <vector>\nnamespace demo {\n"
+            "inline std::vector<float> echo(const std::vector<float>& values) { return values; }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        source = self.directory / "real32-sequences.y"
+        source.write_text(
+            '#include c "float-array.h"\n#include cpp "float-vector.hpp"\n'
+            'extern c void scale(array_inout_real32 values);'
+            'extern cpp std_vector_real32 echo(std_vector_ref_real32 values) as demo::echo;'
+            'real source[3]=[-0.0,1.0000000596046448,1.000000059604645];'
+            'real copied[3];outnum(echo(source,copied));out(32);'
+            'outnum(real_bits(copied[0])==0x8000000000000000);out(32);'
+            'outnum(copied[1]==1.0);out(32);outnum(copied[2]>1.0);out(32);'
+            'scale(source);outnum(real_bits(source[0])==0x8000000000000000);out(32);'
+            'outnum(source[1]==2.0);out(32);outnum(source[2]>2.0);',
+            encoding="utf-8",
+        )
+        expected = b"3 1 1 1 1 1 1"
+        self.compile(source)
+        self.assert_run(self.run_native(), expected)
+
+    def test_cpp_fixed_span_extent_matches_overloads_and_infers_result_arrays(self):
+        (self.directory / "fixed-span.hpp").write_text(
+            '#include <cstdint>\n#include <span>\n'
+            'namespace demo {\n'
+            'inline int32_t sum(std::span<const int32_t>) { return -99; }\n'
+            'inline int32_t sum(std::span<const int32_t, 3> values) { return values[0]+values[1]+values[2]; }\n'
+            'inline void shift(std::span<double, 2> values) { values[1] += values[0]; }\n'
+            'struct Item { float value; };\n'
+            'inline std::span<const Item, 2> sample() {\n'
+            '    static constexpr Item values[2]{{1.25f}, {3.5f}}; return std::span<const Item, 2>(values);\n'
+            '}\n}\n', encoding="utf-8",
+        )
+        source = self.directory / "fixed-span.y"
+        declarations = (
+            '#include <system.y>\n#include cpp "fixed-span.hpp"\n'
+            'extern record value Item(real32 value) as demo::Item;\n'
+            'extern cpp i32 sum(std_span_in_i32_3 values) as demo::sum;\n'
+            'extern cpp i32 dynamicSum(std_span_in_i32 values) as demo::sum;\n'
+            'extern cpp void shift(std_span_inout_real_2 values) as demo::shift;\n'
+            'extern cpp std_span_in_Item_2 sample() as demo::sample;\n'
+        )
+        source.write_text(
+            declarations + 'int values[5]=[1,2,3,4,5];'
+            'if(args_count()==1){int count=2;sum(slice(values,0,count));}'
+            'outnum(sum(slice(values,1,3)));out(32);outnum(dynamicSum(values));out(32);'
+            'real sampleValues[2]=[1.5,2.25];shift(sampleValues);outnum(sampleValues[1]);out(32);'
+            'auto records=sample();outnum(len(records));out(32);outnum(records[1].value);\n',
+            encoding="utf-8",
+        )
+        intermediate = self.directory / "fixed-span.ir"
+        exported = self.cli(source, "--target", "ir", "-o", intermediate)
+        self.assertEqual(exported.returncode, 0, exported.stderr)
+        self.assertIn("std_span_in_record[demo::Item/real32:value]_2", intermediate.read_text(encoding="utf-8"))
+        self.compile(intermediate, "--from-ir")
+        self.assert_run(self.run_native(), b"9 -99 3.75 2 3.5")
+        invalid = subprocess.run([str(self.program), "wrong-length"], capture_output=True, timeout=5)
+        self.assertEqual((invalid.returncode, invalid.stdout), (1, b""))
+        self.assertIn(b"std::span requires 3 elements", invalid.stderr)
+
+        source.write_text(declarations + 'int values[2];sum(values);', encoding="utf-8")
+        invalid = self.cli(source, "--check")
+        self.assertEqual(invalid.returncode, 1, invalid.stderr)
+        self.assertIn(b"native std::span argument requires 3 elements", invalid.stderr)
+
+    def test_packed_byte_foreign_borrows_preserve_aliases_and_keep_data_until_return(self):
+        (self.directory / "views.hpp").write_text(
+            '#include <cstdint>\n#include <span>\nnamespace demo {\n'
+            'inline int64_t change(std::span<uint8_t, 3> bytes, std::span<const uint8_t> tail) {\n'
+            '    if (bytes.data() + 1 != tail.data()) return -1;\n'
+            '    bytes[1] = 200;\n    return tail[0];\n}\n}\n',
+            encoding="utf-8",
+        )
+        (self.directory / "views.h").write_text(
+            '#include <stddef.h>\n#include <stdint.h>\n'
+            'static inline int64_t read_after_close(const uint8_t *bytes, size_t count, void (*close_owner)(void)) {\n'
+            '    close_owner();\n    return count ? bytes[0] : -1;\n}\n',
+            encoding="utf-8",
+        )
+        (self.directory / "yproject.toml").write_text('[project]\nsource="views.y"\nentry="main"\n', encoding="utf-8")
+        source = self.directory / "views.y"
+        source.write_text(
+            '#include c "views.h"\n#include cpp "views.hpp"\n#include <system.y>\n'
+            'import std.bytes as bytes;\nimport std.result as r;\n'
+            'extern callback Release() returns void;\n'
+            'extern c i64 read_and_close(packed_span_in_u8, Release) as read_after_close;\n'
+            'extern cpp i64 change(packed_std_span_inout_u8_3, packed_std_span_in_u8) as demo::change;\n'
+            'bytes::Buffer buffer;\nvoid release(){buffer.close();}\n'
+            'r::Status main(){buffer=bytes::allocate(3)?;auto span=buffer.view();auto tail=span.slice(1,2)?;'
+            'outnum(change(span,tail));out(" ");outnum(read_and_close(tail,&release));out(" ");'
+            'auto stale=tail.get(0);outnum(stale.is_ok());'
+            'if(args_count()>0){outnum(change(span,tail));}return r::success();}\n',
+            encoding="utf-8",
+        )
+        self.compile(source)
+        self.assert_run(self.run_native(), b"200 200 0")
+        rejected = subprocess.run([str(self.program), "late"], cwd=self.directory, capture_output=True, timeout=5)
+        self.assertEqual((rejected.returncode, rejected.stdout), (1, b"200 200 0"))
+        self.assertIn(b"invalid or closed packed byte span", rejected.stderr)
+
+    def test_native_writable_parameters_reject_static_byte_spans_before_invocation(self):
+        (self.directory / "bytes.h").write_text(
+            "#include <stdint.h>\n#include <stddef.h>\n"
+            "static inline int read_byte(const uint8_t *p, size_t count){return count == 2 ? p[1] : -1;}\n"
+            "static inline void change_byte(uint8_t *p, size_t count){if(count) p[0]=1;}\n", encoding="utf-8",
+        )
+        (self.directory / "yproject.toml").write_text('[project]\nsource="bytes.y"\nentry="main"\n', encoding="utf-8")
+        source = self.directory / "bytes.y"
+        source.write_text(
+            '#include c "bytes.h"\n#include <system.y>\nimport std.bytes as bytes;\n'
+            'extern c i32 read_byte(packed_span_in_u8);\n'
+            'extern c void change_byte(packed_span_inout_u8);\n'
+            r'int main(){auto signature=b"\0\xFF";outnum(read_byte(signature));'
+            'if(args_count()>0){change_byte(signature);}return 0;}\n', encoding="utf-8",
+        )
+        self.compile(source)
+        self.assert_run(self.run_native(), b"255")
+        denied = subprocess.run([str(self.program), "write"], cwd=self.directory, capture_output=True, timeout=5)
+        self.assertEqual((denied.returncode, denied.stdout), (1, b"255"))
+        self.assertIn(b"writable native argument received a read-only byte span", denied.stderr)
+
+    def test_cpp_spans_select_cxx20_and_copy_results_back_to_y(self):
+        header = self.directory / "views.hpp"
+        header.write_text(
+            "#include <span>\n#include <stdint.h>\nnamespace demo {\n"
+            "inline std::span<const double> tail(std::span<const double> values) { return values.subspan(1); }\n"
+            "inline float add(std::span<float> values, const float *raw, size_t count) {\n"
+            "    if (raw != values.data() || count != values.size()) return -1.0f;\n"
+            "    values[0] += 2.0f; return raw[0];\n}\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        source = self.directory / "views.y"
+        source.write_text(
+            '#include cpp "views.hpp"\n'
+            'extern cpp std_span_in_real tail(std_span_in_real values) as demo::tail;'
+            'extern cpp real32 add(std_span_inout_real32 values,span_in_real32 raw) as demo::add;'
+            'real values[3]=[3.0,4.0,5.0];real output[2];real tooShort[1]=[88.0];'
+            'outnum(tail(values,output));out(32);outnum(output[0]);out(32);outnum(output[1]);out(32);'
+            'outnum(tail(values,tooShort));out(32);outnum(tooShort[0]);out(32);'
+            'outnum(add(values,values,3));out(32);outnum(values[0]);',
+            encoding="utf-8",
+        )
+        expected = b"2 4 5 -2 88 5 5"
+        self.compile(source)
+        self.assert_run(self.run_native(), expected)
+        rejected = self.cli(source, "--check-native", "--cpp-standard", "17", "--diagnostic-format", "json")
+        self.assertEqual(rejected.returncode, 1)
+        self.assertIn("std::span bindings require C++20", json.loads(rejected.stderr)["message"])
+
+        intermediate = self.directory / "views.ir"
+        exported = self.cli(source, "--target", "ir", "-o", intermediate)
+        self.assertEqual(exported.returncode, 0, exported.stderr)
+        self.compile(intermediate, "--from-ir", "--cpp-standard", "20")
+        self.assert_run(self.run_native(), expected)
+
+    def test_cpp_standard_applies_to_application_sources_and_adapter(self):
+        header = self.directory / "concepts.hpp"
+        header.write_text(
+            "#pragma once\n#include <concepts>\n#include <stdint.h>\n"
+            "namespace demo { template<std::integral T> T twice(T value) { return value + value; }\n"
+            "int32_t score(int32_t value); }\n",
+            encoding="utf-8",
+        )
+        implementation = self.directory / "concepts.cpp"
+        implementation.write_text(
+            '#include "concepts.hpp"\n'
+            'namespace demo { int32_t score(int32_t value) { return twice(value) + 1; } }\n',
+            encoding="utf-8",
+        )
+        source = self.directory / "concepts.y"
+        source.write_text(
+            '#include cpp "concepts.hpp"\n'
+            'extern cpp i32 score(i32 value) as demo::score;outnum(score(8));',
+            encoding="utf-8",
+        )
+        flags = ("--native-source", implementation, "--cpp-standard", "20")
+        self.assert_run(self.cli(source, "--check-native", *flags), b"")
+        self.compile(source, *flags)
+        self.assert_run(self.run_native(), b"17")
+
+    def test_cpp_fixed_arrays_return_y_arrays_with_inferred_types_and_lengths(self):
+        (self.directory / "fixed.hpp").write_text(
+            "#include <array>\n#include <stdint.h>\nnamespace demo {\n"
+            "inline const std::array<double, 3>& constants() {\n"
+            "    static const std::array<double, 3> result = {1.25, 2.5, 3.75}; return result;\n}\n"
+            "inline std::array<double, 3> shifted(const std::array<double, 3>& values, double offset) {\n"
+            "    auto copy = values; for (auto& value : copy) value += offset; return copy;\n}\n"
+            "inline int32_t touch(std::array<int32_t, 2>& left, const std::array<int32_t, 2>& right) {\n"
+            "    if (&left != &right) return -1; ++left[0]; return right[0];\n}\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        source = self.directory / "fixed.y"
+        source.write_text(
+            '#include cpp "fixed.hpp"\n'
+            'extern cpp std_array_ref_real_3 constants() as demo::constants;'
+            'extern cpp std_array_real_3 shifted(std_array_ref_real_3 input,real delta) as demo::shifted;'
+            'extern cpp i32 touch(std_array_mut_i32_2 left,std_array_ref_i32_2 right) as demo::touch;'
+            'auto values=constants();auto other=shifted(constants(),2);'
+            'auto ints=[4,5];outnum(len(values));out(32);outnum(values[0]);out(32);'
+            'outnum(other[1]);out(32);outnum(constants()[2]);out(32);'
+            'outnum(touch(ints,ints));out(32);outnum(ints[0]);',
+            encoding="utf-8",
+        )
+        expected = b"3 1.25 4.5 3.75 5 5"
+        self.compile(source)
+        self.assert_run(self.run_native(), expected)
+        intermediate = self.directory / "fixed.ir"
+        exported = self.cli(source, "--target", "ir", "-o", intermediate)
+        self.assertEqual(exported.returncode, 0, exported.stderr)
+        self.compile(intermediate, "--from-ir")
+        self.assert_run(self.run_native(), expected)
+
+        source.write_text(
+            '#include cpp "fixed.hpp"\n'
+            'extern cpp std_array_ref_real_3 constants() as demo::constants;'
+            'outnum(constants()[0]);',
+            encoding="utf-8",
+        )
+        self.compile(source)
+        self.assert_run(self.run_native(), b"1.25")
+
+        source.write_text(
+            'extern cpp i32 wrong(std_array_ref_i32_3 input);int values[2];wrong(values);',
+            encoding="utf-8",
+        )
+        rejected = self.cli(source, "--check")
+        self.assertEqual(rejected.returncode, 1)
+        self.assertIn(b"native std::array argument requires 3 elements", rejected.stderr)
+
+    def test_value_records_are_y_objects_and_copy_nested_numeric_fields(self):
+        (self.directory / "values.h").write_text(
+            "#include <stdint.h>\n#include <stdbool.h>\n"
+            "struct Point { int32_t id; double x; bool valid; };\n"
+            "struct Sample { float weights[2]; };\n"
+            "struct Frame { struct Sample items[2]; double top; };\n"
+            "static inline struct Point make(int32_t id) { return (struct Point){id, id + 0.5, id > 0}; }\n"
+            "static inline double measure(struct Point value, int32_t extra) { return value.x + extra; }\n"
+            "static inline int32_t update(struct Point *value) { value->x = 99.0; return 2; }\n"
+            "static inline struct Frame frame(void) { return (struct Frame){{{{1.f,2.f}},{{3.f,4.f}}},7.5}; }\n",
+            encoding="utf-8",
+        )
+        (self.directory / "values.hpp").write_text(
+            "namespace demo { struct Reading { float weight; };\n"
+            "inline const Reading& saved() { static const Reading value{4.25f}; return value; }\n"
+            "inline void update(Reading& value) { value.weight += 2.0f; }\n}\n",
+            encoding="utf-8",
+        )
+        source = self.directory / "value-records.y"
+        source.write_text(
+            '#include c "values.h"\n#include cpp "values.hpp"\n'
+            'extern record value Point(i32 id,real x,bool valid) as struct Point;'
+            'extern record sample(real32 weights[2]) as struct Sample;'
+            'extern record value Frame(sample items[2],real top) as struct Frame;'
+            'extern record value Reading(real32 weight) as demo::Reading;'
+            'extern c Point make(i32 id);extern c real measure(Point value,i32 extra);'
+            'extern c i32 update(inout_Point value);extern c Frame frame();'
+            'extern cpp constref_Reading saved() as demo::saved;'
+            'extern cpp void adjust(ref_Reading value) as demo::update;'
+            'Point p=make(3);auto copy=p;'
+            'outnum(measure(p,update(&p)));out(32);outnum(p.x);out(32);outnum(copy.x);out(32);'
+            'outnum(!copy.valid);out(32);'
+            'auto f=frame();outnum(f.items[1].weights[0]);out(32);outnum(frame().top);out(32);'
+            'auto reading=saved();adjust(&reading);outnum(reading.weight);out(32);outnum(saved().weight);',
+            encoding="utf-8",
+        )
+        expected = b"5.5 99 3.5 0 3 7.5 6.25 4.25"
+        self.compile(source)
+        self.assert_run(self.run_native(), expected)
+        intermediate = self.directory / "value-records.ir"
+        exported = self.cli(source, "--target", "ir", "-o", intermediate)
+        self.assertEqual(exported.returncode, 0, exported.stderr)
+        self.compile(intermediate, "--from-ir")
+        self.assert_run(self.run_native(), expected)
+
+        source.write_text(
+            'extern record value Item(i32 count) as struct Item;'
+            'extern c void update(inout_Item value);Item item;update(item);',
+            encoding="utf-8",
+        )
+        rejected = self.cli(source, "--check")
+        self.assertEqual(rejected.returncode, 1)
+        self.assertIn(b"argument requires the address of an object of type Item", rejected.stderr)
+
+    def test_cpp_record_sequences_use_element_counts_and_multicell_layout(self):
+        (self.directory / "point-containers.hpp").write_text(
+            "#include <array>\n#include <span>\n#include <vector>\n#include <stdint.h>\nnamespace demo {\n"
+            "struct Point { int32_t id; double x; };\n"
+            "inline std::array<Point, 2> pair() { return {Point{1,1.25}, Point{2,2.5}}; }\n"
+            "inline std::vector<Point> flipped(const std::vector<Point>& values) { return {values[1],values[0]}; }\n"
+            "inline void bump(std::span<Point> values) { for (auto& point : values) point.x += 10.0; }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        source = self.directory / "point-containers.y"
+        source.write_text(
+            '#include cpp "point-containers.hpp"\n'
+            'extern record value Point(i32 id,real x) as demo::Point;'
+            'extern cpp std_array_Point_2 pair() as demo::pair;'
+            'extern cpp std_vector_Point flipped(std_vector_ref_Point input) as demo::flipped;'
+            'extern cpp void bump(std_span_inout_Point input) as demo::bump;'
+            'auto points=pair();Point output[2];Point tooShort[1];tooShort[0].x=88;'
+            'outnum(points[1].x);out(32);outnum(pair()[0].x);out(32);'
+            'outnum(flipped(points,output));out(32);outnum(output[0].x);out(32);'
+            'outnum(flipped(points,tooShort));out(32);outnum(tooShort[0].x);out(32);'
+            'bump(output);outnum(output[1].x);',
+            encoding="utf-8",
+        )
+        expected = b"2.5 1.25 2 2.5 -2 88 11.25"
+        self.compile(source)
+        self.assert_run(self.run_native(), expected)
+        intermediate = self.directory / "point-containers.ir"
+        exported = self.cli(source, "--target", "ir", "-o", intermediate)
+        self.assertEqual(exported.returncode, 0, exported.stderr)
+        self.compile(intermediate, "--from-ir")
+        self.assert_run(self.run_native(), expected)
+
+    def test_cpp_optional_values_preserve_presence_and_reference_updates(self):
+        header = self.directory / "optional-demo.hpp"
+        header.write_text(
+            "#pragma once\n"
+            "#include <stdint.h>\n"
+            "#include <optional>\n"
+            "namespace demo {\n"
+            "struct Point { double x; int32_t id; };\n"
+            "inline std::optional<Point> find(int32_t id) {\n"
+            "    if (id < 0) return std::nullopt;\n"
+            "    return Point{id + 0.25, id};\n"
+            "}\n"
+            "inline std::optional<double> score(const std::optional<Point>& point) {\n"
+            "    if (!point) return std::nullopt;\n"
+            "    return point->x + point->id;\n"
+            "}\n"
+            "inline void change(std::optional<Point>& point, double factor) {\n"
+            "    if (factor < 0) point.reset();\n"
+            "    else if (point) point->x *= factor;\n"
+            "}\n"
+            "inline int32_t small(std::optional<int8_t> value) { return value ? *value : -1; }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        source = self.directory / "optional-demo.y"
+        source.write_text(
+            "#include cpp \"optional-demo.hpp\"\n"
+            "extern record value Point(real x,i32 id) as demo::Point;\n"
+            "extern optional MaybePoint(Point);\n"
+            "extern optional MaybeScore(real);\n"
+            "extern optional Small(i8);\n"
+            "extern cpp MaybePoint find(i32 id) as demo::find;\n"
+            "extern cpp MaybeScore score(constref_MaybePoint point) as demo::score;\n"
+            "extern cpp void change(ref_MaybePoint point,real factor) as demo::change;\n"
+            "extern cpp i32 convert_small(Small item) as demo::small;\n"
+            "auto none=find(-10);\n"
+            "auto some=find(2);\n"
+            "outnum(none.present);out(32);outnum(none.value.x);out(32);\n"
+            "outnum(some.present);out(32);outnum(some.value.x);out(32);\n"
+            "outnum(score(&some).value);out(32);\n"
+            "outnum(score(find(3)).value);out(32);\n"
+            "real first_score(const MaybePoint points[]){return score(points[0]).value;}\n"
+            "auto points=[some];outnum(first_score(points));out(32);\n"
+            "change(&some,2);\n"
+            "outnum(some.value.x);out(32);\n"
+            "change(&some,-1);\n"
+            "outnum(some.present);out(32);outnum(some.value.id);out(32);\n"
+            "Small small;\n"
+            "small.value=9999;\n"
+            "outnum(convert_small(small));out(32);\n"
+            "small.present=true;small.value=8;\n"
+            "outnum(convert_small(small));\n",
+            encoding="utf-8",
+        )
+        expected = b"0 0 1 2.25 4.25 6.25 4.25 4.5 0 0 -1 8"
+        self.compile(source)
+        self.assert_run(self.run_native(), expected)
+        intermediate = self.directory / "optional.ir"
+        exported = self.cli(source, "--target", "ir", "-o", intermediate)
+        self.assertEqual(exported.returncode, 0, exported.stderr)
+        self.assertIn("record[std::optional<demo::Point>/bool:present/", intermediate.read_text(encoding="utf-8"))
+        self.compile(intermediate, "--from-ir")
+        self.assert_run(self.run_native(), expected)
+
+    def test_cpp_public_byte_results_use_independent_packed_storage(self):
+        from src.header_bindings import load_clang
+
+        try:
+            load_clang()
+        except OSError as error:
+            self.skipTest(str(error))
+        header = self.directory / "codec.hpp"
+        header.write_text(
+            '#include <cstdint>\n#include <span>\n#include <vector>\n'
+            'inline std::vector<uint8_t> load() { return {255,0,42}; }\n'
+            'inline std::span<const uint8_t> tail(std::span<const uint8_t> data){ return data.subspan(1); }\n',
+            encoding="utf-8",
+        )
+        (self.directory / "yproject.toml").write_text(
+            '[project]\nsource="main.y"\nentry="main"\n[modules]\ncodec="codec.y"\n', encoding="utf-8",
+        )
+        generated = self.cli("bind-header", header, "--cpp-standard", "20", "--packed-arg", "tail:1",
+                             "--export", "load=load", "--export", "tail=tail", "-o", self.directory / "codec.y")
+        self.assertEqual(generated.returncode, 0, generated.stderr)
+        binding = (self.directory / "codec.y").read_text(encoding="utf-8")
+        self.assertIn("extern cpp owned_std_vector_u8", binding)
+        self.assertIn("extern cpp owned_std_span_in_u8", binding)
+        source = self.directory / "main.y"
+        source.write_text(
+            'import codec;\nimport std.result as r;\n'
+            'r::Status main(){using auto data=codec::load()?;'
+            'using auto tail=codec::tail(data=data.view())?;data.view().set(1,7)?;'
+            'outnum(tail.size());outnum(tail.view().get(0)?);outnum(tail.view().get(1)?);'
+            'return r::success();}', encoding="utf-8",
+        )
+        self.compile(source)
+        self.assert_run(self.run_native(), b"2042")
+
+    def test_cpp_expected_byte_results_own_the_success_payload(self):
+        from src.header_bindings import load_clang
+
+        try:
+            load_clang()
+        except OSError as error:
+            self.skipTest(str(error))
+        header = self.directory / "bytes.hpp"
+        header.write_text(
+            '#include <cstdint>\n#include <expected>\n#include <span>\n#include <vector>\n'
+            'enum class Error : int16_t { missing = -27 };\n'
+            'inline std::expected<std::vector<uint8_t>,Error> fetch(bool supported) {\n'
+            '    if (!supported) return std::unexpected(Error::missing);\n'
+            '    return std::vector<uint8_t>{255,0,42};\n}\n'
+            'inline std::expected<std::span<const uint8_t,2>,Error> sample() {\n'
+            '    static const uint8_t values[]{17,99};\n'
+            '    return std::span<const uint8_t,2>(values);\n}\n', encoding="utf-8",
+        )
+        module = self.directory / "bytes.y"
+        generated = self.cli("bind-header", header, "--cpp-standard", "23", "--export", "fetch=fetch",
+                             "--export", "sample=sample", "-o", module)
+        self.assertEqual(generated.returncode, 0, generated.stderr)
+        manifest = self.directory / "yproject.toml"
+        manifest.write_text('[project]\nsource="main.y"\nentry="main"\n[modules]\ncodec="bytes.y"\n', encoding="utf-8")
+        source = self.directory / "main.y"
+        source.write_text(
+            'import codec;\nimport std.result as r;\n'
+            'r::Status main(){using auto value=codec::fetch(true)?;'
+            'outnum(value.size());out("|");outnum(value.view().get(0)?);out("|");'
+            'outnum(codec::fetch(false).error().code);out("|");'
+            'using auto sample=codec::sample()?;sample.view().set(0,23)?;'
+            'using auto again=codec::sample()?;outnum(again.view().get(0)?);return r::success();}\n', encoding="utf-8",
+        )
+        self.compile(source)
+        self.assert_run(self.run_native(), b"3|255|-27|17")
+
+    def test_cpp_text_records_generate_distinct_input_and_result_layouts(self):
+        from src.header_bindings import load_clang
+
+        try:
+            load_clang()
+        except OSError as error:
+            self.skipTest(str(error))
+        header = self.directory / "labels.hpp"
+        header.write_text(
+            '#include <optional>\n#include <string>\n#include <string_view>\n'
+            'inline std::optional<std::string_view> reflect(const std::optional<std::string_view>& text) {'
+            'return text;}\n'
+            'inline std::optional<std::string> invalid() {return std::string("\\xff",1);}\n', encoding="utf-8",
+        )
+        (self.directory / "yproject.toml").write_text(
+            '[project]\nsource="main.y"\nentry="main"\n[modules]\nlabels="labels.y"\n', encoding="utf-8",
+        )
+        bindings = self.directory / "labels.y"
+        generated = self.cli("bind-header", header, "--export", "reflect=reflect", "--export", "invalid=invalid",
+                             "-o", bindings)
+        self.assertEqual(generated.returncode, 0, generated.stderr)
+        declaration = bindings.read_text(encoding="utf-8")
+        self.assertIn("(literal_std_string_view);", declaration)
+        self.assertIn("(owned_std_string_view);", declaration)
+        source = self.directory / "main.y"
+        source.write_text(
+            'import labels;\nimport std.option as options;\nimport std.result as r;\n'
+            r'r::Status main(){using auto value=labels::reflect(options::some(u8"猫\0!"))?;'
+            'out(value.value()?);using auto none=labels::reflect(options::none<text>())?;'
+            'outnum(none.is_some());outnum(labels::invalid().is_ok());return r::success();}', encoding="utf-8",
+        )
+        self.compile(source)
+        self.assert_run(self.run_native(), "猫\0!00".encode("utf-8"))
+
+    def test_cpp_text_records_keep_borrowed_storage_live_during_callbacks(self):
+        (self.directory / "inspect.hpp").write_text(
+            '#include <cstdint>\n#include <optional>\n#include <string_view>\n'
+            'inline int64_t observe(std::optional<std::string_view> text, void (*release)()) {'
+            'release();return text && *text == "abcdef" ? static_cast<unsigned char>((*text)[0]) : -1;}\n',
+            encoding="utf-8",
+        )
+        source = self.directory / "main.y"
+        source.write_text(
+            '#include cpp "inspect.hpp"\nimport std.text as strings;\nimport std.result as r;\n'
+            'extern optional Search(literal_std_string_view);\nextern callback Release() returns void;\n'
+            'extern cpp i64 observe(Search item,Release release);\n'
+            'strings::OwnedText original;int peak;\n'
+            'void release(){original.close();try{'
+            'using auto copies=collections::TextList();'
+            'for(int i=0;i<512;i++){copies.append("乙🍐")?;}'
+            'peak=len(copies);}catch(r::Error error){peak=error.code;}}\n'
+            'r::Status run(){original=strings::concat(u8"abc",u8"def")?;Search item;'
+            'item.present=true;item.value=original.view();'
+            'outnum(observe(item,&release));out(32);outnum(peak);'
+            'outnum(byte_len(original.view()));return r::success();}\n'
+            'run();', encoding="utf-8",
+        )
+        self.compile(source)
+        closed = self.run_native()
+        self.assertEqual((closed.returncode, closed.stdout), (1, b"97 512"))
+        self.assertIn(b"invalid owned text", closed.stderr)
+
+    def test_cpp_tuples_and_pairs_use_named_y_fields(self):
+        header = self.directory / "tuple-demo.hpp"
+        header.write_text(
+            "#pragma once\n"
+            "#include <cstdint>\n"
+            "#include <optional>\n"
+            "#include <tuple>\n"
+            "#include <utility>\n"
+            "namespace demo {\n"
+            "using Pair = std::pair<int32_t, double>;\n"
+            "using Bundle = std::tuple<Pair, std::optional<double>, bool>;\n"
+            "inline Bundle make(int32_t count) {\n"
+            "    return {{count, count + 0.5}, count / 2.0, true};\n"
+            "}\n"
+            "inline double merge(Bundle value) {\n"
+            "    const auto& first = std::get<0>(value);\n"
+            "    return first.first + first.second + std::get<1>(value).value_or(0.0);\n"
+            "}\n"
+            "inline void update(Bundle& value) {\n"
+            "    std::get<0>(value).second *= 2;\n"
+            "    std::get<1>(value).reset();\n"
+            "    std::get<2>(value) = false;\n"
+            "}\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        source = self.directory / "tuple-demo.y"
+        source.write_text(
+            "#include cpp \"tuple-demo.hpp\"\n"
+            "extern optional MaybeScore(real);\n"
+            "extern record value Pair(i32 count,real score) as std::pair<int32_t,double>;\n"
+            "extern tuple Bundle(Pair pair,MaybeScore reading,bool enabled);\n"
+            "extern cpp Bundle make(i32 count) as demo::make;\n"
+            "extern cpp real merge(Bundle value) as demo::merge;\n"
+            "extern cpp void update(ref_Bundle value) as demo::update;\n"
+            "auto result=make(6);\n"
+            "outnum(result.pair.count);out(32);outnum(result.pair.score);out(32);\n"
+            "outnum(result.reading.present);out(32);outnum(result.reading.value);out(32);\n"
+            "outnum(merge(result));out(32);\n"
+            "update(&result);\n"
+            "outnum(result.enabled);out(32);outnum(result.reading.present);out(32);\n"
+            "outnum(result.reading.value);out(32);outnum(result.pair.score);out(32);\n"
+            "outnum(merge(result));\n",
+            encoding="utf-8",
+        )
+        expected = b"6 6.5 1 3 15.5 0 0 0 13 19"
+        self.compile(source)
+        self.assert_run(self.run_native(), expected)
+        intermediate = self.directory / "tuple.ir"
+        exported = self.cli(source, "--target", "ir", "-o", intermediate)
+        self.assertEqual(exported.returncode, 0, exported.stderr)
+        self.assertIn("record[std::tuple<", intermediate.read_text(encoding="utf-8"))
+        self.compile(intermediate, "--from-ir")
+        self.assert_run(self.run_native(), expected)
+
+    def test_cpp_monostate_supports_empty_variant_alternatives_and_effectful_returns(self):
+        (self.directory / "empty-variant.hpp").write_text(
+            '#include <cstdint>\n#include <variant>\n'
+            'using Choice = std::variant<std::monostate, int32_t>;\n'
+            'inline int32_t calls;\n'
+            'inline Choice toggle(Choice choice) {\n'
+            '    if (choice.index() == 0) return int32_t{42};\n'
+            '    return std::monostate{};\n'
+            '}\n'
+            'inline std::monostate record(std::monostate item) { ++calls; return item; }\n', encoding="utf-8",
+        )
+        source = self.directory / "empty-variant.y"
+        declarations = (
+            '#include <system.y>\n#include cpp "empty-variant.hpp"\n'
+            'extern variant Choice(monostate empty,i32 number);\n'
+            'extern cpp Choice toggle(Choice value);\n'
+            'extern cpp monostate record(monostate value);\n'
+            'extern cpp i32 calls() as get calls;\n'
+        )
+        source.write_text(
+            declarations + 'Choice start;'
+            'if(args_count()==1){start.empty=1;toggle(start);}'
+            'auto number=toggle(start);outnum(number.index);out(32);outnum(number.number);out(32);'
+            'number.empty=7;auto empty=toggle(number);outnum(empty.index);out(32);outnum(empty.empty);out(32);'
+            'outnum(record(0));out(32);outnum(calls());\n', encoding="utf-8",
+        )
+        self.compile(source)
+        self.assert_run(self.run_native(), b"1 42 0 0 0 1")
+        invalid = subprocess.run([str(self.program), "invalid"], capture_output=True, timeout=5)
+        self.assertEqual((invalid.returncode, invalid.stdout), (1, b""))
+        self.assertIn(b"field empty out of range for monostate", invalid.stderr)
+
+        source.write_text("extern c monostate impossible();", encoding="utf-8")
+        invalid = self.cli(source, "--check")
+        self.assertEqual(invalid.returncode, 1, invalid.stderr)
+        self.assertIn(b"std::monostate bindings require C++ linkage", invalid.stderr)
+
+    def test_cpp_expected_selects_cxx23_and_copies_only_the_active_value(self):
+        (self.directory / "expected.hpp").write_text(
+            "#include <cstdint>\n#include <expected>\n#include <optional>\n"
+            "using Reading = std::expected<int8_t, int16_t>;\n"
+            "inline Reading fetch(int32_t code) {\n"
+            "    if (code < 0) return std::unexpected<int16_t>{-17};\n"
+            "    return static_cast<int8_t>(code);\n"
+            "}\n"
+            "inline int32_t active(const Reading& reading) { return reading ? *reading : reading.error(); }\n"
+            "inline void flip(Reading& reading) {\n"
+            "    if (reading) reading = std::unexpected<int16_t>{-10};\n"
+            "    else reading = int8_t{4};\n"
+            "}\n"
+            "inline std::optional<Reading> nested() { return fetch(-1); }\n"
+            "using Completion = std::expected<void, int32_t>;\n"
+            "inline Completion finish(bool success) {\n"
+            "    if (success) return {};\n"
+            "    return std::unexpected<int32_t>{123};\n"
+            "}\n"
+            "inline bool complete(const Completion& value) { return value.has_value(); }\n",
+            encoding="utf-8",
+        )
+        source = self.directory / "expected.y"
+        declarations = (
+            '#include cpp "expected.hpp"\n'
+            "extern expected Reading(i8 score,i16 failure);\n"
+            "extern optional Nested(Reading);\n"
+            "extern expected Completion(void done,i32 failure);\n"
+            "extern cpp Reading fetch(i32 code);\n"
+            "extern cpp i32 active(constref_Reading value);\n"
+            "extern cpp void flip(ref_Reading value);\n"
+            "extern cpp Nested nested();\n"
+            "extern cpp Completion finish(bool success);\n"
+            "extern cpp bool complete(constref_Completion value);\n"
+        )
+        source.write_text(
+            declarations + "auto result=fetch(8);outnum(result.present);out(32);\n"
+            "result.failure=999999;outnum(active(result));out(32);\n"
+            "result.present=false;result.score=300;result.failure=-11;outnum(active(result));out(32);\n"
+            "flip(&result);outnum(result.present);out(32);outnum(result.score);out(32);outnum(result.failure);out(32);\n"
+            "auto value=nested();outnum(value.present);out(32);outnum(value.value.present);out(32);"
+            "outnum(value.value.failure);out(32);\n"
+            "auto done=finish(true);outnum(complete(done));out(32);outnum(done.done);out(32);\n"
+            "done=finish(false);outnum(complete(done));out(32);outnum(done.failure);\n",
+            encoding="utf-8",
+        )
+        rejected = self.cli(source, "--check-native", "--cpp-standard", "20")
+        self.assertEqual(rejected.returncode, 1)
+        self.assertIn(b"std::expected bindings require C++23", rejected.stderr)
+        intermediate = self.directory / "expected.ir"
+        result = self.cli(source, "--target", "ir", "-o", intermediate)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.compile(intermediate, "--from-ir")
+        self.assert_run(self.run_native(), b"1 8 -11 1 4 0 1 0 -17 1 0 0 123")
+
+        source.write_text("extern expected Reading(i32 value,i32 error);extern c Reading invalid();", encoding="utf-8")
+        rejected = self.cli(source, "--check")
+        self.assertEqual(rejected.returncode, 1)
+        self.assertIn(b"std::expected bindings require C++ linkage", rejected.stderr)
+
+    def test_cpp_variant_values_validate_only_the_active_alternative(self):
+        (self.directory / "variant.hpp").write_text(
+            "#include <cstdint>\n#include <optional>\n#include <variant>\n"
+            "using Reading = std::variant<int8_t, std::optional<double>, int8_t>;\n"
+            "inline Reading make() { return Reading(std::in_place_index<1>, 4.5); }\n"
+            "inline double measure(Reading value) {\n"
+            "    if (value.index() == 1) return std::get<1>(value).value_or(-1);\n"
+            "    if (value.index() == 2) return std::get<2>(value) + 20;\n"
+            "    return std::get<0>(value);\n}\n"
+            "inline void update(Reading& value) { value.emplace<2>(7); }\n",
+            encoding="utf-8",
+        )
+        source = self.directory / "variant.y"
+        declarations = (
+            '#include cpp "variant.hpp"\n'
+            "extern optional Maybe(real);\n"
+            "extern variant Reading(i8 first,Maybe measurement,i8 last);\n"
+            "extern cpp Reading make();\n"
+            "extern cpp real measure(Reading value);\n"
+            "extern cpp void update(ref_Reading value);\n"
+        )
+        source.write_text(
+            declarations + "auto value=make();\n"
+            "outnum(value.index);out(32);outnum(value.measurement.present);out(32);\n"
+            "value.first=999;value.last=999;outnum(measure(value));out(32);\n"
+            "update(&value);outnum(value.index);out(32);outnum(value.first);out(32);\n"
+            "outnum(value.measurement.present);out(32);outnum(value.measurement.value);out(32);\n"
+            "outnum(value.last);out(32);outnum(measure(value));\n",
+            encoding="utf-8",
+        )
+        intermediate = self.directory / "variant.ir"
+        exported = self.cli(source, "--target", "ir", "-o", intermediate)
+        self.assertEqual(exported.returncode, 0, exported.stderr)
+        self.assertIn("record[std::variant<", intermediate.read_text(encoding="utf-8"))
+        self.compile(intermediate, "--from-ir")
+        self.assert_run(self.run_native(), b"1 1 4.5 2 0 0 0 7 27")
+
+        for change, diagnostic in (
+            ("value.index=3;", b"field index is not a valid variant index"),
+            ("value.index=0;value.first=128;", b"field first out of range for i8"),
+        ):
+            with self.subTest(change=change):
+                source.write_text(declarations + "auto value=make();" + change + "outnum(measure(value));",
+                                  encoding="utf-8")
+                self.compile(source)
+                result = self.run_native()
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(diagnostic, result.stderr)
+
+    def test_cpp_complex_values_map_components_and_compose_with_other_records(self):
+        (self.directory / "complex-values.hpp").write_text(
+            "#include <complex>\n#include <optional>\n#include <tuple>\n"
+            "using Wave = std::complex<double>;\n"
+            "using Small = std::complex<float>;\n"
+            "using Packet = std::tuple<Wave, std::optional<Small>>;\n"
+            "inline Packet package(Wave wave) { return {wave, Small{2.5f, -3.75f}}; }\n"
+            "inline void rotate(Wave& wave) { wave *= Wave{0.0, 1.0}; }\n",
+            encoding="utf-8",
+        )
+        source = self.directory / "complex-values.y"
+        source.write_text(
+            '#include cpp "complex-values.hpp"\n'
+            "extern record value Wave(real horizontal,real vertical) as std::complex<double>;\n"
+            "extern record value Small(real32 x,real32 y) as std::complex<float>;\n"
+            "extern optional MaybeSmall(Small);\n"
+            "extern tuple Packet(Wave reading,MaybeSmall auxiliary);\n"
+            "extern cpp real magnitude(constref_Wave value) as std::abs;\n"
+            "extern cpp Wave conjugate(constref_Wave value) as std::conj;\n"
+            "extern cpp void rotate(ref_Wave value);\n"
+            "extern cpp Packet package(Wave value);\n"
+            "Wave wave;wave.horizontal=3;wave.vertical=4;\n"
+            "outnum(magnitude(wave));out(32);outnum(conjugate(wave).vertical);out(32);\n"
+            "rotate(&wave);outnum(wave.horizontal);out(32);outnum(wave.vertical);out(32);\n"
+            "auto data=package(wave);outnum(data.reading.horizontal);out(32);"
+            "outnum(data.auxiliary.present);out(32);outnum(data.auxiliary.value.x);out(32);"
+            "outnum(data.auxiliary.value.y);out(32);\n"
+            "wave.vertical=0.0;outnum(real_bits(conjugate(wave).vertical));\n",
+            encoding="utf-8",
+        )
+        intermediate = self.directory / "complex-values.ir"
+        exported = self.cli(source, "--target", "ir", "-o", intermediate)
+        self.assertEqual(exported.returncode, 0, exported.stderr)
+        self.compile(intermediate, "--from-ir")
+        self.assert_run(self.run_native(), b"5 -4 -4 3 -4 1 2.5 -3.75 -9223372036854775808")
+
+
+    def test_foreign_long_long_types_survive_cpp_templates_and_ir_round_trip(self):
+        (self.directory / "native-long-long.h").write_text(
+            'static long long fixture = -7;\n'
+            'static long long *wide_address(void) { return &fixture; }\n'
+            'static long long read_wide(const long long *value) { return *value; }\n',
+            encoding="utf-8",
+        )
+        (self.directory / "native-long-long.hpp").write_text(
+            '#include <cstdint>\n#include <optional>\n#include <utility>\n'
+            'namespace demo {\n'
+            'inline int32_t select(long) { return 1; }\n'
+            'inline int32_t select(long long) { return 2; }\n'
+            'template<class T, T N> inline T fixed() { return N; }\n'
+            'using Packet = std::pair<long long, unsigned long long>;\n'
+            'inline Packet pack(long long value, unsigned long long bits) { return {value,bits}; }\n'
+            'inline std::optional<unsigned long long> keep(unsigned long long value) { return value; }\n'
+            '}\n', encoding="utf-8",
+        )
+        source = self.directory / "native-long-long.y"
+        source.write_text(
+            '#include c "native-long-long.h"\n#include cpp "native-long-long.hpp"\n'
+            'extern pointer Wide as long long;\n'
+            'extern pointer ReadWide as const long long;\n'
+            'extern c Wide address() as wide_address;\n'
+            'extern c llong readWide(ReadWide address) as read_wide;\n'
+            'extern cpp i32 nativeLong(long value) as demo::select;\n'
+            'extern cpp i32 nativeWide(llong value) as demo::select;\n'
+            'extern cpp ullong fixed() as demo::fixed<unsigned long long,31>;\n'
+            'extern record value Packet(llong value,ullong bits) as std::pair<long long,unsigned long long>;\n'
+            'extern optional Maybe(ullong);\n'
+            'extern cpp Packet pack(llong value,ullong bits) as demo::pack;\n'
+            'extern cpp Maybe keep(ullong value) as demo::keep;\n'
+            'outnum(nativeLong(0));out(32);outnum(nativeWide(0));out(32);outnum(fixed());out(32);'
+            'auto [value,bits]=pack(-9223372036854775808,-1);outnum(value);out(32);outnum(bits);out(32);'
+            'auto item=keep(-2);outnum(item.value);out(32);outnum(readWide(address()));\n',
+            encoding="utf-8",
+        )
+        intermediate = self.directory / "native-long-long.ir"
+        result = self.cli(source, "--target", "ir", "-o", intermediate)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        ir = intermediate.read_text(encoding="utf-8")
+        self.assertIn("demo::fixed<unsigned%20long%20long,31>", ir)
+        self.assertIn("std::pair<long%20long,unsigned%20long%20long>", ir)
+        self.compile(intermediate, "--from-ir")
+        self.assert_run(self.run_native(), b"1 2 31 -9223372036854775808 -1 -2 -7")
+
+    def test_foreign_typed_pointer_references_and_arrays_preserve_native_types(self):
+        (self.directory / "pointer-cells.h").write_text(
+            '#include <stdint.h>\n#include <stddef.h>\n'
+            'struct Number { int32_t value; };\n'
+            'static struct Number first = {11};\n'
+            'static struct Number second = {12};\n'
+            'static void prepare(struct Number **item) { *item = &first; }\n'
+            'static int32_t value_of(const struct Number *item) { return item->value; }\n'
+            'static void write_list(struct Number **items, size_t count) {\n'
+            '    if (count == 2) { items[0] = &first; items[1] = &second; }\n'
+            '}\n', encoding="utf-8",
+        )
+        (self.directory / "pointer-cells.hpp").write_text(
+            '#include <array>\n#include <cstdint>\n'
+            'namespace demo {\n'
+            'struct Number { int32_t value; };\n'
+            'inline Number first{21};\ninline Number second{22};\n'
+            'inline void fill(Number *&item) { item = &first; }\n'
+            'inline int32_t read(Number * const &item) { return item->value; }\n'
+            'inline Number * const &record() { static Number *saved = &second; return saved; }\n'
+            'inline std::array<Number *,2> items() { return {&first, &second}; }\n'
+            '}\n', encoding="utf-8",
+        )
+        source = self.directory / "pointer-cells.y"
+        declarations = (
+            '#include c "pointer-cells.h"\n#include cpp "pointer-cells.hpp"\n'
+            'extern pointer Number as struct Number;\n'
+            'extern pointer ConstNumber as const struct Number;\n'
+            'extern pointer CppNumber as demo::Number;\n'
+            'extern c void prepare(out_Number item);\n'
+            'extern c i32 valueOf(ConstNumber item) as value_of;\n'
+            'extern c void writeList(array_out_Number items) as write_list;\n'
+            'extern cpp void fill(ref_CppNumber item) as demo::fill;\n'
+            'extern cpp i32 read(constref_CppNumber item) as demo::read;\n'
+            'extern cpp constref_CppNumber saved() as demo::record;\n'
+            'extern cpp std_array_CppNumber_2 items() as demo::items;\n'
+        )
+        source.write_text(
+            declarations + 'int entry=0;prepare(&entry);outnum(valueOf(entry));out(32);'
+            'int cells[2];writeList(cells);outnum(valueOf(cells[1]));out(32);'
+            'fill(&entry);outnum(read(entry));out(32);entry=saved();outnum(read(entry));out(32);'
+            'auto list=items();outnum(read(list[0]));out(32);outnum(read(list[1]));\n', encoding="utf-8",
+        )
+        intermediate = self.directory / "pointer-cells.ir"
+        result = self.cli(source, "--target", "ir", "-o", intermediate)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        ir = intermediate.read_text(encoding="utf-8")
+        self.assertIn("out_pointer[struct:Number]", ir)
+        self.assertIn("std_array_pointer[demo::Number]_2", ir)
+        self.compile(intermediate, "--from-ir")
+        self.assert_run(self.run_native(), b"11 12 21 22 21 22")
+
+        source.write_text(declarations + 'real wrong=1;fill(&wrong);', encoding="utf-8")
+        invalid = self.cli(source, "--check")
+        self.assertEqual(invalid.returncode, 1, invalid.stderr)
+        self.assertIn(b"argument requires the address of a value of type int", invalid.stderr)
+
+    def test_cpp_conversion_operators_select_exact_result_and_receiver_qualifiers(self):
+        (self.directory / "conversions.hpp").write_text(
+            '#include <cstdint>\n'
+            'namespace demo {\n'
+            'class Gauge {\n'
+            '    double value;\n'
+            'public:\n'
+            '    explicit Gauge(double initial) : value(initial) {}\n'
+            '    explicit operator bool() const & { return value > 0; }\n'
+            '    explicit operator double() const & { return value; }\n'
+            '    explicit operator int32_t() && { value = -value; return 17; }\n'
+            '};\n}\n', encoding="utf-8",
+        )
+        source = self.directory / "conversions.y"
+        declarations = (
+            '#include cpp "conversions.hpp"\n'
+            'extern pointer Handle as demo::Gauge;\n'
+            'extern pointer ReadOnly as const demo::Gauge;\n'
+            'extern cpp Handle create(real value) as new demo::Gauge;\n'
+            'extern cpp void release(Handle value) as delete demo::Gauge;\n'
+            'extern cpp bool ready(ReadOnly value) as const_convert demo::Gauge &;\n'
+            'extern cpp real reading(ReadOnly value) as const_convert demo::Gauge &;\n'
+            'extern cpp i32 commit(Handle value) as convert demo::Gauge &&;\n'
+        )
+        source.write_text(
+            declarations + 'void test(){int gauge=create(3.25);defer release(gauge);'
+            'outnum(ready(gauge));out(32);outnum(reading(gauge));out(32);outnum(commit(gauge));out(32);'
+            'outnum(ready(gauge));out(32);outnum(reading(gauge));}test();\n', encoding="utf-8",
+        )
+        intermediate = self.directory / "conversions.ir"
+        result = self.cli(source, "--target", "ir", "-o", intermediate)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("FCALL cpp.const_convert.lvalue demo::Gauge", intermediate.read_text(encoding="utf-8"))
+        self.compile(intermediate, "--from-ir")
+        self.assert_run(self.run_native(), b"1 3.25 17 0 -3.25")
+
+        source.write_text(declarations + 'extern cpp i32 invalid(ReadOnly value) as convert demo::Gauge &&;',
+                          encoding="utf-8")
+        invalid = self.cli(source, "--check")
+        self.assertEqual(invalid.returncode, 1, invalid.stderr)
+        self.assertIn(b"typed C++ conversion receiver must match the class and const qualification", invalid.stderr)
+
+    def test_cpp_bitset_maps_each_bit_without_narrowing_to_a_machine_word(self):
+        (self.directory / "bitset.hpp").write_text(
+            '#include <bitset>\n#include <optional>\n'
+            'using Mask = std::bitset<70>;\n'
+            'inline std::optional<Mask> select(bool present) {\n'
+            '    if (!present) return {};\n'
+            '    Mask result; result.set(0).set(65).set(69); return result;\n'
+            '}\n'
+            'inline Mask rotate(Mask value) { return value << 1; }\n'
+            'inline void toggle(Mask &value) { value.flip(69); }\n',
+            encoding="utf-8",
+        )
+        source = self.directory / "bitset.y"
+        declarations = (
+            '#include cpp "bitset.hpp"\n'
+            'extern record value Mask(bool bits[70]) as std::bitset<70>;\n'
+            'extern optional Reading(Mask);\n'
+            'extern cpp Reading select(bool present);\n'
+            'extern cpp Mask rotate(Mask value);\n'
+            'extern cpp void toggle(ref_Mask value);\n'
+        )
+        source.write_text(
+            declarations + 'auto [present,mask]=select(true);outnum(present);out(32);'
+            'outnum(mask.bits[69]);out(32);outnum(mask.bits[67]);out(32);'
+            'auto shifted=rotate(mask);outnum(shifted.bits[66]);out(32);outnum(shifted.bits[1]);out(32);'
+            'toggle(&mask);outnum(mask.bits[69]);out(32);auto empty=select(false);'
+            'outnum(empty.present);out(32);outnum(empty.value.bits[65]);\n', encoding="utf-8",
+        )
+        self.compile(source)
+        self.assert_run(self.run_native(), b"1 1 0 1 1 0 0 0")
+
+        source.write_text(declarations.replace("bits[70]", "bits[69]") + "select(true);", encoding="utf-8")
+        invalid = self.cli(source, "--check-native")
+        self.assertEqual(invalid.returncode, 1, invalid.stderr)
+        self.assertIn(b"std::bitset length mismatch", invalid.stderr)
+
+    def test_native_long_double_uses_exact_abi_and_real_cells(self):
+        (self.directory / "extended.h").write_text(
+            "static inline long double midpoint(long double a, long double b) { return (a + b) / 2.0L; }\n"
+            "static inline void write_extended(long double *value) { *value = 6.25L; }\n",
+            encoding="utf-8",
+        )
+        (self.directory / "extended.hpp").write_text(
+            "#include <complex>\n#include <vector>\n"
+            "inline double precision(double) { return 32.0; }\n"
+            "inline long double precision(long double value) { return value + 0.125L; }\n"
+            "inline void increment(long double &value) { value += 0.5L; }\n"
+            "inline long double sum_extended(const std::vector<long double>& values) {\n"
+            "    long double sum = 0;\n"
+            "    for (auto value : values) sum += value;\n"
+            "    return sum;\n"
+            "}\n"
+            "inline long double apply_extended(long double (*callback)(long double), long double value) {\n"
+            "    return callback(value) + 0.5L;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        source = self.directory / "extended.y"
+        source.write_text(
+            '#include c "extended.h"\n#include cpp "extended.hpp"\n'
+            "extern c long_double midpoint(long_double a,long_double b);\n"
+            "extern c void writeExtended(out_long_double x) as write_extended;\n"
+            "extern cpp long_double precise(long_double value) as precision;\n"
+            "extern cpp real regular(real value) as precision;\n"
+            "extern cpp void increment(ref_long_double value);\n"
+            "extern cpp long_double sumExtended(std_vector_ref_long_double values) as sum_extended;\n"
+            "extern callback Adjust(long_double) returns long_double;\n"
+            "extern cpp long_double applyExtended(Adjust callback,long_double value) as apply_extended;\n"
+            "extern record value Wave(long_double re,long_double im) as std::complex<long double>;\n"
+            "extern cpp Wave conjugate(constref_Wave value) as std::conj;\n"
+            "real adjust(real value){return value+0.25;}\n"
+            "auto value=midpoint(3,4);increment(&value);outnum(value);out(32);\n"
+            "outnum(precise(value));out(32);outnum(regular(value));out(32);\n"
+            "writeExtended(&value);outnum(value);out(32);\n"
+            "real items[2]=[2.5,3.75];outnum(sumExtended(items));out(32);\n"
+            "outnum(applyExtended(&adjust,2.25));out(32);\n"
+            "Wave wave;wave.re=1.5;wave.im=2.25;outnum(conjugate(wave).im);\n",
+            encoding="utf-8",
+        )
+        intermediate = self.directory / "extended.ir"
+        result = self.cli(source, "--target", "ir", "-o", intermediate)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.compile(intermediate, "--from-ir")
+        self.assert_run(self.run_native(), b"4 4.125 32 6.25 6.25 3 -2.25")
+
+    def test_native_unicode_code_unit_types_select_exact_overloads_and_validate_width(self):
+        (self.directory / "units.h").write_text(
+            "#include <uchar.h>\n"
+            "static inline char16_t identity16(char16_t input) { return input; }\n"
+            "static inline char32_t identity32(char32_t input) { return input; }\n",
+            encoding="utf-8",
+        )
+        (self.directory / "units.hpp").write_text(
+            "#include <cstdint>\n"
+            "inline int32_t classify(char8_t) { return 8; }\n"
+            "inline int32_t classify(char16_t) { return 16; }\n"
+            "inline int32_t classify(char32_t) { return 32; }\n",
+            encoding="utf-8",
+        )
+        source = self.directory / "units.y"
+        declarations = (
+            '#include c "units.h"\n#include cpp "units.hpp"\n'
+            "extern c char16_t identity16(char16_t input);\n"
+            "extern c char32_t identity32(char32_t input);\n"
+            "extern cpp i32 eight(char8_t input) as classify;\n"
+            "extern cpp i32 sixteen(char16_t input) as classify;\n"
+            "extern cpp i32 thirtyTwo(char32_t input) as classify;\n"
+        )
+        source.write_text(
+            declarations + "outnum(identity16(65535));out(32);outnum(identity32(4294967295));out(32);"
+            "outnum(eight(255));out(32);outnum(sixteen(55296));out(32);outnum(thirtyTwo(1114112));",
+            encoding="utf-8",
+        )
+        self.compile(source)
+        self.assert_run(self.run_native(), b"65535 4294967295 8 16 32")
+        rejected = self.cli(source, "--check-native", "--cpp-standard", "17")
+        self.assertEqual(rejected.returncode, 1)
+        self.assertIn(b"char8_t bindings require C++20", rejected.stderr)
+
+        source.write_text(declarations + "outnum(identity16(65536));", encoding="utf-8")
+        self.compile(source)
+        rejected = self.run_native()
+        self.assertEqual(rejected.returncode, 1)
+        self.assertIn(b"foreign argument 1 out of range for char16_t", rejected.stderr)
+        intermediate = self.directory / "units.ir"
+        exported = self.cli(source, "--target", "ir", "-o", intermediate)
+        self.assertEqual(exported.returncode, 0, exported.stderr)
+        self.assertIn("// y-native-cpp-feature char8_t", intermediate.read_text(encoding="utf-8"))
+        self.compile(intermediate, "--from-ir")
+        rejected = self.run_native()
+        self.assertEqual(rejected.returncode, 1)
+        self.assertIn(b"foreign argument 1 out of range for char16_t", rejected.stderr)
+
+        source.write_text("extern c char8_t invalid(char8_t input);", encoding="utf-8")
+        rejected = self.cli(source, "--check")
+        self.assertEqual(rejected.returncode, 1)
+        self.assertIn(b"char8_t bindings require C++20", rejected.stderr)
+
+    def test_cpp_u8string_selects_cxx20_and_preserves_utf8_byte_sequences(self):
+        (self.directory / "u8string.hpp").write_text(
+            '#include <cstdint>\n#include <string>\n#include <string_view>\n'
+            'inline int32_t byteCount(const std::u8string &text) { return static_cast<int32_t>(text.size()); }\n'
+            'inline std::u8string_view echo(std::u8string_view text) { return text; }\n'
+            'inline std::u8string invalid() { return {char8_t(0xc0),char8_t(0x80)}; }\n', encoding="utf-8",
+        )
+        source = self.directory / "u8string.y"
+        source.write_text(
+            '#include cpp "u8string.hpp"\n'
+            'extern cpp i32 byteCount(std_u8string_ref value);\n'
+            'extern cpp std_u8string_view echo(std_u8string_view value);\n'
+            'extern cpp std_u8string invalid();\n'
+            'int data[4]=[65,38634,128512,0];int decoded[4];\n'
+            'outnum(byteCount(data,4));out(32);outnum(echo(data,4,decoded,4));out(32);'
+            'outnum(decoded[2]);out(32);outnum(decoded[3]);out(32);'
+            'outnum(invalid(decoded,4));out(32);outnum(decoded[0]);\n', encoding="utf-8",
+        )
+        self.compile(source)
+        self.assert_run(self.run_native(), b"9 4 128512 0 -1 65")
+        result = self.cli(source, "--check-native", "--cpp-standard", "17")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(b"std::u8string bindings require C++20", result.stderr)
+
+    def test_cpp_utf16_and_utf32_strings_preserve_code_points_and_reject_invalid_units(self):
+        (self.directory / "unicode-units.hpp").write_text(
+            '#include <cstdint>\n#include <string>\n#include <string_view>\n'
+            'inline int32_t units16(std::u16string_view text) { return static_cast<int32_t>(text.size()); }\n'
+            'inline int32_t units32(const std::u32string &text) { return static_cast<int32_t>(text.size()); }\n'
+            'inline std::u16string_view echo16(std::u16string_view text) { return text; }\n'
+            'inline std::u32string reverse32(std::u32string text) { return {text.rbegin(),text.rend()}; }\n'
+            'inline std::u16string bad16() { return {u\'A\', char16_t(0xd800)}; }\n'
+            'inline std::u32string bad32() { return {U\'A\', char32_t(0x110000)}; }\n',
+            encoding="utf-8",
+        )
+        source = self.directory / "unicode-units.y"
+        source.write_text(
+            '#include <system.y>\n#include cpp "unicode-units.hpp"\n'
+            'extern cpp i32 units16(std_u16string_view value);\n'
+            'extern cpp i32 units32(std_u32string_ref value);\n'
+            'extern cpp std_u16string_view echo16(std_u16string_view value);\n'
+            'extern cpp std_u32string reverse32(auto_std_u32string value);\n'
+            'extern cpp std_u16string bad16();\nextern cpp std_u32string bad32();\n'
+            'int text[4]=[65,128512,0,38634];int output[5];\n'
+            'if(args_count()==1){text[0]=55296;units16(text,4);}\n'
+            'outnum(units16(text,4));out(32);outnum(units32(text,4));out(32);'
+            'outnum(echo16(text,4,output,5));out(32);outnum(output[1]);out(32);outnum(output[2]);out(32);'
+            'outnum(reverse32("雪😀",output,5));out(32);out(output[0]);out(output[1]);out(32);'
+            'output[0]=99;outnum(bad16(output,5));out(32);outnum(bad32(output,5));out(32);'
+            'outnum(echo16(text,4,output,2));out(32);outnum(output[0]);\n',
+            encoding="utf-8",
+        )
+        self.compile(source)
+        self.assert_run(self.run_native(), "5 4 4 128512 0 2 😀雪 -1 -1 -2 99".encode("utf-8"))
+        invalid = subprocess.run([str(self.program), "surrogate"], capture_output=True, timeout=5)
+        self.assertEqual((invalid.returncode, invalid.stdout), (1, b""))
+        self.assertIn(b"invalid Unicode", invalid.stderr)
+
+    def test_cpp_string_variables_copy_text_and_store_owned_values(self):
+        (self.directory / "string-fields.hpp").write_text(
+            '#include <string>\n#include <string_view>\n'
+            'struct Label { std::string name = "first"; std::wstring wide = L"wide"; };\n'
+            'inline std::string global_label = "global";\n'
+            'inline const std::string_view stable_view("x\\0y", 3);\n',
+            encoding="utf-8",
+        )
+        source = self.directory / "string-fields.y"
+        declarations = (
+            '#include cpp "string-fields.hpp"\n'
+            'extern pointer Handle as Label;\n'
+            'extern cpp Handle create() as new Label;\n'
+            'extern cpp void release(Handle label) as delete Label;\n'
+            'extern cpp std_string read(Handle label) as get_field Label::name;\n'
+            'extern cpp void write(Handle label,auto_std_string text) as set_field Label::name;\n'
+            'extern cpp std_wstring wide(Handle label) as get_field Label::wide;\n'
+            'extern cpp void writeWide(Handle label,auto_std_wstring text) as set_field Label::wide;\n'
+            'extern cpp std_string globalName() as get global_label;\n'
+            'extern cpp void setGlobal(auto_std_string text) as set global_label;\n'
+            'extern cpp std_string_view view() as get stable_view;\n'
+        )
+        source.write_text(
+            declarations + 'void test(){int handle=create();defer release(handle);int cells[16];'
+            'outnum(read(handle,cells,16));out(32);'
+            'write(handle,"雪😀");outnum(read(handle,cells,16));out(32);out(cells[0]);out(cells[1]);out(32);'
+            'writeWide(handle,"😀雪");outnum(wide(handle,cells,16));out(32);out(cells[0]);out(cells[1]);out(32);'
+            'setGlobal("新的");outnum(globalName(cells,16));out(32);out(cells[0]);out(cells[1]);out(32);'
+            'outnum(view(cells,16));out(32);outnum(cells[1]);}test();\n', encoding="utf-8",
+        )
+        self.compile(source)
+        self.assert_run(self.run_native(), "5 2 雪😀 2 😀雪 2 新的 3 0".encode("utf-8"))
+
+        source.write_text(declarations + 'extern cpp void invalid(std_string_view value) as set stable_view;',
+                          encoding="utf-8")
+        result = self.cli(source, "--check")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(b"foreign variable bindings require a scalar, pointer, record, or supported C++ string type",
+                      result.stderr)
+
+    def test_cpp_std_array_fields_copy_nested_values_and_preserve_fixed_shape(self):
+        (self.directory / "array-fields.hpp").write_text(
+            '#include <array>\n#include <cstdint>\n'
+            'struct Sample { float value; };\n'
+            'struct Batch {\n'
+            '    std::array<Sample, 2> items;\n'
+            '    std::array<bool, 2> flags;\n'
+            '    int16_t raw[2];\n'
+            '};\n'
+            'struct Fractions { std::array<float, 2> readings; };\n'
+            'inline Batch origin() { return {{{Sample{1.25f}, Sample{2.5f}}}, {true,false}, {4,5}}; }\n'
+            'inline void adjust(Batch &batch) {\n'
+            '    batch.items[1].value += batch.items[0].value;\n'
+            '    batch.flags[0] = batch.flags[1];\n'
+            '    batch.raw[1] += batch.raw[0];\n'
+            '}\n'
+            'inline Fractions fractions() { return {{2.75f, 5.25f}}; }\n',
+            encoding="utf-8",
+        )
+        source = self.directory / "array-fields.y"
+        declarations = (
+            '#include cpp "array-fields.hpp"\n'
+            'extern record value Sample(real32 value) as Sample;\n'
+            'extern record value Batch(std_array_Sample_2 items,std_array_bool_2 flags,i16 raw[2]) as Batch;\n'
+            'extern cpp Batch origin();\nextern cpp void adjust(ref_Batch batch);\n'
+        )
+        source.write_text(
+            declarations + 'auto batch=origin();auto [items,flags,raw]=batch;outnum(len(items));out(32);'
+            'outnum(items[0].value);out(32);outnum(flags[0]);out(32);'
+            'adjust(&batch);outnum(batch.items[1].value);out(32);outnum(!batch.flags[0]);out(32);'
+            'outnum(batch.raw[1]);out(32);outnum(raw[1]);\n', encoding="utf-8",
+        )
+        intermediate = self.directory / "array-fields.ir"
+        exported = self.cli(source, "--target", "ir", "-o", intermediate)
+        self.assertEqual(exported.returncode, 0, exported.stderr)
+        ir = intermediate.read_text(encoding="utf-8")
+        self.assertIn("std_array[record[Sample/real32:value]/2]:items", ir)
+        self.assertIn("array[i16/2]:raw", ir)
+        self.compile(intermediate, "--from-ir")
+        self.assert_run(self.run_native(), b"2 1.25 1 3.75 1 9 5")
+
+        source.write_text(
+            '#include cpp "array-fields.hpp"\n'
+            'extern record value Fractions(std_array_real32_2 readings) as Fractions;\n'
+            'extern cpp Fractions fractions();outnum(fractions().readings[1]);\n',
+            encoding="utf-8",
+        )
+        self.compile(source)
+        self.assert_run(self.run_native(), b"5.25")
+
+        source.write_text(declarations.replace("std_array_Sample_2", "std_array_Sample_3") + "origin();",
+                          encoding="utf-8")
+        invalid = self.cli(source, "--check-native")
+        self.assertEqual(invalid.returncode, 1, invalid.stderr)
+        self.assertIn(b"record field type mismatch for Batch.items", invalid.stderr)
+
+    def test_foreign_native_integer_and_wide_character_types_match_platform(self):
+        (self.directory / "integer-widths.h").write_text(
+            '#include <wchar.h>\n'
+            'static inline wchar_t next_unit(wchar_t unit) { return (wchar_t)(unit + 1); }\n'
+            'static inline wint_t wide_eof(void) { return WEOF; }\n'
+            'static inline int actual_short(short value, unsigned short other) { return value - other; }\n',
+            encoding="utf-8",
+        )
+        (self.directory / "integer-widths.hpp").write_text(
+            '#include <optional>\n'
+            'inline int selected(wchar_t) { return 99; }\n'
+            'inline int selected(int) { return 2; }\n'
+            'inline std::optional<unsigned int> keep(unsigned int value) { return value; }\n',
+            encoding="utf-8",
+        )
+        source = self.directory / "integer-widths.y"
+        source.write_text(
+            '#include <system.y>\n#include c "integer-widths.h"\n#include cpp "integer-widths.hpp"\n'
+            'extern c wchar_t nextUnit(wchar_t value) as next_unit;\n'
+            'extern c wint_t wideEof() as wide_eof;\n'
+            'extern c c_int actualShort(short value,ushort other) as actual_short;\n'
+            'extern cpp c_int wideTag(wchar_t value) as selected;\n'
+            'extern cpp c_int intTag(c_int value) as selected;\n'
+            'extern optional Maybe(c_uint);\n'
+            'extern cpp Maybe keep(c_uint value);\n'
+            'if(args_count()==1){outnum(nextUnit(-1));out(32);}\n'
+            'if(args_count()==2){actualShort(1,65536);}\n'
+            'if(args_count()==3){intTag(2147483648);}\n'
+            'outnum(nextUnit(65));out(32);outnum(wideTag(65));out(32);outnum(intTag(65));out(32);'
+            'outnum(actualShort(-3,1));out(32);outnum(wideEof());out(32);'
+            'auto item=keep(4294967295);outnum(item.present);out(32);outnum(item.value);\n',
+            encoding="utf-8",
+        )
+        self.compile(source)
+        eof = b"65535" if self.target == WINDOWS else b"4294967295"
+        expected = b"66 99 2 -4 " + eof + b" 1 4294967295"
+        self.assert_run(self.run_native(), expected)
+        for count, argument, kind in ((1, 1, "wchar_t"), (2, 2, "ushort"), (3, 1, "c_int")):
+            result = subprocess.run([str(self.program), *(["check"] * count)], capture_output=True, timeout=5)
+            if count == 1 and self.target == LINUX:
+                self.assert_run(result, b"0 " + expected)
+            else:
+                self.assertEqual((result.returncode, result.stdout), (1, b""))
+                self.assertIn(f"foreign argument {argument} out of range for {kind}".encode(), result.stderr)
+
+    def test_cpp_member_fields_bind_through_typed_receivers(self):
+        (self.directory / "member-fields.hpp").write_text(
+            '#include <cstdint>\n'
+            'namespace demo {\n'
+            'struct Vector { double x; double y; };\n'
+            'struct Base { const int32_t tag = 9; };\n'
+            'struct Sensor : Base { double offset = 2.5; double auxiliary = 0; Vector point{1.25, 3.5}; };\n'
+            'inline const Sensor &fixture() { static Sensor sensor; return sensor; }\n'
+            'inline const Sensor *staticSensor() { return &fixture(); }\n'
+            '}\n', encoding="utf-8",
+        )
+        source = self.directory / "member-fields.y"
+        declarations = (
+            '#include <system.y>\n#include cpp "member-fields.hpp"\n'
+            'extern pointer Handle as demo::Sensor;\n'
+            'extern pointer ReadOnly as const demo::Sensor;\n'
+            'extern record value Vector(real x,real y) as demo::Vector;\n'
+            'extern cpp Handle create() as new demo::Sensor;\n'
+            'extern cpp void release(Handle sensor) as delete demo::Sensor;\n'
+            'extern cpp ReadOnly fixture() as demo::staticSensor;\n'
+            'extern cpp i32 serial(ReadOnly sensor) as get_field demo::Sensor::tag;\n'
+            'extern cpp real offset(Handle sensor) as get_field demo::Sensor::offset;\n'
+            'extern cpp void setOffset(Handle sensor,real value) as set_field demo::Sensor::offset;\n'
+            'extern cpp Vector point(Handle sensor) as get_field demo::Sensor::point;\n'
+            'extern cpp void setPoint(Handle sensor,Vector point) as set_field demo::Sensor::point;\n'
+        )
+        source.write_text(
+            declarations + 'void run(){int sensor=create();defer release(sensor);'
+            'outnum(serial(fixture()));out(32);outnum(offset(sensor));out(32);'
+            'setOffset(sensor,4.75);outnum(offset(sensor));out(32);'
+            'auto value=point(sensor);value.y=value.x+2;setPoint(sensor,value);outnum(point(sensor).y);}\n'
+            'if(args_count()==1){offset(0);}run();\n', encoding="utf-8",
+        )
+        intermediate = self.directory / "member-fields.ir"
+        exported = self.cli(source, "--target", "ir", "-o", intermediate)
+        self.assertEqual(exported.returncode, 0, exported.stderr)
+        self.assertIn("FCALL cpp.get_field demo::Sensor::point", intermediate.read_text(encoding="utf-8"))
+        self.compile(intermediate, "--from-ir")
+        self.assert_run(self.run_native(), b"9 2.5 4.75 3.25")
+        result = subprocess.run([str(self.program), "null"], capture_output=True, timeout=5)
+        self.assertEqual((result.returncode, result.stdout), (1, b""))
+        self.assertIn(b"C++ member receiver is null", result.stderr)
+
+        for binding, check, diagnostic in (
+            ('extern cpp void wrong(ReadOnly sensor,real value) as set_field demo::Sensor::offset;', '--check',
+             b"typed C++ field receiver must match the class and const qualification"),
+            ('extern cpp void immutable(Handle sensor,i32 value) as set_field demo::Sensor::tag; immutable(0,1);',
+             '--check-native', b"variable type or const qualification mismatch"),
+            ('extern cpp i32 mismatch(Handle sensor) as get_field demo::Sensor::auxiliary; mismatch(0);',
+             '--check-native', b"variable type or const qualification mismatch"),
+        ):
+            with self.subTest(binding=binding):
+                source.write_text(declarations + binding, encoding="utf-8")
+                result = self.cli(source, check)
+                self.assertEqual((result.returncode, result.stdout), (1, b""))
+                self.assertIn(diagnostic, result.stderr)
+
+    def test_cpp_chrono_time_points_preserve_epoch_units_and_nested_values(self):
+        (self.directory / "time-points.hpp").write_text(
+            "#include <chrono>\n#include <optional>\n"
+            "using Clock = std::chrono::system_clock;\n"
+            "using Millis = std::chrono::milliseconds;\n"
+            "using Stamp = std::chrono::time_point<Clock, Millis>;\n"
+            "inline Stamp from_ticks(int64_t ticks) { return Stamp{Millis{ticks}}; }\n"
+            "inline void advance(Stamp& point, Millis by) { point += by; }\n"
+            "inline std::optional<Stamp> normalize(Stamp point) {\n"
+            "    return point < Stamp{} ? std::nullopt : std::optional<Stamp>{point};\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        source = self.directory / "time-points.y"
+        declarations = (
+            '#include cpp "time-points.hpp"\n'
+            "extern record value Millis(i64 ticks) as std::chrono::milliseconds;\n"
+            "extern record value Stamp(Millis sinceEpoch) as "
+            "std::chrono::time_point<std::chrono::system_clock,std::chrono::milliseconds>;\n"
+            "extern optional MaybeStamp(Stamp);\n"
+            "extern cpp Stamp fromTicks(i64 ticks) as from_ticks;\n"
+            "extern cpp void advance(ref_Stamp point,Millis by);\n"
+            "extern cpp MaybeStamp normalize(Stamp point);\n"
+        )
+        source.write_text(
+            declarations + "auto point=fromTicks(-250);Millis offset;offset.ticks=500;\n"
+            "outnum(point.sinceEpoch.ticks);out(32);\n"
+            "auto empty=normalize(point);outnum(empty.present);out(32);\n"
+            "advance(&point,offset);auto selected=normalize(point);\n"
+            "outnum(selected.present);out(32);outnum(selected.value.sinceEpoch.ticks);\n",
+            encoding="utf-8",
+        )
+        intermediate = self.directory / "time-points.ir"
+        result = self.cli(source, "--target", "ir", "-o", intermediate)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.compile(intermediate, "--from-ir")
+        self.assert_run(self.run_native(), b"-250 0 1 250")
+
+        invalid_layout = declarations.replace("Stamp(Millis sinceEpoch)", "Stamp(i64 sinceEpoch)")
+        source.write_text(invalid_layout, encoding="utf-8")
+        rejected = self.cli(source, "--check")
+        self.assertEqual(rejected.returncode, 1)
+        self.assertIn(b"std::chrono::time_point requires one duration field", rejected.stderr)
+
+        mismatched = declarations.replace("Millis(i64 ticks) as std::chrono::milliseconds",
+                                          "Millis(i64 ticks) as std::chrono::microseconds")
+        source.write_text(mismatched + "outnum(fromTicks(10).sinceEpoch.ticks);", encoding="utf-8")
+        rejected = self.cli(source, "--check-native")
+        self.assertEqual(rejected.returncode, 1)
+        self.assertIn(b"std::chrono::time_point duration mismatch", rejected.stderr)
+
+    def test_cpp_chrono_durations_keep_representation_and_units(self):
+        (self.directory / "chrono-values.hpp").write_text(
+            "#include <array>\n#include <chrono>\n#include <optional>\n"
+            "using Millis = std::chrono::milliseconds;\n"
+            "using Fractions = std::chrono::duration<double, std::ratio<1,100>>;\n"
+            "inline Millis twice(Millis value) { return value * 2; }\n"
+            "inline Millis as_millis(Fractions value) { return std::chrono::duration_cast<Millis>(value); }\n"
+            "inline std::optional<Fractions> half(Fractions value) { return value / 2; }\n"
+            "inline void adjust(Millis &value) { value -= Millis{5}; }\n"
+            "inline void change(std::array<Millis, 2> &values) { values[1] += values[0]; }\n",
+            encoding="utf-8",
+        )
+        source = self.directory / "chrono-values.y"
+        declarations = (
+            '#include cpp "chrono-values.hpp"\n'
+            "extern record value Millis(i64 ticks) as std::chrono::milliseconds;\n"
+            "extern record value Fractions(real count) as std::chrono::duration<double,std::ratio<1,100>>;\n"
+            "extern optional Half(Fractions);\n"
+            "extern cpp Millis twice(Millis value);\n"
+            "extern cpp Millis asMillis(Fractions value) as as_millis;\n"
+            "extern cpp Half half(Fractions value);\n"
+            "extern cpp void adjust(ref_Millis value);\n"
+            "extern cpp void change(std_array_mut_Millis_2 values);\n"
+        )
+        source.write_text(
+            declarations + "Millis value;value.ticks=-3000;Fractions partial;partial.count=12.5;\n"
+            "outnum(twice(value).ticks);out(32);adjust(&value);outnum(value.ticks);out(32);\n"
+            "outnum(asMillis(partial).ticks);out(32);auto data=half(partial);"
+            "outnum(data.present);out(32);outnum(data.value.count);out(32);\n"
+            "Millis values[2];values[0].ticks=3;values[1].ticks=8;change(values);outnum(values[1].ticks);\n",
+            encoding="utf-8",
+        )
+        intermediate = self.directory / "chrono-values.ir"
+        exported = self.cli(source, "--target", "ir", "-o", intermediate)
+        self.assertEqual(exported.returncode, 0, exported.stderr)
+        self.compile(intermediate, "--from-ir")
+        self.assert_run(self.run_native(), b"-6000 -3005 125 1 6.25 11")
+
+        for invalid, check, diagnostic in (
+            (declarations.replace("i64 ticks", "i32 ticks") + "Millis value;twice(value);", "--check-native",
+             b"std::chrono::duration representation mismatch"),
+            ("extern record value Millis(i64 first,i64 second) as std::chrono::milliseconds;", "--check",
+             b"std::chrono::duration requires one numeric field"),
+            ("extern record value Millis(i64 ticks) as std::chrono::milliseconds;extern c void invalid(Millis value);",
+             "--check", b"std::chrono::duration bindings require C++ linkage"),
+        ):
+            with self.subTest(diagnostic=diagnostic):
+                source.write_text(invalid, encoding="utf-8")
+                result = self.cli(source, check)
+                self.assertEqual((result.returncode, result.stdout), (1, b""))
+                self.assertIn(diagnostic, result.stderr)
+
+    def test_foreign_boolean_sequences_keep_typed_y_arrays_and_integer_cells(self):
+        (self.directory / "flags.h").write_text(
+            "#include <stdbool.h>\n#include <stddef.h>\n"
+            "static inline bool any(const bool *flags, size_t count) {\n"
+            "    for (size_t i = 0; i < count; i++) if (flags[i]) return true;\n"
+            "    return false;\n}\n"
+            "static inline void invert(bool *flags, size_t count) {\n"
+            "    for (size_t i = 0; i < count; i++) flags[i] = !flags[i];\n}\n",
+            encoding="utf-8",
+        )
+        (self.directory / "flags.hpp").write_text(
+            "#include <array>\n#include <vector>\n"
+            "inline std::array<bool, 2> flags() { return {false, true}; }\n"
+            "inline void flip(std::vector<bool>& input) { input.flip(); }\n"
+            "inline std::vector<bool> reverse(const std::vector<bool>& input) {\n"
+            "    return {input.rbegin(), input.rend()};\n}\n",
+            encoding="utf-8",
+        )
+        source = self.directory / "flags.y"
+        source.write_text(
+            '#include <system.y>\n#include c "flags.h"\n#include cpp "flags.hpp"\n'
+            "extern c bool any(array_in_bool input);\n"
+            "extern c void invert(array_inout_bool input);\n"
+            "extern cpp std_array_bool_2 flags();\n"
+            "extern cpp void flip(std_vector_mut_bool input);\n"
+            "extern cpp std_vector_bool reverse(std_vector_ref_bool input);\n"
+            "bool read(const bool input[]){return any(input);}\n"
+            "int raw[2]=[0,1];if(args_count()>0){raw[0]=2;}\n"
+            "outnum(!any(raw));out(32);auto values=flags();outnum(!values[0]);out(32);\n"
+            "flip(values);outnum(values[0]);out(32);bool output[2];\n"
+            "outnum(reverse(values,output));out(32);outnum(output[1]);out(32);\n"
+            "invert(output);outnum(read(output));out(32);outnum(!output[1]);\n",
+            encoding="utf-8",
+        )
+        self.compile(source)
+        self.assert_run(self.run_native(), b"0 1 1 2 1 1 1")
+        invalid = subprocess.run([str(self.program), "invalid"], capture_output=True, timeout=5)
+        self.assertEqual(invalid.returncode, 1, invalid.stderr)
+        self.assertIn(b"buffer argument 1 out of range for bool", invalid.stderr)
+
+    def test_cpp_object_bindings_call_std_string_from_y(self):
+        self.compile(ROOT / "examples" / "native_cpp_string.y", "--strict-includes",
+                     "--native-cpp-header", "string")
+        self.assert_run(self.run_native(), b"2 1 1\n")
+
+    def test_foreign_unicode_calls_c_and_cpp_standard_libraries(self):
+        self.compile(ROOT / "examples" / "native_cpp_unicode.y", "--strict-includes",
+                     "--native-c-header", "string.h", "--native-cpp-header", "string")
+        self.assert_run(self.run_native(), "11 4\n你好 🙂\n".encode("utf-8"))
+
+    def test_native_headers_in_source_resolve_relative_to_include_and_survive_ir_export(self):
+        folder = self.directory / "bindings"
+        folder.mkdir()
+        header = folder / "sample header.h"
+        header.write_text('static int16_t scale(int16_t value) { return value * 3; }\n', encoding="utf-8")
+        (folder / "binding.y").write_text(
+            '#ifdef DISABLED\n#include c "missing.h"\n#endif\n'
+            '#include c "sample header.h"\nextern c i16 scale(i16 value);\n',
+            encoding="utf-8",
+        )
+        source = self.directory / "main.y"
+        source.write_text('#include "bindings/binding.y"\noutnum(scale(14));\n', encoding="utf-8")
+        self.compile(source, "--strict-includes", "--native-c-header", header)
+        self.assert_run(self.run_native(), b"42")
+
+        exported = self.directory / "exported.ir"
+        self.assertEqual(self.cli(source, "--target", "ir", "-o", exported).returncode, 0)
+        self.assertIn("y-native-header c ", exported.read_text(encoding="utf-8"))
+        self.compile(exported, "--from-ir")
+        self.assert_run(self.run_native(), b"42")
+
+        raw_c = self.directory / "exported.c"
+        self.assertEqual(self.cli(exported, "--from-ir", "--target", "c", "-o", raw_c).returncode, 0)
+        self.assertIn(f'#include "{header.resolve().as_posix()}"', raw_c.read_text(encoding="utf-8"))
+
+    def test_explicit_cpp_templates_support_integral_arguments_and_nested_names(self):
+        header = self.directory / "templates.hpp"
+        header.write_text(
+            '#include <stdint.h>\nnamespace demo {\n'
+            'template<int X, int Y> struct Policy { static constexpr int32_t value = X + Y; };\n'
+            'template<class Mode, int Bias> struct Box {\n'
+            '    template<class Extra> int32_t score() const { return Mode::value + Bias + Extra::value; }\n'
+            '};\n'
+            'template<int Offset> int32_t shift(int32_t value) { return value + Offset; }\n'
+            '}\n', encoding="utf-8",
+        )
+        source = self.directory / "templates.y"
+        source.write_text(
+            '#include cpp "templates.hpp"\n#include cpp <array>\n'
+            'extern pointer box as demo::Box<demo::Policy<2, 3>, 9>;\n'
+            'extern pointer array as std::array<int32_t, 3>;\n'
+            'extern cpp i32 shift(i32 input) as demo::shift<-7>;\n'
+            'extern cpp box create() as new demo::Box<demo::Policy<2, 3>, 9>;\n'
+            'extern cpp i32 score(box self) as const_method demo::Box<demo::Policy<2,3>,9>::score<demo::Policy<4,8>>;\n'
+            'extern cpp void release(box self) as delete demo::Box<demo::Policy<2,3>,9>;\n'
+            'extern cpp array make_array() as new std::array<int32_t,3>;\n'
+            'extern cpp u64 array_size(array self) as const_method std::array<int32_t,3>::size;\n'
+            'extern cpp void drop_array(array self) as delete std::array<int32_t,3>;\n'
+            'int instance=create();int values=make_array();'
+            'outnum(shift(20));out(32);outnum(score(instance));out(32);outnum(array_size(values));'
+            'release(instance);drop_array(values);',
+            encoding="utf-8",
+        )
+        self.compile(source, "--strict-includes")
+        self.assert_run(self.run_native(), b"13 26 3")
+
+    def test_foreign_records_marshal_named_fields_for_c_and_cpp_by_value(self):
+        c_header = self.directory / "pair.h"
+        c_header.write_text(
+            '#include <stdint.h>\nstruct Pair { int32_t a, b; };\n'
+            'struct Pair step(struct Pair input, int32_t delta);\n', encoding="utf-8",
+        )
+        unit_c = self.directory / "pair.c"
+        unit_c.write_text(
+            '#include "pair.h"\nstruct Pair step(struct Pair input, int32_t delta) {\n'
+            '    struct Pair result = {input.a + delta, input.b - delta}; return result;\n'
+            '}\n', encoding="utf-8",
+        )
+        cpp_header = self.directory / "sample.hpp"
+        cpp_header.write_text(
+            '#include <stdint.h>\nnamespace demo {\n'
+            'struct Sample { double amount; int32_t count; int16_t weight; };\n'
+            'Sample lift(Sample input, int32_t delta);\n}\n', encoding="utf-8",
+        )
+        unit_cpp = self.directory / "sample.cpp"
+        unit_cpp.write_text(
+            '#include "sample.hpp"\nnamespace demo {\n'
+            'Sample lift(Sample input, int32_t delta) {\n'
+            '    return {input.amount + 0.5, input.count + delta, static_cast<int16_t>(input.weight - 1)};\n'
+            '}\n}\n', encoding="utf-8",
+        )
+        source = self.directory / "records.y"
+        source.write_text(
+            '#include <system.y>\n'
+            'extern record pair(i32 a,i32 b) as struct Pair;\n'
+            'extern record sample(i16 weight,f64 amount,i32 count) as demo::Sample;\n'
+            'extern c pair step(pair input,i32 delta);\n'
+            'extern cpp sample lift(sample input,i32 delta) as demo::lift;\n'
+            'int pair_data[2];pair_data[0]=10;pair_data[1]=1;'
+            'int input[3];input[0]=5;input[1]=f64bits(-1.25);input[2]=10;int output[3];'
+            'if(args_count()==1){step(99999,1,&pair_data[0]);}'
+            'if(args_count()==2){lift(&input[0],1,99999);}'
+            'if(args_count()==3){input[0]=40000;lift(&input[0],1,&output[0]);}'
+            'outnum(step(&pair_data[0],2,&pair_data[0]));out(32);'
+            'outnum(pair_data[0]);out(32);outnum(pair_data[1]);out(32);'
+            'outnum(lift(&input[0],7,&output[0]));out(32);outnum(output[0]);out(32);'
+            'outnum(output[1]==f64bits(-0.75));out(32);outnum(output[2]);',
+            encoding="utf-8",
+        )
+        self.compile(source, "--native-c-header", c_header, "--native-cpp-header", cpp_header,
+                     "--native-source", unit_c, "--native-source", unit_cpp)
+        self.assert_run(self.run_native(), b"2 12 -1 3 4 1 17")
+        for count, message in enumerate((
+            b"foreign record argument 1 is outside Y memory",
+            b"foreign record result is outside Y memory",
+            b"foreign record argument 1 field weight out of range for i16",
+        ), 1):
+            with self.subTest(count=count):
+                invalid = subprocess.run([str(self.program), *("x",) * count],
+                                         capture_output=True, timeout=5)
+                self.assertEqual(invalid.returncode, 1)
+                self.assertEqual(invalid.stdout, b"")
+                self.assertIn(message, invalid.stderr)
+
+    def test_foreign_record_field_type_must_match_header(self):
+        source = self.directory / "wrong-record.y"
+        source.write_text(
+            'extern record quotient(i16 quot,i32 rem) as div_t;\n'
+            'extern c quotient divide(i32 numerator,i32 denominator) as div;\n'
+            'int parts[2];divide(17,5,&parts[0]);', encoding="utf-8",
+        )
+        result = self.cli(source, "--target", "native", "--native-c-header", "stdlib.h", "-o", self.program)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b"Y foreign record field type mismatch for div_t.quot", result.stderr)
+        self.assertFalse(self.program.exists())
+
+    def test_foreign_record_marshals_nested_records_arrays_and_typed_pointers(self):
+        header = self.directory / "frames.h"
+        header.write_text(
+            '#include <stdint.h>\n'
+            'struct Ticket { int32_t id; };\n'
+            'struct Small { int16_t values[2]; };\n'
+            'struct Frame { struct Small samples[2]; double amount; const struct Ticket *owner; };\n'
+            'static struct Frame advance(struct Frame input) {\n'
+            '    static const struct Ticket ticket = {17};\n'
+            '    input.samples[1].values[0] += input.samples[0].values[1];\n'
+            '    input.amount += 0.25; input.owner = &ticket; return input;\n'
+            '}\n'
+            'static int32_t read_ticket(const struct Ticket *owner) { return owner->id; }\n',
+            encoding="utf-8",
+        )
+        cpp_header = self.directory / "frames.hpp"
+        cpp_header.write_text(
+            '#include <stdint.h>\nnamespace demo {\n'
+            'struct Item { float values[2]; };\n'
+            'struct Frame { int32_t id; Item items[2]; };\n'
+            'inline Frame shift(Frame input) {\n'
+            '    input.items[0].values[1] += input.items[1].values[0];\n'
+            '    input.id += 3; return input;\n'
+            '}\n}\n',
+            encoding="utf-8",
+        )
+        source = self.directory / "nested.y"
+        code = (
+            '#include <system.y>\n'
+            'extern pointer ticket as const struct Ticket;\n'
+            'extern record small(i16 values[2]) as struct Small;\n'
+            'extern record frame(ticket owner,small samples[2],f64 amount) as struct Frame;\n'
+            'extern c frame advance(frame input);\n'
+            'extern c i32 read_ticket(ticket value);\n'
+            'extern record item(f32 values[2]) as demo::Item;\n'
+            'extern record picture(item items[2],i32 id) as demo::Frame;\n'
+            'extern cpp picture shift(picture input) as demo::shift;\n'
+            'int c_data[6];c_data[2]=5;c_data[3]=6;c_data[5]=f64bits(1.0);'
+            'if(args_count()==1){c_data[4]=40000;}'
+            'outnum(advance(&c_data[0],&c_data[0]));out(32);'
+            'outnum(c_data[3]);out(32);outnum(c_data[5]==f64bits(1.25));out(32);'
+            'outnum(read_ticket(c_data[0]));out(32);'
+            'int cpp_data[5];int transformed[5];'
+            'cpp_data[1]=f32bits(0.5);cpp_data[2]=f32bits(2.75);cpp_data[4]=8;'
+            'outnum(shift(&cpp_data[0],&transformed[0]));out(32);'
+            'outnum(transformed[1]==f32bits(3.25));out(32);outnum(transformed[4]);'
+        )
+        source.write_text(code, encoding="utf-8")
+        self.compile(source, "--native-c-header", header, "--native-cpp-header", cpp_header)
+        self.assert_run(self.run_native(), b"6 11 1 17 5 1 11")
+        invalid = subprocess.run([str(self.program), "x"], capture_output=True, timeout=5)
+        self.assertEqual(invalid.returncode, 1)
+        self.assertEqual(invalid.stdout, b"")
+        self.assertIn(b"field samples[].values[] out of range for i16", invalid.stderr)
+
+        source.write_text(code.replace("i16 values[2]", "i16 values[3]"), encoding="utf-8")
+        wrong = self.cli(source, "--target", "native", "--native-c-header", header,
+                         "--native-cpp-header", cpp_header, "-o", self.directory / "wrong.exe")
+        self.assertEqual(wrong.returncode, 1)
+        self.assertIn(b"Y foreign record field type mismatch for struct Small.values", wrong.stderr)
+
+    def test_foreign_variadic_imports_apply_c_default_promotions(self):
+        header = self.directory / "variadic.h"
+        header.write_text('#include <stdint.h>\nint64_t metrics(int32_t mode, ...);\n', encoding="utf-8")
+        unit = self.directory / "variadic.c"
+        unit.write_text(
+            '#include "variadic.h"\n#include <stdarg.h>\n'
+            'int64_t metrics(int32_t mode, ...) {\n'
+            '    va_list ap; va_start(ap, mode);\n'
+            '    int64_t count = mode ? (int64_t)va_arg(ap, unsigned int) : (int64_t)va_arg(ap, int);\n'
+            '    double sample = va_arg(ap, double); va_end(ap);\n'
+            '    return count + (int64_t)(sample * 4.0);\n'
+            '}\n', encoding="utf-8",
+        )
+        source = self.directory / "variadic.y"
+        source.write_text(
+            'extern c i64 small(i32 mode,...,i8 count,f32 sample) as metrics;\n'
+            'extern c i64 large(i32 mode,...,u32 count,f64 sample) as metrics;\n'
+            'outnum(small(0,-7,f32bits(1.25)));out(32);'
+            'outnum(large(1,4000000000,f64bits(-2.5)));',
+            encoding="utf-8",
+        )
+        self.compile(source, "--native-source", unit, "--native-c-header", header)
+        self.assert_run(self.run_native(), b"-2 3999999990")
+
+    def test_synchronous_foreign_callbacks_restore_nested_y_frames(self):
+        header = self.directory / "callback.h"
+        header.write_text(
+            '#include <stdint.h>\n'
+            'typedef int32_t (*Transform)(int32_t);\n'
+            'static Transform last;\n'
+            'static inline int32_t twice(Transform apply,int32_t value) {\n'
+            '    last = apply; int32_t first = apply(value); return first+apply(value+1);\n'
+            '}\n'
+            'static inline int32_t call_afterward(void) { return last ? last(42) : -1; }\n',
+            encoding="utf-8",
+        )
+        source = self.directory / "callback.y"
+        source.write_text(
+            '#include <system.y>\n'
+            'extern callback transform(i32) returns i32;\n'
+            'extern c i32 twice(transform selected,i32 value);\n'
+            'extern c i32 call_afterward();\n'
+            'int visits=0;'
+            'int inner(int value){return value+100;}'
+            'int too_big(int value){return 2147483648;}'
+            'int outer(int value){visits++;if(value==10){return twice(&inner,3)+value;}return value+visits;}'
+            'int run(){int keep=20;int answer=twice(&outer,10);return keep+answer;}'
+            'if(args_count()==1){twice(99999,10);}'
+            'if(args_count()==2){twice(&too_big,10);}'
+            'outnum(run());out(32);outnum(visits);out(32);outnum(call_afterward());',
+            encoding="utf-8",
+        )
+        self.compile(source, "--native-c-header", header)
+        self.assert_run(self.run_native(), b"250 2 0")
+        invalid = subprocess.run([str(self.program), "invalid"], capture_output=True, timeout=5)
+        self.assertEqual(invalid.returncode, 1)
+        self.assertEqual(invalid.stdout, b"")
+        self.assertIn(b"foreign callback argument 1 has an invalid Y entry", invalid.stderr)
+        overflow = subprocess.run([str(self.program), "bad", "result"], capture_output=True, timeout=5)
+        self.assertEqual(overflow.returncode, 1)
+        self.assertEqual(overflow.stdout, b"")
+        self.assertIn(b"foreign callback return value is out of range", overflow.stderr)
+
+    def test_foreign_cpp_callback_marshals_floating_point_bits(self):
+        header = self.directory / "callback.hpp"
+        header.write_text(
+            'namespace demo {\n'
+            'inline double apply(double (*callback)(double), double value) { return callback(value)+0.5; }\n'
+            '}\n', encoding="utf-8",
+        )
+        source = self.directory / "float-callback.y"
+        source.write_text(
+            'extern callback transform(f64) returns f64;\n'
+            'extern cpp f64 apply(transform callback,f64 value) as demo::apply;\n'
+            'int adjust(int value){if(value==f64bits(2.5)){return f64bits(3.5);}return f64bits(0.0);}'
+            'outnum(apply(&adjust,f64bits(2.5))==f64bits(4.0));',
+            encoding="utf-8",
+        )
+        self.compile(source, "--native-cpp-header", header)
+        self.assert_run(self.run_native(), b"1")
+
+    def test_real_foreign_callbacks_use_y_numeric_signatures_and_survive_ir(self):
+        (self.directory / "apply64.h").write_text(
+            'static double apply64(double (*callback)(double), double value) {\n'
+            '    return callback(value) + 0.25;\n}\n', encoding="utf-8",
+        )
+        (self.directory / "apply32.hpp").write_text(
+            'namespace demo {\n'
+            'inline float apply32(float (*callback)(float), float value) { return callback(value); }\n'
+            '}\n', encoding="utf-8",
+        )
+        source = self.directory / "real-callback.y"
+        declarations = (
+            '#include c "apply64.h"\n#include cpp "apply32.hpp"\n'
+            'extern callback Transform64(real) returns real;\n'
+            'extern callback Transform32(real32) returns real32;\n'
+            'extern c real invoke64(Transform64 callback,real value) as apply64;\n'
+            'extern cpp real32 invoke32(Transform32 callback,real32 value) as demo::apply32;\n'
+        )
+        source.write_text(
+            declarations + 'outnum(invoke64(&adjust,3));out(32);'
+            'outnum(invoke32(&adjust,1.5));out(32);'
+            'outnum(invoke64(&analysis::twice<real>,2.5));out(32);'
+            'outnum(invoke64(&analysis::twice,2.5));out(32);'
+            'outnum(invoke32(&scale,2));out(32);'
+            'outnum(invoke64(&convert,1.5));\n'
+            'auto adjust(real value=100){return value*2+0.5;}\n'
+            'auto scale(auto value=4){return value*3;}\n'
+            'R convert<R>(real value){return value+1;}\n'
+            'namespace analysis{T twice<T:numeric>(T value){return value*2;}}\n', encoding="utf-8",
+        )
+        expected = b"6.75 3.5 5.25 5.25 6 2.75"
+        self.compile(source)
+        self.assert_run(self.run_native(), expected)
+        intermediate = self.directory / "real-callback.ir"
+        exported = self.cli(source, "--target", "ir", "-o", intermediate)
+        self.assertEqual(exported.returncode, 0, exported.stderr)
+        self.assertIn("callback[real32/real32]", intermediate.read_text(encoding="utf-8"))
+        self.compile(intermediate, "--from-ir")
+        self.assert_run(self.run_native(), expected)
+
+        for function, diagnostic in (
+            ('int wrong(int value){return 1;}', b"parameter 1 must be real"),
+            ('int wrong(real value){return 1;}', b"must return real"),
+            ('real wrong(){return 1;}', b"must take 1 arguments, got 0"),
+        ):
+            with self.subTest(function=function):
+                source.write_text(declarations + function + 'invoke64(&wrong,3);', encoding="utf-8")
+                result = self.cli(source, "--check")
+                self.assertEqual((result.returncode, result.stdout), (1, b""))
+                self.assertIn(diagnostic, result.stderr)
+
+    def test_cpp_std_function_copies_and_reentry_keep_the_correct_y_callback(self):
+        (self.directory / "functor.hpp").write_text(
+            '#include <functional>\n#include <stdexcept>\n#include <thread>\n'
+            'namespace demo {\n'
+            'using Transform = std::function<double(double)>;\n'
+            'inline Transform outer;\n'
+            'inline double call(Transform f, double value) {\n'
+            '    if (value == 3) { outer = f; return f(value); }\n'
+            '    return f(value) + outer(1);\n'
+            '}\n'
+            'inline double apply(const Transform &f, double value) {\n'
+            '    Transform copy = f; return copy(value);\n'
+            '}\n'
+            'inline double later() { return outer(9); }\n'
+            'inline int32_t cross(const std::function<void()> &f) {\n'
+            '    bool rejected = false;\n'
+            '    std::thread worker([&] {\n'
+            '        try { f(); } catch (const std::logic_error &) { rejected = true; }\n'
+            '    });\n'
+            '    worker.join(); f(); return rejected;\n'
+            '}\n'
+            '}\n', encoding="utf-8",
+        )
+        source = self.directory / "functor.y"
+        declarations = (
+            '#include <system.y>\n#include cpp "functor.hpp"\n'
+            'extern callback Transform(real) returns real;\n'
+            'extern callback Task() returns void;\n'
+            'extern cpp real invoke(std_function_Transform f,real value) as demo::call;\n'
+            'extern cpp real apply(std_function_ref_Transform f,real value) as demo::apply;\n'
+            'extern cpp real later() as demo::later;\n'
+            'extern cpp i32 cross(std_function_ref_Task f) as demo::cross;\n'
+        )
+        source.write_text(
+            declarations + 'int visits=0;void notify(){visits++;}\n'
+            'T twice<T:numeric>(T value){return value*2;}\n'
+            'real outer(real value){if(value==3){return invoke(&twice,2);}return value+0.25;}\n'
+            'auto transform=&twice<real>;'
+            'outnum(invoke(&outer,3));out(32);outnum(apply(transform,3.25));out(32);'
+            'outnum(cross(&notify));out(32);outnum(visits);\n'
+            'if(args_count()==1){later();}\n', encoding="utf-8",
+        )
+        self.compile(source)
+        expected = b"5.25 6.5 1 1"
+        self.assert_run(self.run_native(), expected)
+        result = subprocess.run([str(self.program), "expired"], capture_output=True, timeout=5)
+        self.assertEqual((result.returncode, result.stdout), (1, expected))
+        self.assertIn(b"Y callback is inactive on this thread", result.stderr)
+
+        intermediate = self.directory / "functor.ir"
+        exported = self.cli(source, "--target", "ir", "-o", intermediate)
+        self.assertEqual(exported.returncode, 0, exported.stderr)
+        ir = intermediate.read_text(encoding="utf-8")
+        self.assertIn("std_function[real/real]", ir)
+        self.assertIn("std_function_ref[void]", ir)
+        self.compile(intermediate, "--from-ir")
+        self.assert_run(self.run_native(), expected)
+
+        for program, diagnostic in (
+            (declarations + 'int wrong(int value){return value;} apply(&wrong,3);', b"parameter 1 must be real"),
+            (declarations + 'extern c void impossible(std_function_Task f);', b"require C++ linkage"),
+            (declarations + 'extern cpp void impossible(std_function_Missing f);', b"declared foreign callback alias"),
+            ('extern callback Task() returns void; extern cpp void run(std_function_Task f); run(0);',
+             b"pass a function address with & for a typed callback"),
+        ):
+            with self.subTest(diagnostic=diagnostic):
+                source.write_text(program, encoding="utf-8")
+                result = self.cli(source, "--check")
+                self.assertEqual((result.returncode, result.stdout), (1, b""))
+                self.assertIn(diagnostic, result.stderr)
+
+    def test_foreign_typed_pointer_callback_matches_standard_c_bsearch(self):
+        header = self.directory / "search-fixture.h"
+        header.write_text(
+            '#include <stdint.h>\n'
+            'static const void *test_array(void) { static const int32_t values[] = {2, 5, 8, 21}; return values; }\n'
+            'static const void *test_key(int32_t value) { static int32_t key; key = value; return &key; }\n'
+            'static int32_t read_value(const void *value) { return *(const int32_t *)value; }\n',
+            encoding="utf-8",
+        )
+        source = self.directory / "bsearch.y"
+        source.write_text(
+            '#include c <stdlib.h>\n#include c "search-fixture.h"\n'
+            'extern pointer read_ptr as const void;\n'
+            'extern callback comparator(read_ptr,read_ptr) returns i32;\n'
+            'extern c read_ptr test_array();\n'
+            'extern c read_ptr test_key(i32 value);\n'
+            'extern c i32 read_value(read_ptr address);\n'
+            'extern c ptr search(read_ptr key,read_ptr base,u64 count,u64 size,comparator compare) as bsearch;\n'
+            'int compare(int left,int right){int a=read_value(left);int b=read_value(right);'
+            'if(a<b){return -1;}if(a>b){return 1;}return 0;}\n'
+            'int found=search(test_key(8),test_array(),4,4,&compare);'
+            'if(found!=0){outnum(read_value(found));}out(32);'
+            'outnum(search(test_key(10),test_array(),4,4,&compare)==0);',
+            encoding="utf-8",
+        )
+        self.compile(source, "--strict-includes")
+        self.assert_run(self.run_native(), b"8 1")
+
+    def test_foreign_scalar_references_use_shared_storage_and_copy_back(self):
+        header = self.directory / "reference.hpp"
+        header.write_text(
+            '#include <stdint.h>\nnamespace model {\n'
+            'inline void update(int32_t &first, int32_t &second) { first+=2; second*=3; }\n'
+            'inline int32_t &inspect(int32_t &value) { return value; }\n'
+            'inline void incompatible(int32_t &first, double &second) { first=1; second=2; }\n'
+            '}\n', encoding="utf-8",
+        )
+        source = self.directory / "reference.y"
+        source.write_text(
+            '#include <system.y>\n'
+            'extern c i32 parse(cstr text,cstr format,...,out_i32 value) as sscanf;\n'
+            'extern cpp void update(ref_i32 first,ref_i32 second) as model::update;\n'
+            'extern cpp ref_i32 inspect(ref_i32 value) as model::inspect;\n'
+            'extern cpp void incompatible(ref_i32 first,ref_f64 second) as model::incompatible;\n'
+            'int text[3]="10";int format[3]="%d";int value;'
+            'if(args_count()==1){parse(&text[0],2,&format[0],2,100000);}'
+            'if(args_count()==2){incompatible(&value,&value);}'
+            'outnum(parse(&text[0],2,&format[0],2,&value));out(32);'
+            'update(&value,&value);outnum(value);out(32);outnum(inspect(&value));',
+            encoding="utf-8",
+        )
+        self.compile(source, "--native-c-header", "stdio.h", "--native-cpp-header", header)
+        self.assert_run(self.run_native(), b"1 36 36")
+        for options, diagnostic in ((["invalid"], b"foreign reference argument 5 is outside Y memory"),
+                                    (["wrong", "alias"], b"references to one cell must have the same scalar type")):
+            with self.subTest(options=options):
+                result = subprocess.run([str(self.program), *options], capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, b"")
+                self.assertIn(diagnostic, result.stderr)
+
+    def test_real_foreign_references_share_cells_and_copy_back_numeric_results(self):
+        (self.directory / "real-view.h").write_text(
+            'static inline double triple(const double *value) { return *value * 3; }\n', encoding="utf-8",
+        )
+        header = self.directory / "real-refs.hpp"
+        header.write_text(
+            'namespace demo {\n'
+            'inline double &update(double &left, double &right) { left += 0.5; right *= 2; return left; }\n'
+            'inline const double &inspect(const double &value) { return value; }\n'
+            '}\n', encoding="utf-8",
+        )
+        source = self.directory / "real-refs.y"
+        source.write_text(
+            '#include c <math.h>\n#include c "real-view.h"\n#include cpp "real-refs.hpp"\n'
+            'real whole=0;auto fractional=split(5.75,&whole);'
+            'auto modified=update(&whole,&whole);whole+=1;'
+            'outnum(fractional);out(32);outnum(modified);out(32);outnum(inspect(&whole)+0.5);out(32);\n'
+            'real read(const ref real n){return inspect(n)+triple(&n);}\n'
+            'real read_item(const real n[]){return read(n[0]);}\n'
+            'auto values=[2.25];outnum(read_item(values));\n'
+            'extern c real split(real value,out_real whole) as modf;\n'
+            'extern c real triple(in_real value);\n'
+            'extern cpp ref_real update(ref_real first,ref_real second) as demo::update;\n'
+            'extern cpp constref_real inspect(constref_real value) as demo::inspect;',
+            encoding="utf-8",
+        )
+        self.compile(source, "--strict-includes")
+        self.assert_run(self.run_native(), b"0.75 11 12.5 9")
+        source.write_text(
+            'extern c real split(real value,out_real whole) as modf;int whole=0;split(1.5,&whole);',
+            encoding="utf-8",
+        )
+        rejected = self.cli(source, "--check")
+        self.assertEqual((rejected.returncode, rejected.stdout), (1, b""))
+        self.assertIn(b"address of a value of type real", rejected.stderr)
+
+    def test_real_foreign_arrays_pass_known_lengths_and_copy_back_selected_rows(self):
+        (self.directory / "real-array.h").write_text(
+            '#include <stddef.h>\n'
+            'static double total(const double *values, size_t count) {\n'
+            '    double sum = 0;\n'
+            '    for (size_t i = 0; i < count; ++i) sum += values[i];\n'
+            '    return sum;\n}\n'
+            'static void scale(double *values, size_t count, double multiplier) {\n'
+            '    for (size_t i = 0; i < count; ++i) values[i] *= multiplier;\n}\n',
+            encoding="utf-8",
+        )
+        source = self.directory / "real-native-array.y"
+        declarations = (
+            'extern c real sumArray(array_in_real values) as total;\n'
+            'extern c real sumRaw(span_in_f64 values) as total;\n'
+            'extern c void scaleArray(array_inout_real values,real factor) as scale;\n'
+        )
+        source.write_text(
+            '#include c "real-array.h"\n'
+            'auto matrix=[[1.25,2.5],[3.75,4.5]];int calls=0;'
+            'int choose(){calls++;return 1;}real sumRow(ref real row[2]){return sumArray(row);}'
+            'outnum(sumArray(matrix));out(32);scaleArray(matrix[choose()],2);'
+            'outnum(sumRow(&matrix[1]));out(32);outnum(sumRaw(&matrix[0][0],4));out(32);outnum(calls);\n'
+            + declarations, encoding="utf-8",
+        )
+        self.compile(source, "--strict-includes")
+        self.assert_run(self.run_native(), b"12 16.5 20.25 1")
+
+        for text, message in (
+            ('int items[2];sumArray(items);', b"native array argument has the wrong element type"),
+            ('void probe(real items[2]){sumArray(items);}', b"requires an array with a known length"),
+            ('real items[2];sumArray(items,2);', b"expects 1 arguments, got 2"),
+        ):
+            with self.subTest(text=text):
+                source.write_text(declarations + text, encoding="utf-8")
+                rejected = self.cli(source, "--check")
+                self.assertEqual((rejected.returncode, rejected.stdout), (1, b""))
+                self.assertIn(message, rejected.stderr)
+
+    def test_integer_and_named_foreign_arrays_derive_lengths_without_real_source(self):
+        header = self.directory / "array-enum.hpp"
+        header.write_text(
+            '#include <stddef.h>\n#include <stdint.h>\nnamespace demo {\n'
+            'enum class Level : uint16_t { high = 9 };\n'
+            'inline void fill(Level *values, size_t count) {\n'
+            '    for (size_t i = 0; i < count; ++i) values[i] = Level::high;\n}\n'
+            'inline int32_t total(const int32_t *values, size_t count) {\n'
+            '    int32_t sum = 0;\n'
+            '    for (size_t i = 0; i < count; ++i) sum += values[i];\n'
+            '    return sum;\n}\n}\n', encoding="utf-8",
+        )
+        source = self.directory / "native-array-enum.y"
+        source.write_text(
+            '#include cpp "array-enum.hpp"\n'
+            'auto rows=[[1,2],[3,4]];fill(rows[1]);outnum(total(rows));out(32);outnum(rows[1][1]);\n'
+            'extern scalar level(u16) as demo::Level;\n'
+            'extern cpp void fill(array_out_level values) as demo::fill;\n'
+            'extern cpp i32 total(array_in_i32 values) as demo::total;\n', encoding="utf-8",
+        )
+        self.compile(source, "--strict-includes")
+        self.assert_run(self.run_native(), b"21 9")
+
+    def test_foreign_text_aliases_derive_unicode_lengths_and_stop_at_zero(self):
+        header = self.directory / "auto-text.hpp"
+        header.write_text(
+            '#include <stddef.h>\n#include <string>\nnamespace demo {\n'
+            'inline size_t bytes(const std::string &text) { return text.size(); }\n}\n',
+            encoding="utf-8",
+        )
+        source = self.directory / "auto-text.y"
+        source.write_text(
+            '#include c <string.h>\n#include c <wchar.h>\n#include cpp "auto-text.hpp"\n'
+            'auto values=[65,0,90];int exact[2]=[65,66];'
+            'outnum(byteLength("中🙂"));out(32);outnum(byteLength(values));out(32);'
+            'outnum(byteLength(exact));out(32);outnum(byteLength(""));out(32);'
+            'outnum(wideLength("中🙂"));out(32);outnum(cppLength("中🙂"));out(32);'
+            'outnum(byteLength("\\u4e2d🙂"));out(32);outnum(wideLength("\\u4e2d🙂"));out(32);'
+            'outnum(cppLength("中\\0x"));\n'
+            'extern c u64 byteLength(auto_cstr text) as strlen;\n'
+            'extern c u64 wideLength(auto_wcstr text) as wcslen;\n'
+            'extern cpp u64 cppLength(auto_std_string_ref text) as demo::bytes;\n',
+            encoding="utf-8",
+        )
+        self.compile(source, "--strict-includes")
+        width = 3 if self.target == WINDOWS else 2
+        self.assert_run(self.run_native(), f"7 1 2 0 {width} 7 7 {width} 5".encode())
+
+    def test_foreign_typed_pointers_use_native_c_and_cpp_types(self):
+        self.compile(ROOT / "examples" / "native_c_time.y", "--strict-includes",
+                     "--native-c-header", "time.h")
+        self.assert_run(self.run_native(), b"Thu Jan  1 00:00:00 1970\n")
+        header = self.directory / "objects.hpp"
+        header.write_text(
+            '#include <stdint.h>\nnamespace demo {\n'
+            'struct Packet {\n'
+            '    explicit Packet(int32_t length) : length_(length) {}\n'
+            '    int32_t length_;\n'
+            '    int32_t size() const { return length_; }\n'
+            '};\n'
+            'inline int32_t width(const Packet *packet) { return packet->length_ + 7; }\n'
+            'inline int32_t width(void *) { return -1; }\n'
+            '}\n', encoding="utf-8",
+        )
+        source = self.directory / "typed-pointers.y"
+        source.write_text(
+            'extern pointer packet as demo::Packet;\n'
+            'extern pointer packet_view as const demo::Packet;\n'
+            'extern cpp packet create(i32 length) as new demo::Packet;\n'
+            'extern cpp i32 size(packet_view self) as const_method demo::Packet::size;\n'
+            'extern cpp i32 width(packet_view value) as demo::width;\n'
+            'extern cpp void release(packet self) as delete demo::Packet;\n'
+            'int object=create(9);outnum(size(object));out(32);outnum(width(object));release(object);',
+            encoding="utf-8",
+        )
+        self.compile(source, "--native-cpp-header", header)
+        self.assert_run(self.run_native(), b"9 16")
+
+    def test_foreign_named_scalars_match_integer_aliases_and_scoped_enums(self):
+        c_header = self.directory / "named-types.h"
+        c_header.write_text(
+            'typedef unsigned long Counter;\n'
+            'enum Status { LOW = -1, HIGH = 7 };\n'
+            'static Counter adjust(Counter value) { return value + 2; }\n'
+            'static enum Status status(enum Status value) { return value == LOW ? HIGH : LOW; }\n',
+            encoding="utf-8",
+        )
+        header = self.directory / "named-types.hpp"
+        header.write_text(
+            '#include <stdint.h>\nnamespace demo {\n'
+            'enum class Code : uint8_t { saved = 11, pending = 15 };\n'
+            'inline Code respond(Code code) { return code == Code::saved ? Code::pending : Code::saved; }\n'
+            'inline Code respond(uint8_t) { return static_cast<Code>(0); }\n'
+            'inline const Code &update(Code &code, const Code &other) { code = other; return code; }\n'
+            'struct Packet { Code states[2]; };\n'
+            'inline Packet reverse(Packet p) { return {p.states[1], p.states[0]}; }\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        source = self.directory / "named-scalars.y"
+        storage = "u32" if os.name == "nt" else "u64"
+        code = (
+            '#include <system.y>\n'
+            f'extern scalar counter({storage}) as Counter;\n'
+            'extern scalar state(i32) as enum Status;\n'
+            'extern scalar code(u8) as demo::Code;\n'
+            'extern record packet(code states[2]) as demo::Packet;\n'
+            'extern c counter adjust(counter value);\n'
+            'extern c state status(state value);\n'
+            'extern cpp code respond(code value) as demo::respond;\n'
+            'extern cpp constref_code update(ref_code target,constref_code input) as demo::update;\n'
+            'extern cpp packet reverse(packet value) as demo::reverse;\n'
+            'if(args_count()==1){respond(256);}'
+            'outnum(adjust(4294967290));out(32);outnum(status(-1));out(32);'
+            'outnum(respond(11));out(32);'
+            'int values[2];values[0]=11;values[1]=15;reverse(&values[0],&values[0]);'
+            'outnum(values[0]);out(32);outnum(values[1]);out(32);'
+            'outnum(update(&values[0],&values[1]));out(32);outnum(values[0]);'
+        )
+        source.write_text(code, encoding="utf-8")
+        self.compile(source, "--native-c-header", c_header, "--native-cpp-header", header)
+        self.assert_run(self.run_native(), b"4294967292 7 15 15 11 11 11")
+        invalid = subprocess.run([str(self.program), "overflow"], capture_output=True, timeout=5)
+        self.assertEqual(invalid.returncode, 1)
+        self.assertIn(b"out of range for demo::Code (u8)", invalid.stderr)
+
+        source.write_text(code.replace("code(u8)", "code(i8)"), encoding="utf-8")
+        wrong = self.cli(source, "--target", "native", "--native-c-header", c_header,
+                         "--native-cpp-header", header, "-o", self.directory / "wrong.exe")
+        self.assertEqual(wrong.returncode, 1)
+        self.assertIn(b"Y foreign scalar representation mismatch for demo::Code (i8)", wrong.stderr)
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows SDK declarations")
+    def test_foreign_named_scalars_can_call_windows_sdk_exports(self):
+        self.compile(ROOT / "examples" / "native_windows_types.y", "--strict-includes", "--native-lib", "kernel32")
+        self.assert_run(self.run_native(), b"1 16 1 1\n")
+
+    def test_foreign_record_references_preserve_aliases_and_copy_out_reference_results(self):
+        header = self.directory / "position.hpp"
+        header.write_text(
+            '#include <stdint.h>\nnamespace demo {\n'
+            'struct Position { double x; int16_t parts[2]; };\n'
+            'inline const Position &step(Position &target, const Position &other) {\n'
+            '    target.parts[0] += 2; target.parts[1] += other.parts[0];\n'
+            '    target.x += 0.25; return target;\n'
+            '}\n}\n', encoding="utf-8",
+        )
+        source = self.directory / "record-reference.y"
+        source.write_text(
+            '#include <system.y>\n'
+            'extern record position(i16 parts[2],f64 x) as demo::Position;\n'
+            'extern cpp constref_position step(ref_position target,constref_position other) as demo::step;\n'
+            'int data[4];data[0]=10;data[1]=20;data[2]=f64bits(1.0);int result[3];'
+            'if(args_count()>0){step(&data[0],&data[1],&result[0]);}'
+            'outnum(step(&data[0],&data[0],&result[0]));out(32);'
+            'outnum(data[0]);out(32);outnum(data[1]);out(32);outnum(data[2]==f64bits(1.25));out(32);'
+            'outnum(result[0]);out(32);outnum(result[1]);out(32);outnum(result[2]==f64bits(1.25));',
+            encoding="utf-8",
+        )
+        self.compile(source, "--native-cpp-header", header)
+        self.assert_run(self.run_native(), b"3 12 32 1 12 32 1")
+        invalid = subprocess.run([str(self.program), "overlap"], capture_output=True, timeout=5)
+        self.assertEqual(invalid.returncode, 1)
+        self.assertEqual(invalid.stdout, b"")
+        self.assertIn(b"overlapping foreign references must have the same type and address", invalid.stderr)
+
+    @unittest.skipUnless(os.name == "nt", "requires a Windows MSVC build environment")
+    def test_msvc_links_cpp_archive_from_outside_y(self):
+        try:
+            command, environment = compiler_setup(self.target, "cl")
+        except NativeError as error:
+            self.skipTest(str(error))
+        executable = shutil.which(command[0])
+        if executable is None:
+            self.skipTest("requires an MSVC compiler")
+        compiler = Path(executable)
+        header = self.directory / "external.hpp"
+        header.write_text('namespace external { double weighted(double); }\n', encoding="utf-8")
+        unit = self.directory / "external.cpp"
+        unit.write_text(
+            '#include "external.hpp"\nnamespace external { double weighted(double x) { return 1.5*x; } }\n',
+            encoding="utf-8",
+        )
+        obj = self.directory / "external.obj"
+        library = self.directory / "vendor math.lib"
+        run_compiler([*command, "/nologo", "/c", "/std:c++17", "/MD", "/Fo" + str(obj), str(unit)],
+                     environment=environment)
+        run_compiler([str(compiler.with_name("lib.exe")), "/nologo", "/out:" + str(library), str(obj)],
+                     environment=environment)
+        source = self.directory / "external.y"
+        source.write_text(
+            'extern cpp f64 weighted(f64 value) as external::weighted;'
+            'outnum(weighted(f64bits(2.0))==f64bits(3.0));', encoding="utf-8",
+        )
+        self.compile(source, "--cc", "cl", "--native-cpp-header", header, "--native-lib", library)
+        self.assert_run(self.run_native(), b"1")
+
+    def test_foreign_text_round_trips_embedded_nul_and_preserves_output_on_failure(self):
+        c_header = self.directory / "native-text.h"
+        c_header.write_text(
+            'static inline const char *echo_text(const char *text) { return text; }\n'
+            'static inline char *mutable_text(void) { static char text[] = "ok"; return text; }\n',
+            encoding="utf-8",
+        )
+        header = self.directory / "native-text.hpp"
+        header.write_text(
+            '#include <string>\n#include <string_view>\nnamespace example {\n'
+            'inline const std::string &reference(const std::string &text) { return text; }\n'
+            'inline std::string value(std::string text) { return text; }\n'
+            'inline std::string_view view(std::string_view text) { return text; }\n'
+            'inline std::string_view empty_view() { return {}; }\n'
+            'inline std::string malformed() { return std::string("ok\\xf0\\x9f", 4); }\n'
+            'inline const char *missing() { return nullptr; }\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        source = self.directory / "foreign-text.y"
+        source.write_text(
+            '#include <system.y>\n'
+            'extern c u64 length(cstr text) as strlen;\n'
+            'extern c cstr c_echo(cstr input) as echo_text;\n'
+            'extern c cstr_mut c_mutable() as mutable_text;\n'
+            'extern cpp std_string_ref reference(std_string_ref text) as example::reference;\n'
+            'extern cpp std_string value(std_string text) as example::value;\n'
+            'extern cpp std_string_view view(std_string_view text) as example::view;\n'
+            'extern cpp std_string_view empty_view() as example::empty_view;\n'
+            'extern cpp std_string malformed() as example::malformed;\n'
+            'extern cpp cstr missing() as example::missing;\n'
+            'int input[3];input[0]=65;input[2]=128578;int output[4];'
+            'if(args_count()>0){length(&input[0],3);}'
+            'outnum(reference(&input[0],3,&output[0],4));out(32);'
+            'outnum(output[0]);out(32);outnum(output[1]);out(32);outnum(output[2]);out(32);'
+            'output[0]=99;outnum(value(&input[0],3,&output[0],2));out(32);outnum(output[0]);out(32);'
+            'outnum(malformed(&output[0],4));out(32);outnum(output[0]);out(32);'
+            'outnum(missing(&output[0],4));out(32);outnum(output[0]);out(32);'
+            'outnum(value(&input[0],3,&output[0],4));out(32);outnum(output[2]);out(32);'
+            'outnum(view(&input[0],3,&output[0],4));out(32);outnum(output[1]);out(32);'
+            'outnum(empty_view(&output[0],0));out(32);'
+            'outnum(c_echo(&input[2],1,&output[0],1));out(32);outnum(output[0]);out(32);'
+            'outnum(c_mutable(&output[0],2));out(32);outnum(output[1]);',
+            encoding="utf-8",
+        )
+        self.compile(source, "--native-c-header", "string.h", "--native-c-header", c_header,
+                     "--native-cpp-header", header)
+        self.assert_run(self.run_native(), b"3 65 0 128578 -2 99 -1 99 -1 99 3 128578 3 0 0 1 128578 2 107")
+        invalid = subprocess.run([str(self.program), "nul"], capture_output=True, timeout=5)
+        self.assertEqual(invalid.returncode, 1)
+        self.assertEqual(invalid.stdout, b"")
+        self.assertIn(b"invalid Unicode or embedded NUL in foreign text argument", invalid.stderr)
+
+    def test_foreign_wide_text_marshals_unicode_and_checks_output_before_writing(self):
+        self.compile(ROOT / "examples" / "native_cpp_wide.y", "--strict-includes")
+        units = 5 if os.name == "nt" else 4
+        self.assert_run(self.run_native(), f"{units} 4\n你好 🙂\n".encode("utf-8"))
+
+        header = self.directory / "wide-text.hpp"
+        header.write_text(
+            '#include <string>\n#include <string_view>\nnamespace example {\n'
+            'inline std::wstring_view view(std::wstring_view value) { return value; }\n'
+            'inline std::wstring value(const std::wstring &text) { return text; }\n'
+            'inline std::wstring malformed() { return {L\'A\', wchar_t(0xD800)}; }\n'
+            'inline wchar_t *mutable_text() { static wchar_t text[] = L"B"; return text; }\n'
+            'inline const wchar_t *missing() { return nullptr; }\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        source = self.directory / "wide-text.y"
+        source.write_text(
+            '#include <system.y>\n'
+            'extern c u64 length(wcstr text) as wcslen;\n'
+            'extern cpp std_wstring_view view(std_wstring_view input) as example::view;\n'
+            'extern cpp std_wstring copy(std_wstring_ref input) as example::value;\n'
+            'extern cpp std_wstring malformed() as example::malformed;\n'
+            'extern cpp wcstr_mut read_mutable() as example::mutable_text;\n'
+            'extern cpp wcstr missing() as example::missing;\n'
+            'int input[3];input[0]=65;input[2]=128578;int output[3];output[0]=99;'
+            'if(args_count()>0){length(&input[0],3);}'
+            'outnum(view(&input[0],3,&output[0],2));out(32);outnum(output[0]);out(32);'
+            'outnum(malformed(&output[0],3));out(32);outnum(output[0]);out(32);'
+            'outnum(missing(&output[0],3));out(32);outnum(output[0]);out(32);'
+            'outnum(copy(&input[0],3,&output[0],3));out(32);'
+            'outnum(output[0]);out(32);outnum(output[1]);out(32);outnum(output[2]);out(32);'
+            'outnum(view(&input[0],3,&output[0],3));out(32);outnum(output[2]);out(32);'
+            'outnum(read_mutable(&output[0],3));out(32);outnum(output[0]);',
+            encoding="utf-8",
+        )
+        self.compile(source, "--native-c-header", "wchar.h", "--native-cpp-header", header)
+        self.assert_run(self.run_native(), b"-2 99 -1 99 -1 99 3 65 0 128578 3 128578 1 66")
+        invalid = subprocess.run([str(self.program), "nul"], capture_output=True, timeout=5)
+        self.assertEqual(invalid.returncode, 1)
+        self.assertEqual(invalid.stdout, b"")
+        self.assertIn(b"invalid Unicode or embedded NUL in foreign text argument", invalid.stderr)
+
+    def test_cpp_object_bindings_select_const_overloads_and_destroy_owned_objects(self):
+        header = self.directory / "model.hpp"
+        header.write_text(
+            'namespace demo {\n'
+            'inline int32_t alive_count = 0;\n'
+            'class Counter {\n'
+            '    int32_t value_;\n'
+            'public:\n'
+            '    explicit Counter(int32_t value) : value_(value) { ++alive_count; }\n'
+            '    ~Counter() { --alive_count; }\n'
+            '    int32_t score() { return ++value_; }\n'
+            '    int32_t score() const { return value_ + 100; }\n'
+            '    int32_t category() & { return 1; }\n'
+            '    int32_t category() const & { return 2; }\n'
+            '    int32_t category() && { return 3; }\n'
+            '    int32_t category() const && { return 4; }\n'
+            '};\n'
+            'inline int32_t alive() { return alive_count; }\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        source = self.directory / "objects.y"
+        source.write_text(
+            '#include <system.y>\n'
+            'extern cpp ptr create(i32 value) as new demo::Counter;\n'
+            'extern cpp i32 update(ptr self) as method demo::Counter::score;\n'
+            'extern cpp i32 inspect(ptr self) as const_method demo::Counter::score;\n'
+            'extern cpp i32 on_lvalue(ptr self) as method demo::Counter::category &;\n'
+            'extern cpp i32 on_const_lvalue(ptr self) as const_method demo::Counter::category &;\n'
+            'extern cpp i32 on_rvalue(ptr self) as method demo::Counter::category &&;\n'
+            'extern cpp i32 on_const_rvalue(ptr self) as const_method demo::Counter::category &&;\n'
+            'extern cpp void release(ptr self) as delete demo::Counter;\n'
+            'extern cpp i32 alive() as demo::alive;\n'
+            'if(args_count()>0){inspect(0);}'
+            'int instance=create(9);outnum(alive());out(32);outnum(update(instance));out(32);'
+            'outnum(inspect(instance));out(32);outnum(on_lvalue(instance));out(32);'
+            'outnum(on_const_lvalue(instance));out(32);outnum(on_rvalue(instance));out(32);'
+            'outnum(on_const_rvalue(instance));out(32);release(instance);outnum(alive());',
+            encoding="utf-8",
+        )
+        missing = self.cli(source, "--target", "native", "-o", self.program)
+        self.assertEqual(missing.returncode, 1)
+        self.assertIn(b"C++ object bindings require --native-cpp-header", missing.stderr)
+        self.compile(source, "--native-cpp-header", header)
+        self.assert_run(self.run_native(), b"1 10 110 1 2 3 4 0")
+        invalid = subprocess.run([str(self.program), "null"], capture_output=True, timeout=5)
+        self.assertEqual(invalid.returncode, 1)
+        self.assertEqual(invalid.stdout, b"")
+        self.assertIn(b"C++ member receiver is null", invalid.stderr)
+
+    def test_cpp_shared_pointers_preserve_ownership_across_values_and_references(self):
+        (self.directory / "owners.hpp").write_text(
+            "#include <cstdint>\n#include <memory>\n"
+            "namespace demo {\n"
+            "inline int32_t live = 0;\n"
+            "struct Meter {\n"
+            "    int32_t reading;\n"
+            "    explicit Meter(int32_t value) : reading(value) { ++live; }\n"
+            "    ~Meter() { --live; }\n"
+            "};\n"
+            "inline std::shared_ptr<Meter> create(int32_t value) { return std::make_shared<Meter>(value); }\n"
+            "inline std::shared_ptr<Meter> share(std::shared_ptr<Meter> value) { return value; }\n"
+            "inline long owners(const std::shared_ptr<Meter>& value) { return value.use_count(); }\n"
+            "inline void replace(std::shared_ptr<Meter>& value, int32_t reading) { value = create(reading); }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        source = self.directory / "owners.y"
+        declarations = (
+            '#include cpp "owners.hpp"\n'
+            "extern pointer MeterPtr as demo::Meter;\n"
+            "extern pointer MeterOwner as std::shared_ptr<demo::Meter>;\n"
+            "extern cpp shared_ptr_MeterPtr create(i32 reading) as demo::create;\n"
+            "extern cpp shared_ptr_MeterPtr share(shared_ptr_MeterPtr value) as demo::share;\n"
+            "extern cpp long owners(shared_ptr_ref_MeterPtr value) as demo::owners;\n"
+            "extern cpp void replaceOwner(shared_ptr_mut_MeterPtr value,i32 reading) as demo::replace;\n"
+            "extern cpp MeterPtr borrow(MeterOwner value) as const_method std::shared_ptr<demo::Meter>::get;\n"
+            "extern cpp i32 reading(MeterPtr value) as get_field demo::Meter::reading;\n"
+            "extern cpp void drop(MeterOwner value) as delete std::shared_ptr<demo::Meter>;\n"
+            "extern cpp i32 live() as get demo::live;\n"
+        )
+        source.write_text(
+            declarations + "auto first=create(42);auto second=share(first);\n"
+            "outnum(owners(first));out(32);outnum(reading(borrow(second)));out(32);\n"
+            "replaceOwner(first,13);outnum(live());out(32);outnum(reading(borrow(first)));out(32);\n"
+            "drop(first);outnum(live());out(32);outnum(owners(second));out(32);\n"
+            "auto empty=share(0);outnum(owners(empty));out(32);outnum(owners(0));out(32);\n"
+            "drop(empty);drop(second);outnum(live());\n",
+            encoding="utf-8",
+        )
+        intermediate = self.directory / "owners.ir"
+        result = self.cli(source, "--target", "ir", "-o", intermediate)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.compile(intermediate, "--from-ir")
+        self.assert_run(self.run_native(), b"2 42 2 13 1 1 0 0 0")
+
+        source.write_text(declarations + "replaceOwner(0,13);", encoding="utf-8")
+        self.compile(source)
+        rejected = self.run_native()
+        self.assertEqual(rejected.returncode, 1)
+        self.assertIn(b"writable shared pointer argument 1 is null", rejected.stderr)
+
+        source.write_text("extern pointer MeterPtr as Meter;extern c shared_ptr_MeterPtr invalid();",
+                          encoding="utf-8")
+        rejected = self.cli(source, "--check")
+        self.assertEqual(rejected.returncode, 1)
+        self.assertIn(b"std::shared_ptr bindings require C++ linkage", rejected.stderr)
+
+    def test_cpp_object_references_borrow_native_objects_and_select_overloads(self):
+        (self.directory / "object-refs.hpp").write_text(
+            "#include <cstdint>\n#include <memory>\n"
+            "namespace demo {\n"
+            "struct Box {\n"
+            "    int32_t value;\n"
+            "    explicit Box(int32_t value) : value(value) {}\n"
+            "    Box(const Box&) = delete;\n"
+            "    Box *operator&() { return nullptr; }\n"
+            "};\n"
+            "inline int32_t edit(Box& b) { return ++b.value; }\n"
+            "inline int32_t edit(const Box& b) { return b.value + 10; }\n"
+            "inline int32_t edit(Box&& b) { b.value += 2; return b.value; }\n"
+            "inline Box& identity(Box& b) { return b; }\n"
+            "inline const Box& inspect(const Box& b) { return b; }\n"
+            "inline void mix(std::unique_ptr<Box>, Box&) {}\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        source = self.directory / "object-refs.y"
+        declarations = (
+            '#include cpp "object-refs.hpp"\n'
+            "extern pointer BoxHandle as demo::Box;\nextern pointer ViewHandle as const demo::Box;\n"
+            "extern cpp BoxHandle make(i32 initial) as new demo::Box;\n"
+            "extern cpp void destroy(BoxHandle value) as delete demo::Box;\n"
+            "extern cpp i32 edit(object_ref_BoxHandle value) as demo::edit;\n"
+            "extern cpp i32 read(object_constref_ViewHandle value) as demo::edit;\n"
+            "extern cpp i32 moveView(object_rref_BoxHandle value) as demo::edit;\n"
+            "extern cpp object_ref_BoxHandle identity(object_ref_BoxHandle value) as demo::identity;\n"
+            "extern cpp object_constref_ViewHandle inspect(object_constref_BoxHandle value) as demo::inspect;\n"
+            "extern cpp void mix(take_unique_ptr_BoxHandle owner,object_ref_BoxHandle borrow) as demo::mix;\n"
+        )
+        source.write_text(
+            declarations + "auto box=make(2);defer destroy(box);auto alias=identity(box);"
+            "outnum(alias==box);out(32);outnum(edit(alias));out(32);"
+            "outnum(read(inspect(alias)));out(32);outnum(moveView(alias));out(32);outnum(read(box));",
+            encoding="utf-8",
+        )
+        intermediate = self.directory / "object-refs.ir"
+        result = self.cli(source, "--target", "ir", "-o", intermediate)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.compile(intermediate, "--from-ir")
+        self.assert_run(self.run_native(), b"1 3 13 5 15")
+
+        for program, diagnostic in (
+            ("outnum(edit(0));", "C++ object reference argument 1 is null"),
+            ("auto box=make(2);mix(&box,box);", "cannot transfer ownership of a borrowed C++ object"),
+        ):
+            with self.subTest(program=program):
+                source.write_text(declarations + program, encoding="utf-8")
+                self.compile(source)
+                rejected = self.run_native()
+                self.assertEqual(rejected.returncode, 1)
+                self.assertIn(diagnostic.encode(), rejected.stderr)
+
+        source.write_text(declarations + "extern cpp void invalid(object_ref_ViewHandle view);", encoding="utf-8")
+        rejected = self.cli(source, "--check")
+        self.assertEqual(rejected.returncode, 1)
+        self.assertIn(b"a const C++ pointer cannot supply a writable object reference", rejected.stderr)
+
+    def test_cpp_unique_pointer_parameters_consume_and_clear_y_handles(self):
+        (self.directory / "take-pointer.hpp").write_text(
+            '#include <cstdint>\n#include <functional>\n#include <memory>\n#include <utility>\n'
+            'namespace demo {\n'
+            'inline int32_t alive = 0;\n'
+            'struct Item {\n'
+            '    int32_t value;\n'
+            '    explicit Item(int32_t x) : value(x) { ++alive; }\n'
+            '    ~Item() { --alive; }\n'
+            '};\n'
+            'inline std::unique_ptr<Item> stored;\n'
+            'inline std::unique_ptr<Item> make(int32_t value) { return std::make_unique<Item>(value); }\n'
+            'inline int32_t take(std::unique_ptr<Item> value, std::function<int32_t()> inspect) {\n'
+            '    stored = std::move(value); return inspect();\n'
+            '}\n'
+            'inline std::unique_ptr<Item> drain() { return std::move(stored); }\n'
+            'inline int32_t finish(std::unique_ptr<Item> value) { return value ? value->value : -1; }\n'
+            'inline void both(std::unique_ptr<Item>, std::unique_ptr<Item>) {}\n'
+            'inline void overlap(std::unique_ptr<Item>, Item * const &) {}\n'
+            '}\n', encoding="utf-8",
+        )
+        source = self.directory / "take-pointer.y"
+        declarations = (
+            '#include <system.y>\n#include cpp "take-pointer.hpp"\n'
+            'extern pointer Handle as demo::Item;\n'
+            'extern callback Inspect() returns i32;\n'
+            'extern cpp unique_ptr_Handle make(i32 value) as demo::make;\n'
+            'extern cpp unique_ptr_Handle drain() as demo::drain;\n'
+            'extern cpp i32 alive() as get demo::alive;\n'
+            'extern cpp i32 take(take_unique_ptr_Handle value,std_function_Inspect check) as demo::take;\n'
+            'extern cpp i32 finish(take_unique_ptr_Handle value) as demo::finish;\n'
+            'extern cpp void both(take_unique_ptr_Handle first,take_unique_ptr_Handle second) as demo::both;\n'
+            'extern cpp void overlap(take_unique_ptr_Handle first,constref_Handle second) as demo::overlap;\n'
+        )
+        source.write_text(
+            declarations + 'int handle=make(62);int observed(){return handle==0;}\n'
+            'if(args_count()==1){int duplicate=handle;both(&handle,&duplicate);}\n'
+            'if(args_count()==2){overlap(&handle,handle);}\n'
+            'outnum(take(&handle,&observed));out(32);outnum(handle);out(32);outnum(alive());out(32);'
+            'handle=drain();outnum(finish(&handle));out(32);outnum(handle);out(32);outnum(alive());out(32);'
+            'outnum(finish(&handle));\n', encoding="utf-8",
+        )
+        intermediate = self.directory / "take-pointer.ir"
+        exported = self.cli(source, "--target", "ir", "-o", intermediate)
+        self.assertEqual(exported.returncode, 0, exported.stderr)
+        self.assertIn("take_unique_ptr[pointer[demo::Item]]", intermediate.read_text(encoding="utf-8"))
+        self.compile(intermediate, "--from-ir")
+        self.assert_run(self.run_native(), b"1 0 1 62 0 0 -1")
+        for count, diagnostic in ((1, b"cannot transfer the same native pointer twice"),
+                                  (2, b"foreign ownership slot overlaps a reference or buffer")):
+            result = subprocess.run([str(self.program), *(["invalid"] * count)], capture_output=True, timeout=5)
+            self.assertEqual((result.returncode, result.stdout), (1, b""))
+            self.assertIn(diagnostic, result.stderr)
+
+        source.write_text(declarations + 'extern c void wrong(take_unique_ptr_Handle value);', encoding="utf-8")
+        invalid = self.cli(source, "--check")
+        self.assertEqual(invalid.returncode, 1, invalid.stderr)
+        self.assertIn(b"owning pointer parameters require C++ linkage", invalid.stderr)
+
+    def test_cpp_unique_pointer_factory_transfers_object_lifetime_to_y(self):
+        (self.directory / "factory.hpp").write_text(
+            "#include <cstdint>\n#include <memory>\n"
+            "namespace demo {\n"
+            "inline int32_t live = 0;\n"
+            "class Meter {\n"
+            "    double value;\n"
+            "public:\n"
+            "    explicit Meter(double reading) : value(reading) { ++live; }\n"
+            "    ~Meter() { --live; }\n"
+            "    double read() const { return value; }\n"
+            "};\n"
+            "inline std::unique_ptr<Meter> make(double value) {\n"
+            "    if (value < 0) return {};\n"
+            "    return std::make_unique<Meter>(value);\n"
+            "}\n"
+            "inline std::unique_ptr<const Meter> saved() { return std::make_unique<Meter>(4.5); }\n"
+            "inline int32_t alive() { return live; }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        source = self.directory / "factory.y"
+        source.write_text(
+            '#include cpp "factory.hpp"\n'
+            "extern pointer MeterPtr as demo::Meter;\n"
+            "extern pointer MeterView as const demo::Meter;\n"
+            "extern cpp unique_ptr_MeterPtr make(real value) as demo::make;\n"
+            "extern cpp unique_ptr_MeterView saved() as demo::saved;\n"
+            "extern cpp real read(MeterView value) as const_method demo::Meter::read;\n"
+            "extern cpp void release(MeterPtr value) as delete demo::Meter;\n"
+            "extern cpp void release_view(MeterView value) as delete demo::Meter;\n"
+            "extern cpp i32 alive() as demo::alive;\n"
+            "void check(){auto meter=make(2.25);defer release(meter);"
+            "auto view=saved();defer release_view(view);"
+            "outnum(alive());out(32);outnum(read(meter));out(32);outnum(read(view));out(32);}\n"
+            "auto empty=make(-1);outnum(empty);out(32);release(empty);check();outnum(alive());\n",
+            encoding="utf-8",
+        )
+        intermediate = self.directory / "factory.ir"
+        exported = self.cli(source, "--target", "ir", "-o", intermediate)
+        self.assertEqual(exported.returncode, 0, exported.stderr)
+        self.assertIn("unique_ptr[pointer[demo::Meter]]", intermediate.read_text(encoding="utf-8"))
+        self.compile(intermediate, "--from-ir")
+        self.assert_run(self.run_native(), b"0 2 2.25 4.5 0")
+
+
+    def test_foreign_variables_read_and_write_c_and_cpp_values(self):
+        (self.directory / "variables.h").write_text(
+            "#include <stdint.h>\n"
+            "static int32_t count = 5;\n"
+            "static const int32_t limit = 40;\n"
+            "#define BATCH_SIZE ((long)12)\n"
+            "enum { ACTIVE = 13 };\n"
+            "static void * const empty = 0;\n",
+            encoding="utf-8",
+        )
+        (self.directory / "variables.hpp").write_text(
+            "namespace data {\n"
+            "struct Sample { double weight; };\n"
+            "inline Sample current{1.25};\n"
+            "struct Limits { inline static const double score = 7.5; };\n"
+            "enum class Status : uint8_t { ready = 9 };\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        source = self.directory / "variables.y"
+        source.write_text(
+            '#include c "variables.h"\n#include cpp "variables.hpp"\n'
+            "extern c i32 get_count() as get count;\n"
+            "extern c void set_count(i32 value) as set count;\n"
+            "extern c i32 get_limit() as get limit;\n"
+            "extern c ptr get_empty() as get empty;\n"
+            "extern c long batch_size() as get BATCH_SIZE;extern c i32 active() as get ACTIVE;\n"
+            "extern record value Sample(real weight) as data::Sample;\n"
+            "extern scalar Status(u8) as data::Status;\n"
+            "extern cpp Sample get_sample() as get data::current;\n"
+            "extern cpp void set_sample(Sample value) as set data::current;\n"
+            "extern cpp real get_score() as get data::Limits::score;\n"
+            "extern cpp Status ready() as get data::Status::ready;\n"
+            "outnum(get_count());out(32);set_count(get_count()+get_limit());outnum(get_count());out(32);\n"
+            "outnum(get_empty());out(32);outnum(get_sample().weight);out(32);\n"
+            "auto sample=get_sample();sample.weight+=get_score();set_sample(sample);outnum(get_sample().weight);\n"
+            "out(32);outnum(batch_size());out(32);outnum(active());out(32);outnum(ready());\n",
+            encoding="utf-8",
+        )
+        intermediate = self.directory / "variables.ir"
+        exported = self.cli(source, "--target", "ir", "-o", intermediate)
+        self.assertEqual(exported.returncode, 0, exported.stderr)
+        self.compile(intermediate, "--from-ir")
+        self.assert_run(self.run_native(), b"5 45 0 1.25 8.75 12 13 9")
+        for binding, name in (
+            ('#include c "variables.h"\nextern c void update(i32 value) as set limit;update(0);', "limit"),
+            ('#include cpp "variables.hpp"\nextern cpp i32 probe() as get data::Limits::score;outnum(probe());',
+             "data::Limits::score"),
+        ):
+            with self.subTest(name=name):
+                source.write_text(binding, encoding="utf-8")
+                result = self.cli(source, "--check-native")
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(f"Y foreign variable type or const qualification mismatch for {name}".encode(),
+                              result.stderr)
+
+
+    def test_platform_integer_bindings_select_exact_types_and_check_target_width(self):
+        (self.directory / "platform-integers.h").write_text(
+            "#include <limits.h>\n#include <stddef.h>\n#include <stdint.h>\n"
+            "static inline long echo_long(long value) { return value; }\n"
+            "static inline unsigned long max_ulong(void) { return ULONG_MAX; }\n"
+            "static inline unsigned long echo_ulong(unsigned long value) { return value; }\n"
+            "static inline size_t next_size(size_t value) { return value + 1; }\n"
+            "static inline ptrdiff_t echo_offset(ptrdiff_t value) { return value; }\n"
+            "static inline intptr_t echo_signed(intptr_t value) { return value; }\n"
+            "static inline uintptr_t echo_unsigned(uintptr_t value) { return value; }\n",
+            encoding="utf-8",
+        )
+        (self.directory / "platform-integers.hpp").write_text(
+            "#include <climits>\n#include <optional>\n"
+            "inline std::optional<unsigned long> largest(bool enabled) {\n"
+            "    return enabled ? std::optional<unsigned long>(ULONG_MAX) : std::nullopt;\n}\n"
+            "inline unsigned long read_unsigned(const std::optional<unsigned long> &v) { return v.value_or(0); }\n",
+            encoding="utf-8",
+        )
+        source = self.directory / "platform-integers.y"
+        source.write_text(
+            '#include <system.y>\n#include c "platform-integers.h"\n#include cpp "platform-integers.hpp"\n'
+            "extern optional MaybeLong(ulong);\n"
+            "extern c long echo_long(long value);extern c ulong max_ulong();\n"
+            "extern c ulong echo_ulong(ulong value);extern c size_t next_size(size_t value);\n"
+            "extern c ptrdiff_t echo_offset(ptrdiff_t value);extern c intptr_t echo_signed(intptr_t value);\n"
+            "extern c uintptr_t echo_unsigned(uintptr_t value);\n"
+            "extern cpp MaybeLong largest(bool flag);extern cpp ulong read_unsigned(constref_MaybeLong value);\n"
+            "if(args_count()==1){outnum(echo_long(2147483648));}\n"
+            "else if(args_count()==2){outnum(echo_ulong(-1));}\n"
+            "else{\n"
+            "    outnum(echo_long(-17));out(32);outnum(echo_ulong(max_ulong()));out(32);\n"
+            "    outnum(next_size(-1));out(32);outnum(echo_offset(-4294967296));out(32);\n"
+            "    outnum(echo_signed(-9223372036854775808));out(32);outnum(echo_unsigned(-1));out(32);\n"
+            "    outnum(read_unsigned(largest(1)));\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        intermediate = self.directory / "platform-integers.ir"
+        checked = self.cli(source, "--target", "ir", "-o", intermediate)
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        self.compile(intermediate, "--from-ir")
+        largest = b"4294967295" if self.target == WINDOWS else b"-1"
+        self.assert_run(self.run_native(), b"-17 " + largest + b" 0 -4294967296 -9223372036854775808 -1 " + largest)
+        cases = ((["signed"], b"2147483648", b"out of range for long"),
+                 (["unsigned", "negative"], b"-1", b"out of range for ulong"))
+        for options, output, message in cases:
+            result = subprocess.run([str(self.program), *options], capture_output=True, timeout=5)
+            if self.target == WINDOWS:
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(message, result.stderr)
+            else:
+                self.assert_run(result, output)
+
+
+    def test_cpp_operators_select_free_and_qualified_member_overloads(self):
+        (self.directory / "operators.hpp").write_text(
+            "#include <cstdint>\nnamespace demo {\n"
+            "struct Reading { int32_t value; };\n"
+            "inline Reading operator+(Reading a, Reading b) { return {a.value + b.value}; }\n"
+            "inline Reading operator+(Reading a, int32_t b) { return {a.value * b}; }\n"
+            "struct Bag {\n"
+            "    int32_t values[2] = {3, 8};\n"
+            "    int32_t& operator[](int32_t index) { return values[index]; }\n"
+            "    const int32_t& operator[](int32_t index) const { return values[1-index]; }\n"
+            "    int32_t operator()(int32_t x) const { return x + values[0]; }\n"
+            "    int32_t operator&(int32_t x) & { return x + values[1]; }\n"
+            "    bool operator&&(int32_t x) const { return x == values[1]; }\n"
+            "    bool operator<(int32_t x) const { return values[0] < x; }\n"
+            "};\n}\n",
+            encoding="utf-8",
+        )
+        source = self.directory / "operators.y"
+        source.write_text(
+            '#include cpp "operators.hpp"\n'
+            "extern record value Reading(i32 value) as demo::Reading;\n"
+            "extern pointer Bag as demo::Bag;\n"
+            "extern cpp Bag make() as new demo::Bag;\n"
+            "extern cpp void dispose(Bag bag) as delete demo::Bag;\n"
+            "extern cpp Reading add(Reading a,Reading b) as demo::operator +;\n"
+            "extern cpp Reading multiply_by(Reading a,i32 b) as demo::operator+;\n"
+            "extern cpp ref_i32 first(Bag bag,i32 index) as method demo::Bag::operator[];\n"
+            "extern cpp constref_i32 reverse(Bag bag,i32 index) as const_method demo::Bag::operator[];\n"
+            "extern cpp i32 call(Bag bag,i32 value) as const_method demo::Bag::operator();\n"
+            "extern cpp i32 bit_and(Bag bag,i32 value) as method demo::Bag::operator& &;\n"
+            "extern cpp bool logical(Bag bag,i32 value) as const_method demo::Bag::operator&&;\n"
+            "extern cpp bool less(Bag bag,i32 value) as const_method demo::Bag::operator<;\n"
+            "Reading a;Reading b;a.value=7;b.value=9;\n"
+            "outnum(add(a,b).value);out(32);outnum(multiply_by(a,3).value);out(32);\n"
+            "auto bag=make();outnum(first(bag,0));out(32);outnum(reverse(bag,0));out(32);\n"
+            "outnum(call(bag,7));out(32);outnum(bit_and(bag,2));out(32);\n"
+            "auto yes=logical(bag,8);outnum(yes);out(32);outnum(!less(bag,4));dispose(bag);\n",
+            encoding="utf-8",
+        )
+        intermediate = self.directory / "operators.ir"
+        exported = self.cli(source, "--target", "ir", "-o", intermediate)
+        self.assertEqual(exported.returncode, 0, exported.stderr)
+        instructions = intermediate.read_text(encoding="utf-8")
+        self.assertIn("FCALL cpp.method.lvalue demo::Bag::operator& ", instructions)
+        self.assertIn("FCALL cpp.const_method demo::Bag::operator&& ", instructions)
+        self.compile(intermediate, "--from-ir")
+        self.assert_run(self.run_native(), b"16 21 3 8 10 10 1 0")
+
+    def test_cpp_adapter_returns_unicode_and_metadata_from_background_callback(self):
+        self.compile(ROOT / "examples" / "native_cpp_adapter.y", "--strict-includes",
+                     "--native-source", ROOT / "examples" / "native_cpp_adapter.cpp")
+        self.assert_run(self.run_native(), "Y 和 C++ 🙂\n15 1\n".encode("utf-8"))
+
+    def test_foreign_scalar_buffers_convert_elements_and_preserve_exact_aliases(self):
+        (self.directory / "buffers.h").write_text(
+            '#include <stddef.h>\n#include <stdint.h>\n'
+            'static int32_t transform(const uint8_t *source, size_t size, uint8_t *dest, size_t capacity) {\n'
+            '    if (size != capacity) return -1;\n'
+            '    for (size_t i = 0; i < size; ++i) dest[i] = source[i] + 1;\n'
+            '    return source == dest;\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        (self.directory / "buffers.hpp").write_text(
+            '#include <cstddef>\nnamespace demo {\n'
+            'inline float accumulate(float *values, std::size_t count) {\n'
+            '    for (std::size_t i = 1; i < count; ++i) values[i] += values[i-1];\n'
+            '    return count ? values[count-1] : 0.0f;\n'
+            '}\n}\n',
+            encoding="utf-8",
+        )
+        source = self.directory / "buffers.y"
+        source.write_text(
+            '#include <system.y>\n#include c "buffers.h"\n#include cpp "buffers.hpp"\n'
+            'extern c i32 transform(span_in_u8 input,span_out_u8 output);\n'
+            'extern cpp f32 accumulate(span_inout_f32 values) as demo::accumulate;\n'
+            'int input[4];input[0]=2;input[1]=127;input[2]=254;'
+            'int output[3];output[0]=999;int fractions[3];'
+            'fractions[0]=f32bits(0.25);fractions[1]=f32bits(1.5);fractions[2]=f32bits(2.0);'
+            'if(args_count()==1){input[1]=256;transform(&input[0],3,&output[0],3);}'
+            'if(args_count()==2){transform(&input[0],3,&input[1],3);}'
+            'if(args_count()==3){transform(99999,2,&output[0],2);}'
+            'outnum(transform(&input[0],3,&output[0],3));out(32);outnum(output[1]);out(32);'
+            'outnum(transform(&input[0],3,&input[0],3));out(32);outnum(input[2]);out(32);'
+            'outnum(accumulate(&fractions[0],3)==f32bits(3.75));out(32);'
+            'outnum(fractions[1]==f32bits(1.75));out(32);'
+            'outnum(accumulate(100000,0)==f32bits(0.0));',
+            encoding="utf-8",
+        )
+        self.compile(source, "--strict-includes")
+        self.assert_run(self.run_native(), b"0 128 1 255 1 1 1")
+        for count, diagnostic in enumerate((
+            b"foreign buffer argument 1 out of range for u8",
+            b"overlapping foreign buffers must share type, address and length",
+            b"foreign span_in_u8 argument at slot 1 is outside Y memory",
+        ), 1):
+            with self.subTest(count=count):
+                result = subprocess.run([str(self.program), *("x",) * count], capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, b"")
+                self.assertIn(diagnostic, result.stderr)
+
+    def test_typed_foreign_spans_use_two_slots_and_check_before_entering_c(self):
+        unit = self.directory / "cells.c"
+        unit.write_text(
+            '#include <stddef.h>\n#include <stdint.h>\n'
+            'int64_t update(const int64_t *source, size_t count, int64_t *dest, size_t capacity) {\n'
+            '    if (!count || !capacity) return -1;\n'
+            '    dest[0] = source[count - 1];\n'
+            '    return 0;\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        source = self.directory / "cells.y"
+        source.write_text(
+            '#include <system.y>\n'
+            'extern c i64 update(cells_in input,cells_out output);\n'
+            'int input[2];input[1]=42;int output[1];'
+            'if(args_count()==0){outnum(update(&input[0],2,&output[0],1));outnum(output[0]);}'
+            'else{update(99999,2,&output[0],1);}',
+            encoding="utf-8",
+        )
+        self.compile(source, "--native-source", unit)
+        self.assert_run(self.run_native(), b"042")
+        invalid = subprocess.run([str(self.program), "invalid-span"], capture_output=True, timeout=5)
+        self.assertEqual(invalid.returncode, 1)
+        self.assertEqual(invalid.stdout, b"")
+        self.assertIn(b"foreign cells_in argument at slot 1 is outside Y memory", invalid.stderr)
 
     def test_tcp_send_all_rejects_invalid_span_before_sending_a_prefix(self):
         source = self.directory / "tcp-send-span.y"
@@ -4849,6 +11639,100 @@ class NativeTests(unittest.TestCase):
         self.compile(source, "-O0")
         self.assert_run(self.run_native(), data)
 
+    def test_json_text_and_buffer_boundaries_match_vm(self):
+        from tests.test_data_formats import JSON_BUFFER_CONTRACT, JSON_BUFFER_EXPECTED
+
+        source = self.directory / "json-bounds.y"
+        source.write_text(JSON_BUFFER_CONTRACT, encoding="utf-8")
+        self.compile(source, "-O0")
+        for result in (self.cli(source), self.run_native()):
+            self.assertEqual((result.returncode, result.stderr), (0, b""), result.stderr)
+            lines = result.stdout.decode("utf-8").splitlines()
+            self.assertEqual(lines[:-1], JSON_BUFFER_EXPECTED)
+            self.assertEqual(json.loads(lines[-1]), {"中🍐": "源\0\"\n", "": ""})
+
+    def test_json_document_serialization_matches_vm_and_python(self):
+        from tests.test_json_document import assert_serialized_document, serialization_contract
+
+        program, original, destination = serialization_contract(self.directory)
+        source = self.directory / "json-encode.y"
+        source.write_text(program, encoding="utf-8")
+        self.compile(source)
+        for run in (lambda: self.cli(source), self.run_native):
+            destination.write_text('{"old": true}', encoding="utf-8")
+            actual = run()
+            self.assertEqual((actual.returncode, actual.stderr), (0, b""), actual.stderr)
+            assert_serialized_document(self, actual.stdout.decode("utf-8"), original, destination)
+
+    def test_json_document_queries_match_vm_including_duplicate_keys(self):
+        from tests.test_json_document import document_contract
+
+        program, expected = document_contract(self.directory)
+        source = self.directory / "json-document.y"
+        source.write_text(program, encoding="utf-8")
+        self.compile(source)
+        self.assert_run(self.cli(source), expected.encode("utf-8"))
+        self.assert_run(self.run_native(), expected.encode("utf-8"))
+
+    def test_json_file_bom_and_diagnostics_match_vm(self):
+        from tests.test_json_document import json_file_bom_contract
+
+        program, expected = json_file_bom_contract(self.directory)
+        source = self.directory / "json-bom.y"
+        source.write_text(program, encoding="utf-8")
+        self.compile(source)
+        self.assert_run(self.cli(source), expected.encode("utf-8"))
+        self.assert_run(self.run_native(), expected.encode("utf-8"))
+
+    def test_json_scalar_encoding_matches_vm_and_python(self):
+        from tests.test_json_document import assert_scalar_encodings, scalar_serialization_contract
+
+        program, destinations, bits, text = scalar_serialization_contract(self.directory)
+        source = self.directory / "json-scalars.y"
+        source.write_text(program, encoding="utf-8")
+        self.compile(source)
+        for run in (lambda: self.cli(source), self.run_native):
+            for key, path in destinations.items():
+                if key != "PROTECTED":
+                    path.write_bytes(b"old")
+            destinations["PROTECTED"].write_bytes(b'"keep"')
+            result = run()
+            self.assertEqual((result.returncode, result.stderr), (0, b""), result.stderr)
+            assert_scalar_encodings(self, result.stdout.decode("utf-8"), destinations, bits, text)
+
+    def test_json_array_encoding_and_failed_file_commit_match_vm(self):
+        from tests.test_json_document import array_serialization_contract, assert_array_encodings
+
+        program, destinations = array_serialization_contract(self.directory)
+        source = self.directory / "json-arrays.y"
+        source.write_text(program, encoding="utf-8")
+        self.compile(source)
+        for run in (lambda: self.cli(source), self.run_native):
+            for key, path in destinations.items():
+                if key != "PROTECTED":
+                    path.write_bytes(b"old")
+            destinations["PROTECTED"].write_bytes(b'{"keep":true}')
+            result = run()
+            self.assertEqual((result.returncode, result.stderr), (0, b""), result.stderr)
+            assert_array_encodings(self, result.stdout.decode("utf-8"), destinations)
+
+    def test_typed_json_api_matches_vm_from_saved_ir(self):
+        from tests.test_data_formats import TYPED_JSON_EXPECTED, TYPED_JSON_VALUE, typed_json_contract
+
+        program, destination = typed_json_contract(self.directory)
+        source = self.directory / "std-json.y"
+        source.write_text(program, encoding="utf-8")
+        intermediate = self.directory / "std-json.ir"
+        compiled = self.cli(source, "--target", "ir", "-o", intermediate)
+        self.assertEqual(compiled.returncode, 0, compiled.stderr.decode("utf-8", errors="replace"))
+        self.compile(intermediate, "--from-ir")
+        expected = ("\n".join(TYPED_JSON_EXPECTED) + "\n").encode()
+        for run in (lambda: self.cli(intermediate, "--from-ir"), self.run_native):
+            destination.write_text('{"old": true}', encoding="utf-8")
+            self.assert_run(run(), expected)
+            self.assertEqual(json.loads(destination.read_text(encoding="utf-8")), TYPED_JSON_VALUE)
+            self.assertEqual(list(self.directory.glob(".yc-tmp-*")), [])
+
     def test_json_writer_preserves_state_after_rejected_values_and_reserves_closing_space(self):
         operations = (
             "begin_object()", "key(special,2)", "copy_to(output,1024)", "end_object()",
@@ -4886,6 +11770,110 @@ class NativeTests(unittest.TestCase):
                             "items": ["雪🙂\x00\\", True, False, -(1 << 63)]})
             self.assertEqual(capacity, "-1 -2 0 -2 0 -277 1023")
             self.assertEqual(json.loads(array_text), ["A" * 1019])
+
+    def test_json_real_and_boolean_values_preserve_type_and_writer_state(self):
+        source = self.directory / "json-real.y"
+        source.write_text(
+            '#include <json.y>\n#include <json_writer.y>\n#include <stdio.y>\n'
+            'JsonWriter writer;writer.init();writer.begin_array();'
+            'outnum(writer.write_real(real_from_bits(0x7ff8000000000000)));out(32);'
+            'outnum(writer.write_real(0.25,0));out(32);'
+            'writer.write_real(1.25);writer.write_real(-0.0);'
+            'real largest=real_from_bits(0x7fefffffffffffff);writer.write_real(largest);'
+            'writer.write_boolean(true);writer.write_boolean(false);writer.end_array();'
+            'int text[100];int size=writer.copy_to(text,len(text));print_str(text,size);out(10);'
+            'JsonReader reader;reader.init(text,size);reader.next();reader.next();'
+            'bool flag=false;real value=9.5;'
+            'outnum(reader.read_boolean(&flag));out(32);outnum(flag);out(32);'
+            'outnum(reader.read_real(&value));out(32);outnum(value);out(32);'
+            'reader.next();reader.read_real(&value);outnum(real_bits(value)==0x8000000000000000);out(32);'
+            'reader.next();reader.read_real(&value);outnum(real_bits(value)==real_bits(largest));out(32);'
+            'reader.next();outnum(reader.read_boolean(&flag));out(32);outnum(flag);out(32);'
+            'reader.next();outnum(reader.read_boolean(&flag));out(32);outnum(flag);out(32);'
+            'reader.init("1e999",5);reader.next();value=7.5;'
+            'outnum(reader.read_real(&value));out(32);outnum(value);',
+            encoding="utf-8",
+        )
+        expected = b"-1 -1 [1.25,-0,1.7976931348623157e+308,true,false]\n0 0 1 1.25 1 1 1 1 1 0 0 7.5"
+        self.assert_run(self.cli(source, "-o", self.directory / "json-real.ir"), expected)
+        self.compile(source)
+        self.assert_run(self.run_native(), expected)
+
+    def test_json_writer_commits_large_utf8_documents_and_aborts_staging(self):
+        target = self.directory / "结果.json"
+        source = self.directory / "json-write-file.y"
+        source.write_text(
+            '#include <json_writer.y>\n'
+            'JsonWriter writer;File old;int path[16]="结果.json";int label[16]="雪🙂";\n'
+            'outnum(writer.open_file(path,7));out(32);writer.begin_array();\n'
+            'for(int i=0;i<700;i++){writer.write_i64(i);}\n'
+            'outnum(writer.commit());out(32);old.open(path,7,FILE_READ);outnum(old.read_char());out(32);old.close();\n'
+            'outnum(writer.abort());out(32);old.open(path,7,FILE_READ);outnum(old.read_char());out(32);old.close();\n'
+            'outnum(writer.open_file(path,7));out(32);writer.begin_array();writer.write_string(label,2);\n'
+            'for(int i=0;i<700;i++){writer.write_i64(i);}\n'
+            'outnum(writer.write_boolean(2));out(32);outnum(writer.end_array());out(32);\n'
+            'outnum(writer.commit());out(32);\n'
+            'writer.write_null();int text[6];outnum(writer.copy_to(text,6));\n',
+            encoding="utf-8",
+        )
+        self.compile(source)
+        for run in (lambda: self.cli(source), self.run_native):
+            target.write_bytes(b"old")
+            self.assert_run(run(), b"0 -1 111 0 111 0 -1 0 0 4")
+            with target.open(encoding="utf-8") as output:
+                self.assertEqual(json.load(output), ["雪🙂", *range(700)])
+            self.assertEqual(list(self.directory.glob(".yc-tmp-*")), [])
+
+    def test_json_reader_streams_utf8_files_and_preserves_input_errors(self):
+        (self.directory / "数据.json").write_text(
+            "[" + " " * 1020 + '"𝄞 café",' + ",".join(map(str, range(1600))) + "]\n", encoding="utf-8",
+        )
+        (self.directory / "invalid.json").write_bytes(b'[1,"caf\xc3"]')
+        (self.directory / "overflow.json").write_text("9" * 4097, encoding="ascii")
+        source = self.directory / "json-stream.y"
+        source.write_text(
+            '#include <json.y>\n'
+            'JsonReader reader;int path[32]="数据.json";\n'
+            'outnum(reader.open_file(path,7));out(32);outnum(reader.next());out(32);\n'
+            'outnum(reader.open_file(path,7));out(32);\n'
+            'int text[16];int event=reader.next();int size=reader.copy_text(text,16);\n'
+            'outnum(event);out(32);outnum(size);out(32);outnum(text[0]);out(32);outnum(text[5]);out(32);\n'
+            'int count=0;int total=0;int value[1];\n'
+            'for(event=reader.next();event==JSON_NUMBER;event=reader.next()){\n'
+            '    reader.read_i64(value);total+=value[0];count++;\n'
+            '}\n'
+            'outnum(count);out(32);outnum(total);out(32);outnum(event);out(32);outnum(reader.next());out(32);\n'
+            'outnum(reader.close());out(32);\n'
+            'int invalid[32]="invalid.json";reader.open_file(invalid,12);reader.next();reader.next();\n'
+            'outnum(reader.next());out(32);outnum(reader.error_index());out(32);outnum(reader.input_error());out(32);\n'
+            'reader.close();int overflow[32]="overflow.json";reader.open_file(overflow,13);\n'
+            'outnum(reader.next());out(32);outnum(reader.error_index());out(32);outnum(reader.input_error());out(32);\n'
+            'reader.close();int memory[8]="true";reader.init(memory,4);outnum(reader.next());\n',
+            encoding="utf-8",
+        )
+        expected = b"0 3 -1 6 6 119070 233 1600 1279200 4 0 0 -1 7 -2 -1 4096 0 8"
+        self.assert_run(self.cli(source), expected)
+        self.compile(source)
+        self.assert_run(self.run_native(), expected)
+
+    def test_json_reader_matches_keys_and_skips_nested_values_with_validation(self):
+        source = self.directory / "json-skip.y"
+        source.write_text(
+            '#include <json.y>\n'
+            'JsonReader reader;auto document="{\\\"ignore\\\":[1,{\\\"x\\\":true}],\\\"count\\\":25}";\n'
+            'reader.init(document,len(document)-1);reader.next();reader.next();\n'
+            'outnum(reader.text_equals("ignore",6));out(32);outnum(reader.text_equals("ignore",7));out(32);\n'
+            'outnum(reader.skip_value());out(32);reader.next();outnum(reader.text_equals("count",5));out(32);\n'
+            'reader.next();int value[1];reader.read_i64(value);outnum(value[0]);out(32);\n'
+            'outnum(reader.skip_value());out(32);outnum(reader.next());out(32);outnum(reader.next());out(32);\n'
+            'auto invalid="{\\\"ignore\\\":[1,]}";reader.init(invalid,len(invalid)-1);reader.next();reader.next();\n'
+            'outnum(reader.skip_value());out(32);outnum(reader.error_index());\n',
+            encoding="utf-8",
+        )
+        expected = b"1 0 4 1 25 7 2 0 -1 13"
+        self.assert_run(self.cli(source), expected)
+        self.compile(source)
+        self.assert_run(self.run_native(), expected)
 
     def test_json_reader_validates_structure_numbers_and_unicode_escapes(self):
         source = self.directory / "json-events.y"
@@ -4945,6 +11933,96 @@ class NativeTests(unittest.TestCase):
                     status, position, sticky = map(int, execution.stdout.splitlines()[-1].split())
                     self.assertEqual((status, sticky), (-1, -1))
                     self.assertTrue(0 <= position <= len(invalid), (invalid, position))
+
+    def test_owned_text_index_survives_growth_cleanup_and_parallel_workers(self):
+        source = self.directory / "owned text across workers.y"
+        source.write_text(r"""
+            #include <thread.y>
+
+            result::Result<int> count_texts(int number) {
+                using auto words=collections::TextList();
+                text sample[4]=["梨","甲🍐","甲\0乙","𐍈梨🍐山"];
+                for(int index=0;index<number;index++) { words.append(sample[index%4])?; }
+                using auto saved=words.get(2)?;
+                int total=0;
+                for(int index=0;index<number;index++) {
+                    using auto item=words.get((index*7919)%number)?;
+                    total+=len(item.view());
+                }
+                words.clear();
+                if(saved.view()!="甲\0乙") { return result::err<int>(-9); }
+                words.append("桃")?;
+                using auto restarted=words.get(0)?;
+                return result::ok(total+len(restarted.view()));
+            }
+
+            int worker(int number) {
+                auto outcome=count_texts(number);
+                if(outcome.is_ok()) { return outcome.value(); }
+                return -1;
+            }
+
+            int main() {
+                Thread first;first.init();
+                Thread second;second.init();
+                if(first.start(&worker,512)!=0 || second.start(&worker,1024)!=0) { return 1; }
+                int local=worker(2048);
+                int a[1];int b[1];
+                if(first.join(a)!=0 || second.join(b)!=0) { return 2; }
+                println(a[0]);println(b[0]);println(local);
+                return 0;
+            }
+            """, encoding="utf-8")
+        self.compile(source)
+        self.assert_run(self.run_native(), b"1281\n2561\n5121\n")
+
+    def test_dynamic_text_builders_preserve_owned_snapshots_on_native_targets(self):
+        from tests.test_text_boundaries import DYNAMIC_BUILDER_CONTRACT, DYNAMIC_BUILDER_OUTPUT
+
+        source = self.directory / "dynamic-text-builder.y"
+        source.write_text(DYNAMIC_BUILDER_CONTRACT, encoding="utf-8")
+        intermediate = self.directory / "dynamic-text-builder.ir"
+        result = self.cli(source, "--target", "ir", "-o", intermediate)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", errors="replace"))
+        self.compile(intermediate, "--from-ir")
+        expected = DYNAMIC_BUILDER_OUTPUT.encode("utf-8")
+        self.assert_run(self.cli(intermediate, "--from-ir"), expected)
+        self.assert_run(self.run_native(), expected)
+
+    def test_unicode_case_conversions_match_python_from_saved_ir(self):
+        from tests.test_unicode_case import UNICODE_FILTER, inputs_and_expected
+
+        source = self.directory / "unicode-case.y"
+        source.write_text(UNICODE_FILTER, encoding="utf-8")
+        intermediate = self.directory / "unicode-case.ir"
+        generated = self.cli(source, "--target", "ir", "-o", intermediate)
+        self.assertEqual(generated.returncode, 0, generated.stderr.decode("utf-8", errors="replace"))
+        self.compile(intermediate, "--from-ir")
+        inputs, expected = (value.encode("utf-8") for value in inputs_and_expected())
+        self.assert_run(self.cli(intermediate, "--from-ir", stdin=inputs), expected)
+        self.assert_run(self.run_native(stdin=inputs), expected)
+
+    def test_unicode_normalization_matches_all_four_python_forms_from_saved_ir(self):
+        from tests.test_unicode_normalization import NORMALIZATION_FILTER, inputs_and_expected
+
+        source = self.directory / "unicode-normalization.y"
+        source.write_text(NORMALIZATION_FILTER, encoding="utf-8")
+        intermediate = self.directory / "unicode-normalization.ir"
+        generated = self.cli(source, "--target", "ir", "-o", intermediate)
+        self.assertEqual(generated.returncode, 0, generated.stderr)
+        self.compile(intermediate, "--from-ir")
+        inputs, expected = (value.encode("utf-8") for value in inputs_and_expected())
+        self.assert_run(self.run_native(stdin=inputs), expected)
+
+    def test_text_builder_bounds_and_overlap_match_vm(self):
+        from tests.test_text_boundaries import TEXT_BUILDER_CONTRACT, TEXT_BUILDER_OUTPUT
+
+        source = self.directory / "text-builder-bounds.y"
+        source.write_text(TEXT_BUILDER_CONTRACT, encoding="utf-8")
+        expected = TEXT_BUILDER_OUTPUT.encode("utf-8")
+        self.assert_run(self.cli(source), expected)
+        self.compile(source, "-O0")
+        self.assert_run(self.run_native(), expected)
 
     def test_string_builder_keeps_text_on_short_append_and_formats_i64_min(self):
         source = self.directory / "builder.y"
@@ -5006,25 +12084,25 @@ class NativeTests(unittest.TestCase):
         assignments = "".join(f"data[{index}]={point};" for index, point in enumerate(scalars))
         rejects = "".join(
             "".join(f"bad[{index}]={byte};" for index, byte in enumerate(sequence))
-            + f"outnum(utf8_decode(bad,{len(sequence)},guard,8));outnum(guard[0]);out(32);"
+            + f"outnum(utf8_decode(bad,{len(sequence)},sentinel,8));outnum(sentinel[0]);out(32);"
             for sequence in malformed
         )
         source = self.directory / "utf8.y"
         source.write_text(
             '#include <utf8.y>\n'
-            'int data[128];int bad[8];int guard[8];guard[0]=77;int length;int i;'
+            'int data[128];int bad[8];int sentinel[8];sentinel[0]=77;int length;int i;'
             + assignments
             + f'outnum(utf8_encoded_size(data,{len(scalars)}));out(32);'
-              f'outnum(utf8_encode(data,{len(scalars)},guard,1));outnum(guard[0]);out(32);'
+              f'outnum(utf8_encode(data,{len(scalars)},sentinel,1));outnum(sentinel[0]);out(32);'
               f'outnum(utf8_encode(data,{len(scalars)},&data[1],127));out(32);'
               f'length=utf8_encode(data,{len(scalars)},data,128);outnum(length);out(32);'
               'for(i=0;i<length;i++){outnum(data[i]);out(32);}'
-              'outnum(utf8_decode(data,length,guard,2));outnum(guard[0]);out(32);'
+            'outnum(utf8_decode(data,length,sentinel,2));outnum(sentinel[0]);out(32);'
               'outnum(utf8_decode(data,length,&data[1],127));out(32);'
               'length=utf8_decode(data,length,data,128);outnum(length);out(32);'
               'for(i=0;i<length;i++){outnum(data[i]);out(32);}'
             + rejects
-            + 'data[0]=55296;outnum(utf8_encode(data,1,guard,8));outnum(guard[0]);',
+            + 'data[0]=55296;outnum(utf8_encode(data,1,sentinel,8));outnum(sentinel[0]);',
             encoding="utf-8",
         )
         expected = (f"{len(encoded)} -277 -1 {len(encoded)} "
@@ -5224,12 +12302,15 @@ class NativeTests(unittest.TestCase):
         self.assert_run(self.run_native(), expected)
         source.write_text("int n;n=-9223372036854775808;outnum(-n);", encoding="utf-8")
         vm = self.cli(source, "-o", self.directory / "unary-minus.ir")
-        self.compile(source)
+        self.compile(source, "--native-debug")
         native = self.run_native()
-        self.assertEqual((vm.returncode, vm.stdout, vm.stderr),
-                         (native.returncode, native.stdout, native.stderr))
-        self.assertEqual(native.returncode, 1)
-        self.assertIn(b"integer overflow", native.stderr)
+        self.assertEqual((vm.returncode, vm.stdout), (1, b""))
+        self.assertEqual((native.returncode, native.stdout), (1, b""))
+        message, _, _ = vm.stderr.partition(b" (")
+        self.assertEqual(message, native.stderr.splitlines()[0])
+        self.assertIn(b"integer overflow", message)
+        for result in (vm, native):
+            self.assertIn(b"unary-minus.y:1", result.stderr)
 
     def test_source_and_ir_resolve_global_index_cells_across_frames(self):
         source = self.directory / "global-index.y"
@@ -5281,7 +12362,7 @@ class NativeTests(unittest.TestCase):
         matching[-1].parent.mkdir()
         for entry in (*matching, directory / "unrelated.txt", nested / "plain.txt"):
             entry.touch()
-        if self.target == LINUX:
+        if self.target in LINUX_TARGETS:
             (nested / "雪链接").symlink_to(directory, target_is_directory=True)
         expected = sorted(str(path.relative_to(self.directory)) for path in matching)
         source = ROOT / "examples" / "find_files.y"
@@ -5352,6 +12433,42 @@ class NativeTests(unittest.TestCase):
         self.compile(source)
         self.assert_run(self.run_native(), expected)
 
+    def test_file_line_lists_match_vm_and_python(self):
+        from tests.test_library_reliability import assert_file_lines_outputs, file_lines_contract
+
+        program, expected, outputs, names = file_lines_contract(self.directory)
+        source = self.directory / "file-lines.y"
+        source.write_text(program, encoding="utf-8")
+        self.compile(source)
+        for run in (lambda: self.cli(source), self.run_native):
+            for path in outputs:
+                path.write_bytes(b"before")
+            self.assert_run(run(), expected.encode())
+            assert_file_lines_outputs(self, outputs, names)
+
+    def test_same_open_reader_sees_appended_data_after_eof(self):
+        from tests.test_library_reliability import file_after_eof_contract
+
+        program, expected, destination = file_after_eof_contract(self.directory)
+        source = self.directory / "file-after-eof.y"
+        source.write_text(program, encoding="utf-8")
+        self.compile(source)
+        for run in (lambda: self.cli(source), self.run_native):
+            self.assert_run(run(), expected.encode())
+            self.assertEqual(destination.read_bytes(), "first\n后🍐\r\nA\0Btail".encode())
+
+    def test_path_object_metadata_and_names_match_vm(self):
+        from tests.test_library_reliability import path_method_contract
+
+        program, expected = path_method_contract(self.directory)
+        source = self.directory / "path-methods.y"
+        source.write_text(program, encoding="utf-8")
+        self.assert_run(self.cli(source), expected.encode("utf-8"))
+        self.compile(source)
+        self.assert_run(self.run_native(), expected.encode("utf-8"))
+        self.assertEqual((self.directory / "原稿.旧版.json").read_bytes(), "中\0🍐".encode())
+        self.assertFalse((self.directory / "新🍐.txt").exists())
+
     def test_working_directory_preserves_unicode_and_small_buffer(self):
         self.directory = self.directory / "子目录 🙂"
         self.directory.mkdir()
@@ -5370,6 +12487,43 @@ class NativeTests(unittest.TestCase):
             self.assertEqual((small, int(length)), ("-2A", len(path)))
             self.assertEqual(os.path.normcase(path), os.path.normcase(str(self.directory)))
             self.assertEqual(Path(path).name, self.directory.name)
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX process-group signaling")
+    def test_cli_timeout_stops_the_test_driver_and_its_child(self):
+        import fcntl
+
+        child = (
+            'from pathlib import Path\n'
+            'import fcntl, time\n'
+            'with open("child-running", "w") as lock:\n'
+            '    fcntl.flock(lock, fcntl.LOCK_EX)\n'
+            '    Path("child-ready").touch()\n'
+            '    time.sleep(20)\n'
+        )
+        (self.directory / "main.py").write_text(
+            'import fcntl, subprocess, sys, time\n'
+            'with open("driver-running", "w") as lock:\n'
+            '    fcntl.flock(lock, fcntl.LOCK_EX)\n'
+            f'    subprocess.Popen([sys.executable, "-c", {child!r}])\n'
+            '    time.sleep(20)\n',
+            encoding="ascii",
+        )
+        self.command_timeout = 4
+        with patch.object(sys.modules[__name__], "ROOT", self.directory), self.assertRaises(subprocess.TimeoutExpired):
+            self.cli()
+        self.assertTrue((self.directory / "child-ready").exists(), "the fixture child never started")
+
+        for name in ("driver-running", "child-running"):
+            with self.subTest(process=name), (self.directory / name).open("r+b") as lock:
+                deadline = time.monotonic() + 2
+                while True:
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if time.monotonic() >= deadline:
+                            self.fail(f"{name} still holds its lock after the CLI timeout")
+                        time.sleep(0.02)
 
     @unittest.skipUnless(os.name == "posix", "requires POSIX process-group signaling")
     def test_compiler_timeout_stops_the_toolchains_child_processes(self):
@@ -5447,6 +12601,1326 @@ class NativeTests(unittest.TestCase):
         self.assert_run(self.cli(source, "-o", self.directory / "parse-integer.ir"), expected)
         self.compile(source)
         self.assert_run(self.run_native(), expected)
+
+    def test_auto_infers_scalar_array_and_object_types_for_vm_and_native(self):
+        source = self.directory / "type-inference.y"
+        source.write_text(
+            'class Item { auto initial=5; int values[2]; auto sum(){return this.initial+this.values[1];} };\n'
+            'int global=10;\n'
+            'int shadow(){auto global=global;return global;}\n'
+            'auto factorial(int value){if(value<=1){return 1;}return value*factorial(value-1);}\n'
+            'Item items[2];items[1].values[1]=16;int offset=0;'
+            'auto copy=items[offset+1];auto values=copy.values;auto text="测试";'
+            'auto result=copy.sum();auto status=(result>0)?1:2;'
+            'auto address=&items[1].values[1];auto cell=*address;'
+            'auto forward=later(5);items[1].values[1]=0;'
+            'outnum(result);out(32);outnum(values[1]);out(32);'
+            'outnum(cell);out(32);outnum(forward);out(32);outnum(status);out(32);'
+            'outnum(shadow());out(32);out(text[1]);outnum(text[2]);out(32);'
+            'auto recursive=factorial(4);outnum(recursive);'
+            'double later(int value){return value+4;}',
+            encoding="utf-8",
+        )
+        expected = "21 16 16 9 1 10 试0 24".encode("utf-8")
+        self.assert_run(self.cli(source, "-o", self.directory / "inference.ir"), expected)
+        self.compile(source)
+        self.assert_run(self.run_native(), expected)
+
+    def test_auto_reports_missing_initializers_incompatible_values_and_void_results(self):
+        source = self.directory / "invalid-auto.y"
+        for code, message in (
+            ("auto value;", b"auto requires an initializer"),
+            ("auto use(auto value=missing){return value;}int caller(){int missing=4;return use();}outnum(caller());",
+             b"cannot infer type arguments"),
+            ('auto values[3]="x";', b"initializer dimensions"),
+            ("auto missing=noop();void noop(){}", b"void function 'noop' does not produce a value"),
+            ("auto noop(){} auto missing=noop();", b"void function 'noop' does not produce a value"),
+            ("auto missing=noop();auto noop(){return;}", b"void function 'noop' does not produce a value"),
+            ("void noop(){} auto invalid=(noop()==0)?1:2;", b"void function 'noop' does not produce a value"),
+            ("int use(int n){return n;} auto invalid=use(noop());auto noop(){}",
+             b"void function 'noop' does not produce a value"),
+            ("auto mixed(int x){if(x){return 1;}return;}", b"returns both int and void"),
+            ("auto mismatch(int n){double value=2;if(n){return 1;}return value;}",
+             b"returns both int and double"),
+            ("auto unusable(){return unusable();}", b"cannot infer the return type"),
+            ("auto forward(){return later();} auto later(){return forward();}",
+             b"cannot infer the return type of 'forward'"),
+            ("int a(int n){return n;}real b(real n){return n;}auto choose(int n){if(n){return &a;}return &b;}",
+             b"returns both function value &a and function value &b"),
+            ("int apply(int n){return n;}auto choose(int n){if(n){return &apply;}}",
+             b"must return a function value on every path"),
+            ("int apply(int n){return n;}auto choose(){return &apply;}auto fn=choose();outnum(fn());",
+             b"function value 'fn' expects 1 arguments, got 0"),
+            ("int a(int n){return n;}real b(real n){return n;}class Ops{auto fn=&a;};Ops item;item.fn=&b;",
+             b"assigned function does not match the function value's signature"),
+            ("double value=1;auto result=(1==1)?1:value;", b"must produce the same scalar type"),
+            ("int copy(int values[4]){auto result=values;return result[0];}",
+             b"cannot infer the length of a borrowed array"),
+            ("auto values=[];", b"cannot infer the type of an empty array"),
+            ("auto values=[[1,2],[3]];", b"array literal elements must have the same dimensions"),
+            ("auto values=[[1,2],[3,4]];auto row=values[2];", b"array index 2 out of range"),
+            ("double extra=2;auto values=[1,extra];", b"array literal elements must have the same type"),
+            ("auto target=[1,2]; auto source=[1];target=source;", b"assignment requires dimensions"),
+            ("int target[2];target=[1,2,3];", b"assignment requires dimensions"),
+            ("int target=0;target=[1];", b"an array literal requires an array destination"),
+            ("auto value=len(1);", b"len requires an array"),
+            ("auto value=len();", b"len expects one array argument"),
+            ("int get(int values[2]){return len(values);}", b"len requires an array with a known length"),
+            ("auto matrix=[[1,2],[3,4]];outnum(len(matrix[2]));", b"array index 2 out of range"),
+            ("for(auto item in 1){outnum(item);}", b"array loop requires an array with a known length"),
+            ("int copy(int cells[3]){for(auto item in cells){outnum(item);}return 0;}",
+             b"array loop requires an array with a known length"),
+            ("auto values=[1];for(auto entry in values){}outnum(entry);", b"undefined variable 'entry'"),
+            ("auto values=[noop()];auto noop(){}for(auto entry in values){}",
+             b"void function 'noop' does not produce a value"),
+            ("class First {int cell;};class Second {int cell;};First item;Second other;auto target=item;target=other;",
+             b"assignment requires the same value type"),
+            ("class First {int cell;};First item;auto target=item;target=find();auto find(){return find();}",
+             b"cannot infer the return type of 'find'"),
+        ):
+            with self.subTest(code=code):
+                source.write_text(code, encoding="utf-8")
+                result = self.cli(source, "--check")
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(message, result.stderr)
+
+    def test_auto_solves_forward_function_and_method_return_types(self):
+        source = self.directory / "forward-types.y"
+        source.write_text(
+            'auto initial=choose(4);'
+            'auto choose(int x){return convert(x);}'
+            'auto convert(int x){double value=x*2;return value;}'
+            'double fallback=9;auto selected=(initial>0)?initial:fallback;'
+            'class Deferred {'
+            'auto first(){auto result=this.second();return result;}'
+            'auto second(){double field=12;return field;}'
+            '};'
+            'Deferred instance;auto other=instance.first();'
+            'auto finalValue=(other<0)?selected:other;'
+            'int firstCell(int values[2]){return values[0];}'
+            'auto forwardArray(int values[2]){return firstCell(values);}'
+            'auto numbers=[7,8];auto fromArray=forwardArray(numbers);'
+            'auto nestedCall(){auto value=localFunction();auto localFunction(){return 30;}return value;}'
+            'outnum(selected);out(32);outnum(finalValue);out(32);outnum(fromArray);out(32);outnum(nestedCall());',
+            encoding="utf-8",
+        )
+        self.assert_run(self.cli(source, "-o", self.directory / "forward.ir"), b"8 12 7 30")
+        self.compile(source)
+        self.assert_run(self.run_native(), b"8 12 7 30")
+
+    def test_auto_infers_forward_foreign_results_with_headers_in_source(self):
+        source = self.directory / "auto-foreign.y"
+        source.write_text(
+            '#include c <stdlib.h>\n'
+            'auto magnitude(int x){auto result=absolute(x);return result;}'
+            'auto result=magnitude(-7);'
+            'extern c i32 absolute(i32 value) as abs;'
+            'outnum(result);',
+            encoding="utf-8",
+        )
+        self.compile(source, "--strict-includes")
+        self.assert_run(self.run_native(), b"7")
+
+    def test_real_calls_foreign_double_functions_and_composes_with_arithmetic(self):
+        (self.directory / "weighted.h").write_text(
+            "#include <stddef.h>\n"
+            "static double weighted(const char *text, size_t size, double scale) {\n"
+            "    return (size ? text[0] - '0' : 0) + scale;\n"
+            "}\n", encoding="utf-8",
+        )
+        source = self.directory / "real-foreign.y"
+        source.write_text(
+            '#include c <math.h>\n#include cpp <cmath>\n#include c "weighted.h"\n'
+            'auto value=power(absolute(-2),3)+1;outnum(value);out(32);\n'
+            'int text[2]="4";outnum(measure(&text,1,2));out(32);\n'
+            'extern c real absolute(real value) as fabs;\n'
+            'extern cpp real power(real base,real exponent) as std::pow;\n'
+            'extern c real measure(utf8 text,real scale) as weighted;\n'
+            'extern c f64 rawAbsolute(f64 value) as fabs;\n'
+            'outnum(rawAbsolute(real_bits(-2.0))==f64bits(2.0));',
+            encoding="utf-8",
+        )
+        expected = b"9 6 1"
+        self.compile(source, "--strict-includes")
+        self.assert_run(self.run_native(), expected)
+        intermediate = self.directory / "real-foreign.ir"
+        exported = self.cli(source, "--target", "ir", "-o", intermediate)
+        self.assertEqual((exported.returncode, exported.stdout), (0, b""), exported.stderr)
+        self.assertIn("FCALL cpp std::pow f64,f64,f64", intermediate.read_text(encoding="utf-8"))
+        self.compile(intermediate, "--from-ir")
+        self.assert_run(self.run_native(), expected)
+
+        source.write_text('extern c f64 rawAbsolute(f64 value) as fabs;rawAbsolute(-2.0);', encoding="utf-8")
+        rejected = self.cli(source, "--check")
+        self.assertEqual((rejected.returncode, rejected.stdout), (1, b""))
+        self.assertIn(b"use to_int or real_bits", rejected.stderr)
+
+    def test_real32_foreign_bindings_round_at_call_boundaries(self):
+        source = self.directory / "real32-foreign.y"
+        source.write_text(
+            '#include c <math.h>\n#include cpp <cmath>\n'
+            'auto result=root(4)+magnitude(-3);outnum(result);\n'
+            'extern c real32 root(real32 value) as sqrtf;\n'
+            'extern cpp real32 magnitude(real32 value) as std::abs;\n', encoding="utf-8",
+        )
+        self.compile(source)
+        self.assert_run(self.run_native(), b"5")
+        intermediate = self.directory / "real32-foreign.ir"
+        exported = self.cli(source, "--target", "ir", "-o", intermediate)
+        self.assertEqual(exported.returncode, 0, exported.stderr)
+        text = intermediate.read_text(encoding="utf-8")
+        self.assertIn("FCALL c sqrtf f32,f32", text)
+        self.assertIn("F64TOF32 $0 $0", text)
+        self.assertIn("F32TOF64 EAX EAX", text)
+        self.compile(intermediate, "--from-ir")
+        self.assert_run(self.run_native(), b"5")
+
+    def test_binary32_bit_conversions_match_at_rounding_and_overflow_boundaries(self):
+        source = self.directory / "real32-bits.y"
+        source.write_text(
+            '#include <real.y>\n'
+            'outnum(real_to_f32_bits(1.000000059604644775390625)==f32bits(1.0));'
+            'outnum(real_to_f32_bits(1.0000000596046449)==0x3f80_0001);'
+            'outnum(real_to_f32_bits(real_from_bits(0x47ef_ffff_e800_0000))==0x7f7f_ffff);'
+            'outnum(real_to_f32_bits(real_from_bits(0x47ef_ffff_f000_0000))==0x7f80_0000);'
+            'outnum(real_to_f32_bits(-1e-50)==0x8000_0000);'
+            'outnum(real_to_f32_bits(0.0/0)==0x7fc0_0000);'
+            'outnum(real_bits(real_from_f32_bits(0x8000_0000))==f64bits(-0.0));'
+            'outnum(real_bits(real_from_f32_bits(0x7f80_0001))==0x7ff8_0000_0000_0000);',
+            encoding="utf-8",
+        )
+        expected = b"11111111"
+        self.assert_run(self.cli(source, "-o", self.directory / "real32-bits.ir"), expected)
+        self.compile(source)
+        self.assert_run(self.run_native(), expected)
+
+    def test_binary64_math_matches_vm_and_native_including_signed_zero_and_nan(self):
+        source = self.directory / "float64.y"
+        source.write_text(
+            '#include <system.y>\n#include <float64.y>\n'
+            'int zero=f64bits(0.0);int negative=f64_negate(zero);'
+            'int infinity=f64_div(f64bits(1.0),zero);int nan=f64_div(zero,zero);'
+            'if(args_count()>0){f64_to_int(infinity);}'
+            'print_f64(f64_add(f64bits(1.25),f64bits(2.5)));out(32);'
+            'print_f64(f64_mul(f64_sub(f64bits(1.5),f64bits(3.0)),f64bits(2.0)));out(32);'
+            'outnum(f64_to_int(f64bits(-4.75)));out(32);'
+            'outnum(f64_to_int(f64_from_int(-9223372036854775808)));out(32);'
+            'outnum(f64_from_int(9007199254740993)==f64bits(9007199254740992.0));out(32);'
+            'print_f64(negative);out(32);print_f64(infinity);out(32);'
+            'print_f64(f64_div(f64bits(1.0),negative));out(32);print_f64(nan);out(32);'
+            'outnum(nan==9221120237041090560);out(32);outnum(f64_equal(nan,nan));out(32);'
+            'outnum(f64_equal(negative,zero));out(32);outnum(f64_less(negative,zero));out(32);'
+            'outnum(f64_mul(f64bits(-5e-324),f64bits(0.5))==negative);',
+            encoding="utf-8",
+        )
+        expected = b"3.75 -3 -4 -9223372036854775808 1 -0 inf -inf nan 1 0 1 0 1"
+        self.assert_run(self.cli(source, "-o", self.directory / "float64.ir"), expected)
+        self.compile(source, "--strict-includes")
+        self.assert_run(self.run_native(), expected)
+        failures = [
+            self.cli(source, "--arg", "overflow", "-o", self.directory / "error.ir"),
+            subprocess.run([str(self.program), "overflow"], capture_output=True, timeout=5),
+        ]
+        for result in failures:
+            self.assertEqual((result.returncode, result.stdout), (1, b""))
+            self.assertIn(b"outside the signed 64-bit integer range", result.stderr)
+
+    def test_real_values_support_literals_operators_conversions_and_forward_calls(self):
+        source = self.directory / "real-types.y"
+        source.write_text(
+            'real value=1;value+=.25;value++;\n'
+            'auto total=scale(value)+1;\n'
+            'auto other=scale(3);\n'
+            'auto scale(real input){return input*2.5_0;}\n'
+            'real integerReturn(){return 2;}\n'
+            'real negative=-0.0;\n'
+            'outnum(total);out(32);outnum(other);out(32);'
+            'if(negative){out(88);}if(!negative){out(89);}out(32);'
+            'if(total>=6.625 && other!=8.0){out(89);}out(32);'
+            'outnum(to_int(-4.75));out(32);outnum(to_real(3)/integerReturn());out(32);'
+            'outnum(real_bits(negative)==f64bits(-0.0));out(32);'
+            'auto values=[1.25,2.5];for(ref fraction in values){fraction*=2;}'
+            'real sum(real items[2]){return items[0]+items[1];}'
+            'outnum(sum(values));out(32);'
+            'real sample=real_from_bits(f64bits(2.5e-0_1));outnum(sample);',
+            encoding="utf-8",
+        )
+        expected = b"6.625 7.5 Y Y -4 1.5 1 7.5 0.25"
+        self.assert_run(self.cli(source, "-o", self.directory / "real.ir"), expected)
+        self.compile(source)
+        self.assert_run(self.run_native(), expected)
+
+        for text, message in (
+            ("int value=0.5;", b"use to_int or real_bits"),
+            ("real value=1e400;", b"real literal overflows"),
+            ("real value=1.5;outnum(value%2);", b"requires integer operands"),
+            ("out(0.5);", b"out requires an integer character"),
+            ("int value=0;int get(int offset){return offset;}outnum(get(1.0));", b"use to_int or real_bits"),
+            ("real get(real values[2]){return values[0];}int values[2];outnum(get(values));",
+             b"requires an array of real values"),
+        ):
+            with self.subTest(text=text):
+                source.write_text(text, encoding="utf-8")
+                rejected = self.cli(source, "--check")
+                self.assertEqual((rejected.returncode, rejected.stdout), (1, b""))
+                self.assertIn(message, rejected.stderr)
+
+    def test_real_references_keep_addresses_and_indices_require_integers(self):
+        source = self.directory / "real-addresses.y"
+        source.write_text(
+            'real value=1;real values[2]=[1.25,2.5];'
+            'change(&value);change(&values[to_int(value)]);'
+            'void change(ref real input){input+=.5;}'
+            'outnum(value);out(32);outnum(values[1]);', encoding="utf-8",
+        )
+        self.assert_run(self.cli(source, "-o", self.directory / "real-addresses.ir"), b"1.5 3")
+        self.compile(source)
+        self.assert_run(self.run_native(), b"1.5 3")
+        for text, message in (
+            ("void f(ref real x){}int x=3;f(&x);", b"address of a value of type real"),
+            ("void f(ref real x){}f(1.0);", b"address of a value of type real"),
+            ("void f(ref int x){}real x=3;f(&x);", b"address of a value of type int"),
+            ("int values[2];real index=0;outnum(values[index]);", b"array indices require integers"),
+            ("int values[2];auto index=0.0;outnum(values[index+1]);", b"array indices require integers"),
+            ("int values[2];values[0.0]=1;", b"array indices require integers"),
+            ("real index=0;outnum(*index);", b"dereference requires an integer address"),
+        ):
+            with self.subTest(text=text):
+                source.write_text(text, encoding="utf-8")
+                rejected = self.cli(source, "--check")
+                self.assertEqual((rejected.returncode, rejected.stdout), (1, b""))
+                self.assertIn(message, rejected.stderr)
+
+    def test_conditional_expression_promotes_only_the_selected_branch(self):
+        source = self.directory / "real-conditional.y"
+        source.write_text(
+            'int hits=0;auto chosen(int flag){return (flag>0)?later():2;}\n'
+            'auto other(int flag){return (flag>0)?3:later();}\n'
+            'auto later(){hits++;return .5;}\n'
+            'outnum(chosen(0));out(32);outnum(hits);out(32);'
+            'outnum(chosen(1));out(32);outnum(hits);out(32);'
+            'outnum(other(1));out(32);outnum(hits);out(32);'
+            'outnum(other(0));out(32);outnum(hits);', encoding="utf-8",
+        )
+        expected = b"2 0 0.5 1 3 1 0.5 2"
+        self.assert_run(self.cli(source, "-o", self.directory / "real-conditional.ir"), expected)
+        self.compile(source)
+        self.assert_run(self.run_native(), expected)
+
+    def test_auto_return_statements_promote_integers_when_a_branch_returns_real(self):
+        source = self.directory / "real-return-branches.y"
+        source.write_text(
+            'auto score(int active){if(active){return later();}return 2;}\n'
+            'auto later(){return .25;}\n'
+            'auto accumulated(int n){if(n==0){return 0;}return accumulated(n-1)+.5;}\n'
+            'class Estimate{auto choose(int enabled){if(enabled){return .75;}return 3;}};\n'
+            'Estimate sample;outnum(score(0)+score(1));out(32);'
+            'outnum(accumulated(3));out(32);outnum(sample.choose(0)+sample.choose(1));',
+            encoding="utf-8",
+        )
+        expected = b"2.25 1.5 3.75"
+        self.assert_run(self.cli(source, "-o", self.directory / "real-return-branches.ir"), expected)
+        self.compile(source)
+        self.assert_run(self.run_native(), expected)
+        source.write_text('auto broken(int flag){if(flag){return;}return .5;}', encoding="utf-8")
+        rejected = self.cli(source, "--check")
+        self.assertEqual((rejected.returncode, rejected.stdout), (1, b""))
+        self.assertIn(b"returns both void and real", rejected.stderr)
+
+    def test_real_array_literals_promote_scalars_and_preserve_copy_types(self):
+        source = self.directory / "real-array-literal.y"
+        source.write_text(
+            'int calls=0;auto mixed=[2,later(),4];'
+            'auto later(){calls++;return 3.5;}'
+            'real whole[2][2]=[[1,2],[3,4]];'
+            'auto matrix=[[2,3.5],[6,7]];'
+            'whole[1]=[5,whole[0][1]];'
+            'auto joined=[whole[1],[8,9]];'
+            'outnum(mixed[0]+mixed[1]+mixed[2]);out(32);'
+            'outnum(whole[1][0]+whole[1][1]);out(32);'
+            'outnum(matrix[0][0]+matrix[0][1]+matrix[1][1]);out(32);'
+            'outnum(joined[0][0]+joined[1][1]);out(32);outnum(calls);', encoding="utf-8",
+        )
+        expected = b"9.5 7 12.5 14 1"
+        self.assert_run(self.cli(source, "-o", self.directory / "real-array-literal.ir"), expected)
+        self.compile(source)
+        self.assert_run(self.run_native(), expected)
+        source.write_text('int ints[2]=[1,2];auto wrong=[ints,[1.5,2.5]];', encoding="utf-8")
+        rejected = self.cli(source, "--check")
+        self.assertEqual((rejected.returncode, rejected.stdout), (1, b""))
+        self.assertIn(b"array literal copies require the same element type", rejected.stderr)
+
+    def test_real_decimal_parser_is_exact_and_preserves_result_on_failure(self):
+        source = self.directory / "real-parse.y"
+        source.write_text(
+            '#include <real.y>\n'
+            'void show(int text[256],int count,ref real value){'
+            'outnum(parse_real(text,count,&value));out(32);outnum(real_bits(value));out(10);}'
+            'real value=0;'
+            'auto fraction="  -3.125e+1 ";show(fraction,len(fraction)-1,&value);'
+            'auto zero="-1e-99999";show(zero,len(zero)-1,&value);'
+            'auto subnormal="5e-324";show(subnormal,len(subnormal)-1,&value);'
+            'auto even="9007199254740993";show(even,len(even)-1,&value);'
+            'auto overflow="1e309";show(overflow,len(overflow)-1,&value);'
+            'auto suffix="2.5kg";show(suffix,len(suffix)-1,&value);'
+            'auto empty=" . ";show(empty,len(empty)-1,&value);'
+            'auto hex="0x12";show(hex,len(hex)-1,&value);'
+            'auto unicode="２.５";show(unicode,len(unicode)-1,&value);'
+            'show(fraction,len(fraction),&value);'
+            f'auto long="{" " * 140}+1.5";show(long,len(long)-1,&value);',
+            encoding="utf-8",
+        )
+        def bits(number):
+            return int.from_bytes(pack("<d", number), "little", signed=True)
+
+        expected = (
+            f"1 {bits(-31.25)}\n1 {bits(-0.0)}\n1 1\n1 {bits(9007199254740992.0)}\n"
+            + f"0 {bits(9007199254740992.0)}\n" * 6
+            + f"1 {bits(1.5)}\n"
+        ).encode()
+        self.assert_run(self.cli(source, "-o", self.directory / "real-parse.ir"), expected)
+        self.compile(source)
+        self.assert_run(self.run_native(), expected)
+
+    def test_array_range_views_match_python_and_write_through_after_linking(self):
+        from tests.test_collection_contracts import array_range_program
+
+        code, expected = array_range_program()
+        source = self.directory / "array-range-views.y"
+        source.write_text(code, encoding="utf-8")
+        ir = self.directory / "array-range-views.ir"
+        result = self.cli(source, "--target", "ir", "-o", ir)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.compile(ir, "--from-ir")
+        self.assert_run(self.run_native(), expected.encode())
+
+    def test_typed_path_replace_and_unlink_have_the_same_vm_and_native_results(self):
+        from tests.test_library_reliability import path_updates_contract
+
+        vm, native = self.directory / "vm", self.directory / "native"
+        vm.mkdir()
+        native.mkdir()
+        vm_code, expected = path_updates_contract(vm)
+        native_code, _ = path_updates_contract(native)
+        vm_source, native_source = self.directory / "path-vm.y", self.directory / "path-native.y"
+        vm_source.write_text(vm_code, encoding="utf-8")
+        native_source.write_text(native_code, encoding="utf-8")
+        self.assert_run(self.cli(vm_source, "--target", "vm"), expected.encode())
+        self.compile(native_source)
+        self.assert_run(self.run_native(), expected.encode())
+        for folder in (vm, native):
+            self.assertEqual([entry.name for entry in folder.iterdir()], ["目录"])
+
+    def test_native_typed_path_byte_methods_handle_binary_values_and_read_limits(self):
+        from tests.test_library_reliability import path_bytes_contract
+
+        destination = self.directory / "采样🍐.bin"
+        code, expected = path_bytes_contract(destination)
+        source = self.directory / "path-bytes.y"
+        source.write_text(code, encoding="utf-8")
+        self.compile(source)
+        self.assert_run(self.run_native(), expected.encode())
+        self.assertEqual(destination.read_bytes(), b"")
+
+    def test_typed_path_mutations_link_without_other_filesystem_calls(self):
+        source = self.directory / "mutation-only.y"
+        removed = self.directory / "待删🍐.txt"
+        removed.write_bytes(b"discard")
+        source.write_text(
+            'result::Status main(){ fs::unlink("待删🍐.txt")?; return result::success(); }',
+            encoding="utf-8",
+        )
+        self.compile(source)
+        self.assert_run(self.run_native(), b"")
+        self.assertFalse(removed.exists())
+
+        old = self.directory / "原位🍐.txt"
+        new = self.directory / "新址🧪.txt"
+        old.write_bytes(b"moved")
+        new.write_bytes(b"previous")
+        source.write_text(
+            'result::Status main(){ fs::replace("原位🍐.txt","新址🧪.txt")?; return result::success(); }',
+            encoding="utf-8",
+        )
+        self.compile(source)
+        self.assert_run(self.run_native(), b"")
+        self.assertFalse(old.exists())
+        self.assertEqual(new.read_bytes(), b"moved")
+
+    def test_typed_working_directory_links_on_its_own_and_preserves_the_full_path(self):
+        directory = self.directory / "工作🍐"
+        directory.mkdir()
+        source = self.directory / "working-path.y"
+        source.write_text(
+            'result::Status main(){ using auto current=fs::cwd()?; '
+            'println(current.view()); return result::success(); }',
+            encoding="utf-8",
+        )
+        paths = [directory]
+        if self.target in LINUX_TARGETS:
+            long_name = directory.joinpath(*("工作目录" + "细" * 19 for _ in range(14)))
+            long_name.mkdir(parents=True)
+            self.assertGreater(len(str(long_name)), 256)
+            paths.append(long_name)
+        self.compile(source)
+        for path in paths:
+            with self.subTest(path=path):
+                expected = str(path).encode() + b"\n"
+                vm = subprocess.run([sys.executable, "-X", "utf8", str(ROOT / "main.py"), str(source), "--target", "vm"],
+                                    cwd=path, capture_output=True, timeout=self.command_timeout)
+                self.assert_run(vm, expected)
+                native = subprocess.run([str(self.program)], cwd=path, capture_output=True, timeout=5)
+                self.assert_run(native, expected)
+
+    @unittest.skipUnless(sys.platform == "linux", "requires a Linux linker with --wrap")
+    def test_native_directory_retry_keeps_the_entry_after_copy_allocation_fails(self):
+        from shlex import quote as shell_quote
+
+        from tests.test_library_reliability import directory_copy_retry_contract
+
+        gcc = shutil.which("gcc")
+        if gcc is None:
+            self.skipTest("requires GCC")
+        fixture = self.directory / "entries"
+        fixture.mkdir()
+        code, expected = directory_copy_retry_contract(fixture)
+        source = self.directory / "directory-retry.y"
+        source.write_text(code, encoding="utf-8")
+        injection = self.directory / "fail-directory-copy.c"
+        injection.write_text(
+            '#include "native_text.h"\n'
+            "extern int64_t __real_y_copy_host_text(const YHostChar *value);\n"
+            "int64_t __wrap_y_copy_host_text(const YHostChar *value) {\n"
+            "    static int copies;\n"
+            "    if (++copies == 1) return -3;\n"
+            "    return __real_y_copy_host_text(value);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        compiler = self.directory / "gcc"
+        command = shell_quote(gcc)
+        compiler.write_text(
+            "#!/bin/sh\n"
+            'for arg do\n'
+            f'    case "$arg" in -c|-E|--version) exec {command} "$@";; esac\n'
+            "done\n"
+            f'exec {command} "$@" -Wl,--wrap=y_copy_host_text\n',
+            encoding="utf-8",
+        )
+        compiler.chmod(0o755)
+        self.compile(source, "--native-debug", "--cc", compiler, "--native-source", injection,
+                     "--native-include-dir", ROOT / "src" / "runtime")
+        self.assert_run(self.run_native(), expected.encode())
+
+    def test_text_collection_sort_matches_python_after_linking(self):
+        from tests.test_collection_contracts import text_sort_program
+
+        code, expected = text_sort_program()
+        source = self.directory / "sorted-text-lists.y"
+        source.write_text(code, encoding="utf-8")
+        self.compile(source)
+        self.assert_run(self.run_native(), expected.encode())
+
+    def test_text_order_from_source_and_ir_matches_unicode_reference(self):
+        from tests.test_text_boundaries import text_order_program
+
+        code, expected = text_order_program()
+        source = self.directory / "ordered-text.y"
+        source.write_text(code, encoding="utf-8")
+        ir = self.directory / "ordered-text.ir"
+        result = self.cli(source, "--target", "ir", "-o", ir)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("TCMP ", ir.read_text(encoding="utf-8"))
+        self.assert_run(self.cli("--from-ir", ir, "--target", "vm"), expected.encode())
+        self.compile(ir, "--from-ir")
+        self.assert_run(self.run_native(), expected.encode())
+
+    def test_text_count_matches_python_and_links_the_search_runtime(self):
+        from tests.test_text_boundaries import text_count_program
+
+        code, expected = text_count_program()
+        source = self.directory / "counted-text.y"
+        source.write_text(code, encoding="utf-8")
+        self.compile(source)
+        self.assert_run(self.run_native(), expected.encode())
+
+    def test_text_partitions_match_python_in_vm_and_native_from_saved_ir(self):
+        from tests.test_text_boundaries import text_partition_program
+
+        code, expected = text_partition_program()
+        source = self.directory / "partitioned-text.y"
+        source.write_text(code, encoding="utf-8")
+        ir = self.directory / "partitioned-text.ir"
+        result = self.cli(source, "--target", "ir", "-o", ir)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        find_arities = {len(line.split()) - 1 for line in ir.read_text(encoding="utf-8").splitlines()
+                        if line.startswith("TFIND ")}
+        self.assertEqual(find_arities, {2, 3})
+        self.assert_run(self.cli("--from-ir", ir, "--target", "vm"), expected.encode())
+        self.compile(ir, "--from-ir")
+        self.assert_run(self.run_native(), expected.encode())
+
+    def test_direct_text_join_matches_python_and_owns_the_result(self):
+        from tests.test_text_boundaries import text_join_program
+
+        code, expected = text_join_program()
+        source = self.directory / "joined-array-text.y"
+        source.write_text(code, encoding="utf-8")
+        self.compile(source)
+        self.assert_run(self.run_native(), expected.encode())
+
+    def test_reverse_find_alone_links_the_text_search_runtime(self):
+        source = self.directory / "reverse-find-only.y"
+        source.write_text('println(text::rfind("甲ababa","aba").value_or(-1));', encoding="utf-8")
+        self.compile(source)
+        self.assert_run(self.run_native(), b"3\n")
+
+    def test_parse_real_text_matches_reference_from_saved_ir(self):
+        from tests.test_text_boundaries import decimal_text_program
+
+        code, expected = decimal_text_program()
+        source = self.directory / "decimal-text.y"
+        source.write_text(code, encoding="utf-8")
+        ir = self.directory / "decimal-text.ir"
+        result = self.cli(source, "--target", "ir", "-o", ir)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("HOST parse_real_text", ir.read_text(encoding="utf-8"))
+        self.assert_run(self.cli("--from-ir", ir, "--target", "vm"), expected.encode())
+        self.compile(ir, "--from-ir")
+        self.assert_run(self.run_native(), expected.encode())
+
+    def test_real_formatter_matches_precision_and_preserves_short_buffers(self):
+        source = self.directory / "real-format.y"
+        source.write_text(
+            '#include <real.y>\n#include <stdio.y>\n'
+            'void show(real value,int digits){int buffer[32];'
+            'int size=format_real(value,digits,buffer,len(buffer));'
+            'outnum(size);out(32);print_str(buffer,len(buffer));out(10);}'
+            'show(1.125,3);show(12345,3);show(-0.0,17);'
+            'show(1.0/0,17);show(-1.0/0,17);show(0.0/0,17);'
+            'auto keep="keep";outnum(format_real(1.25,3,keep,4));out(32);'
+            'outnum(format_real(1.25,18,keep,len(keep)));out(32);print_str(keep,len(keep));out(10);'
+            'real before=1.2345678901234565;real after=0;int buffer[32];'
+            'int size=format_real(before,17,buffer,len(buffer));'
+            'outnum(parse_real(buffer,size,&after));out(32);outnum(real_bits(before)==real_bits(after));',
+            encoding="utf-8",
+        )
+        expected = b"4 1.12\n8 1.23e+04\n2 -0\n3 inf\n4 -inf\n3 nan\n-2 -1 keep\n1 1"
+        self.assert_run(self.cli(source, "-o", self.directory / "real-format.ir"), expected)
+        self.compile(source)
+        self.assert_run(self.run_native(), expected)
+
+    def test_random64_deterministic_integer_and_real_outputs_match_reference(self):
+        from tests.test_numeric_contracts import random64_contract
+
+        program, expected = random64_contract()
+        source = self.directory / "random64.y"
+        source.write_text(program, encoding="utf-8")
+        self.compile(source)
+        self.assert_run(self.cli(source), expected.encode())
+        self.assert_run(self.run_native(), expected.encode())
+
+    def test_real_formatter_matches_python_for_binary64_limits_and_halfway_rounding(self):
+        patterns = [0, 1, 2, (1 << 52) - 1, 1 << 52, 0x7FEFFFFFFFFFFFFF, 0x7FF0000000000000,
+                    0x8000000000000000, 0xFFF0000000000000, 0x7FF8000000000007,
+                    0xFFFFFFFFFFFFFFFF]
+        patterns.extend(int.from_bytes(pack(">d", value), "big") for value in
+                        (1.125, -1.125, 1.375, 1.00000762939453125, 0.0001, 0.00001, 9.5, 9999.5))
+        cases = [(bits, precision) for bits in patterns for precision in (1, 3, 6, 16, 17)]
+        random = Random(42891)
+        cases.extend((random.getrandbits(64), random.randint(1, 17)) for _ in range(112))
+        checks, expected = [], []
+        for bits, precision in cases:
+            raw = bits.to_bytes(8, "big")
+            value = unpack(">d", raw)[0]
+            cell = int.from_bytes(raw, "big", signed=True)
+            checks.append(f"show({cell},{precision});")
+            expected.append(format(value, f".{precision}g"))
+        source = self.directory / "decimal-format-parity.y"
+        source.write_text('''
+            #include <real.y>
+            #include <stdio.y>
+            void show(int cell,int precision) {
+                int buffer[32];
+                auto written=format_real(real_from_bits(cell),precision,buffer,32);
+                if(written<0) { out(u8"format failed\n"); }
+                else { print_str(buffer,written); out(10); }
+            }
+            int main() {
+            ''' + "\n".join(checks) + "\nreturn 0;\n}\n", encoding="utf-8")
+        output = ("\n".join(expected) + "\n").encode("ascii")
+        self.assert_run(self.cli("run", "--vm", source), output)
+        self.compile(source)
+        self.assert_run(self.run_native(), output)
+
+    def test_real_math_library_handles_special_values_and_signed_zero(self):
+        source = self.directory / "real-math.y"
+        source.write_text(
+            '#include <real.y>\n'
+            'outnum(sqrt_real(9));out(32);outnum(sqrt_real(.25));out(32);'
+            'outnum(floor_real(-2.75));out(32);outnum(ceil_real(-2.75));out(32);'
+            'outnum(floor_real(-5e-324));out(32);outnum(ceil_real(5e-324));out(32);'
+            'outnum(real_bits(sqrt_real(-0.0))==f64bits(-0.0));'
+            'outnum(real_bits(ceil_real(-.5))==f64bits(-0.0));'
+            'outnum(real_bits(abs_real(-0.0))==f64bits(0.0));'
+            'outnum(is_nan_real(sqrt_real(-4)));outnum(is_infinite_real(sqrt_real(1.0/0)));'
+            'outnum(is_finite_real(floor_real(9.5)));outnum(is_finite_real(floor_real(-1.0/0)));'
+            'outnum(floor_real(9_007_199_254_740_992.0)==ceil_real(9_007_199_254_740_992.0));',
+            encoding="utf-8",
+        )
+        expected = b"3 0.5 -3 -2 -1 1 11111101"
+        self.assert_run(self.cli(source, "-o", self.directory / "real-math.ir"), expected)
+        self.compile(source, "-O0")
+        self.assert_run(self.run_native(), expected)
+
+    def test_fixed_array_references_preserve_length_bounds_and_forwarding(self):
+        source = self.directory / "fixed-array-reference.y"
+        source.write_text(
+            'auto matrix=[[1,2,3],[4,5,6]];int calls=0;'
+            'int selectRow(){calls++;return 1;}'
+            'int result=forward(&matrix[selectRow()]);'
+            'int forward(ref int values[3]){return twice(&values);}'
+            'int twice(ref int values[3]){auto original=values;'
+            'for(ref item in values){item*=2;}'
+            'return len(values)*100+original[0];}'
+            'class Meter {int total(ref int values[3]){return values[0]+values[1]+values[2];}};'
+            'Meter m;outnum(result);out(32);outnum(m.total(&matrix[1]));out(32);'
+            'outnum(matrix[0][0]);out(32);outnum(calls);', encoding="utf-8",
+        )
+        expected = b"304 30 1 1"
+        self.assert_run(self.cli(source, "-o", self.directory / "fixed-array-reference.ir"), expected)
+        self.compile(source)
+        self.assert_run(self.run_native(), expected)
+
+    def test_real_transcendentals_handle_domain_overflow_and_signed_zero(self):
+        source = self.directory / "real-transcendentals.y"
+        source.write_text(
+            '#include <real.y>\n'
+            'real inf=1.0/0;real nan=0.0/0;'
+            'outnum(abs_real(sin_real(REAL_PI/6)-.5)<1e-14);'
+            'outnum(abs_real(cos_real(REAL_TAU)-1)<1e-14);'
+            'outnum(abs_real(tan_real(REAL_PI/4)-1)<1e-14);'
+            'outnum(abs_real(asin_real(.5)-REAL_PI/6)<1e-14);'
+            'outnum(abs_real(acos_real(.5)-REAL_PI/3)<1e-14);'
+            'outnum(abs_real(atan_real(1)-REAL_PI/4)<1e-14);'
+            'outnum(abs_real(atan2_real(-0.0,-1)+REAL_PI)<1e-14);'
+            'outnum(abs_real(exp_real(1)-REAL_E)<1e-14);'
+            'outnum(expm1_real(1e-16)>0&&log1p_real(1e-16)>0);'
+            'outnum(log2_real(16)==4&&log10_real(1000)==3);'
+            'outnum(log_real(-0.0)==-inf&&log1p_real(-1)==-inf);'
+            'outnum(is_nan_real(sin_real(inf))&&is_nan_real(log_real(-1)));'
+            'outnum(pow_real(-0.0,-3)==-inf);outnum(pow_real(-1e308,3)==-inf);'
+            'outnum(abs_real(hypot_real(3e200,4e200)/1e200-5)<1e-14);'
+            'outnum(hypot_real(inf,nan)==inf);'
+            'outnum(real_bits(fmod_real(-0.0,2))==f64bits(-0.0));',
+            encoding="utf-8",
+        )
+        self.assert_run(self.cli(source), b"1" * 17)
+        self.compile(source)
+        self.assert_run(self.run_native(), b"1" * 17)
+
+    def test_statistics_accept_slices_and_preserve_large_finite_results(self):
+        source = self.directory / "statistics.y"
+        source.write_text(
+            '#include <statistics.y>\n'
+            'auto cancellation=[1e16,1.0,-1e16];auto overflow=[1e308,1e308,-1e308];'
+            'auto large=[1e308,1e308,1e308,-1e308];auto regular=[1.0,2.0,3.0,4.0];'
+            'outnum(sum_real(cancellation)==1);outnum(sum_real(overflow)==1e308);'
+            'outnum(mean_real(slice(regular,1,2))==2.5);'
+            'outnum(abs_real(variance_real(regular)-1.25)<1e-14);'
+            'outnum(abs_real(variance_real(regular,1)-5.0/3)<1e-14);'
+            'outnum(abs_real(stddev_real(large)/1e308-sqrt_real(.75))<1e-14);'
+            'outnum(abs_real(norm_real([3e200,4e200])/1e200-5)<1e-14);'
+            'outnum(is_nan_real(mean_real(slice(regular,len(regular),0))));'
+            'outnum(is_nan_real(variance_real(slice(regular,0,1),1)));'
+            'outnum(variance_real([7,7,7])==0);',
+            encoding="utf-8",
+        )
+        self.assert_run(self.cli(source), b"1" * 10)
+        self.compile(source)
+        self.assert_run(self.run_native(), b"1" * 10)
+
+        source.write_text(
+            'int check(ref int values[2][2],int column){return values[1][column];}\n'
+            'int matrix[2][2];outnum(check(&matrix,2));\n', encoding="utf-8",
+        )
+        vm = self.cli(source, "-o", self.directory / "fixed-array-bounds.ir")
+        self.compile(source)
+        for result in (vm, self.run_native()):
+            self.assertEqual((result.returncode, result.stdout), (1, b""))
+            self.assertIn(b"array index out of bounds (index 2, size 2)", result.stderr)
+
+        for text, message in (
+            ('int row[2];void use(ref int values[3]){}use(&row);', b"requires dimensions (3,), got (2,)"),
+            ('int row[3];void use(ref int values[3]){}use(row);', b"pass a fixed-length array reference with &"),
+            ('real row[3];void use(ref int values[3]){}use(&row);', b"requires the same element type"),
+            ('void use(ref int values[3]){}void load(int row[3]){use(&row);}', b"array with a known length"),
+        ):
+            with self.subTest(text=text):
+                source.write_text(text, encoding="utf-8")
+                rejected = self.cli(source, "--check")
+                self.assertEqual((rejected.returncode, rejected.stdout), (1, b""))
+                self.assertIn(message, rejected.stderr)
+
+    def test_slice_parameters_read_and_modify_runtime_length_arrays(self):
+        source = self.directory / "slice-parameters.y"
+        source.write_text(
+            'int sum(int values[],int factor=1){int total=0;'
+            'for(auto value in values){total+=value;}return total*factor;}'
+            'int get(int values[],int index){return values[index];}'
+            'int forward(int values[],int factor=2){return sum(values,factor);}'
+            'void change(int values[]){for(ref value in values){value+=1;}}'
+            'class Meter{int take(int values[],int factor=3){return sum(values,factor);}};'
+            'int length(int values[]){return len(values);}'
+            'class Point{real x;int y;};'
+            'real grow(Point values[]){values[1].x+=1;return values[1].x;}'
+            'auto nums=[1,2,3];outnum(sum(nums));out(32);outnum(forward(nums));out(32);'
+            'change(nums);outnum(get(nums,2));out(32);outnum(length("你好"));out(32);'
+            'auto table=[[2,3],[4,5]];outnum(sum(table[1]));out(32);'
+            'Meter meter;outnum(meter.take(table[0]));out(32);'
+            'Point points[2];points[1].x=.25;outnum(grow(points));out(32);outnum(points[1].x);',
+            encoding="utf-8",
+        )
+        expected = b"6 12 4 3 9 15 1.25 1.25"
+        self.assert_run(self.cli(source), expected)
+        self.compile(source)
+        self.assert_run(self.run_native(), expected)
+
+        source.write_text(
+            "int read(int data[]){return data[2];}int data[2];outnum(read(data));",
+            encoding="utf-8",
+        )
+        interpreted = self.cli(source)
+        self.assertEqual(interpreted.returncode, 1)
+        self.assertIn(b"array index out of bounds (index 2, size 2)", interpreted.stderr)
+        self.compile(source)
+        native = self.run_native()
+        self.assertEqual(native.returncode, 1)
+        self.assertIn(b"array index out of bounds (index 2, size 2)", native.stderr)
+
+    def test_slice_ranges_evaluate_bounds_once_and_share_storage(self):
+        source = self.directory / "slice-ranges.y"
+        source.write_text(
+            'int calls=0;int counted(int digit,int value){calls=calls*10+digit;return value;}'
+            'int sum(int values[]){int result=0;for(auto value in values){result+=value;}return result;}'
+            'auto nums=[1,2,3,4,5];'
+            'auto middle=slice(nums,counted(1,1),counted(2,3));auto alias=middle;alias[1]+=7;'
+            'outnum(len(middle));out(32);outnum(sum(middle));out(32);'
+            'outnum(slice(nums,counted(3,1),counted(4,3))[counted(5,1)]);out(32);'
+            'for(ref value in slice(middle,0,2)){value+=1;}'
+            'outnum(nums[2]);out(32);outnum(len(slice(nums,len(nums),0)));out(32);'
+            'outnum(sum(slice(nums,len(nums),0)));out(32);outnum(calls);out(32);outnum(last());'
+            'auto last(){auto tail=slice(make(),0,2);return tail[1];}'
+            'auto make(){return [9,13,17];}',
+            encoding="utf-8",
+        )
+        expected = b"3 16 10 11 0 0 12345 13"
+        intermediate = self.directory / "slice-ranges.ir"
+        self.assert_run(self.cli(source, "-o", intermediate), expected)
+        self.compile(intermediate, "--from-ir")
+        self.assert_run(self.run_native(), expected)
+
+        source.write_text("int values[2];auto wrong=slice(values,1,2);", encoding="utf-8")
+        rejected = self.cli(source, "--check")
+        self.assertEqual(rejected.returncode, 1)
+        message = b"array slice (start 1, length 2) exceeds source length 2"
+        self.assertIn(message, rejected.stderr)
+        source.write_text("int values[2];int start=1;auto wrong=slice(values,start,2);", encoding="utf-8")
+        interpreted = self.cli(source)
+        self.assertEqual(interpreted.returncode, 1)
+        self.assertIn(message, interpreted.stderr)
+        self.compile(source)
+        native = self.run_native()
+        self.assertEqual(native.returncode, 1)
+        self.assertIn(message, native.stderr)
+
+    def test_slice_ranges_forward_runtime_lengths_to_native_bindings(self):
+        (self.directory / "slice.h").write_text(
+            "#include <stddef.h>\n#include <stdint.h>\n"
+            "static inline size_t bump(int32_t *values, size_t count) {\n"
+            "    for (size_t index=0; index<count; ++index) values[index]++;\n"
+            "    return count;\n}\n"
+            "static inline int64_t sum(const int32_t *values, size_t count) {\n"
+            "    int64_t total = 0;\n"
+            "    for (size_t index=0; index<count; ++index) total += values[index];\n"
+            "    return total;\n}\n",
+            encoding="utf-8",
+        )
+        source = self.directory / "native-slice.y"
+        source.write_text(
+            '#include c "slice.h"\n'
+            'extern c u64 bump(array_inout_i32 values);'
+            'extern c i64 sum(array_in_i32 values);'
+            'int update(int values[]){return bump(slice(values,1,len(values)-1));}'
+            'int read(const int values[]){return sum(slice(values,1,len(values)-1));}'
+            'auto values=[11,21,31,41];auto view=slice(values,0,3);'
+            'outnum(update(view));out(32);'
+            'outnum(values[0]);out(32);outnum(values[1]);out(32);'
+            'outnum(values[2]);out(32);outnum(values[3]);out(32);outnum(read(view));',
+            encoding="utf-8",
+        )
+        self.compile(source)
+        self.assert_run(self.run_native(), b"2 11 22 32 41 54")
+        source.write_text(
+            'extern c u64 bump(array_inout_i32 values);'
+            'int update(const int values[]){return bump(slice(values,1,len(values)-1));}',
+            encoding="utf-8",
+        )
+        result = self.cli(source, "--check")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(b"cannot pass a read-only view to a writable parameter", result.stderr)
+
+    def test_integer_literal_bases_and_separators_work_in_values_dimensions_and_cases(self):
+        source = self.directory / "integer-bases.y"
+        source.write_text(
+            '#define SIZE 0b100\n'
+            'enum Kind {First=0x10, Second};\n'
+            'int cells[SIZE]=[0x1,0b11,0o17,1_000];\n'
+            'int Upper=0O3;outnum(cells[Upper]);out(32);'
+            'switch(cells[0x02]){case 0O17:outnum(Second);break;default:out(88);}\n'
+            'out(32);outnum(cells[0B1]-0o1);out(32);'
+            'outnum(0xFFFF_FFFF_FFFF_FFFF);out(32);'
+            'outnum(-0x8000_0000_0000_0000);out(32);outnum(0x8000_0000_0000_0000);',
+            encoding="utf-8",
+        )
+        expected = b"1000 17 2 -1 -9223372036854775808 -9223372036854775808"
+        self.assert_run(self.cli(source, "-o", self.directory / "integer-bases.ir"), expected)
+        self.compile(source)
+        self.assert_run(self.run_native(), expected)
+
+        for literal in ("0b102", "0x", "123__45", "0x10000_0000_0000_0000", "-0x8000_0000_0000_0001"):
+            with self.subTest(literal=literal):
+                source.write_text(f'outnum({literal});', encoding="utf-8")
+                rejected = self.cli(source, "--check")
+                self.assertEqual((rejected.returncode, rejected.stdout), (1, b""))
+                self.assertIn(b"error:", rejected.stderr)
+                self.assertNotIn(b"Traceback", rejected.stderr)
+
+    def test_object_results_copy_complete_values_across_calls_and_defers(self):
+        source = self.directory / "object-results.y"
+        source.write_text(
+            'class Point{int x;Point snapshot(){return this;}int y;};\n'
+            'void change(ref Point point){point.x=99;point.y=98;}\n'
+            'Point forward(int choice){'
+            'switch(choice){case 0:return make(2,3);default:return make(5,7);}}\n'
+            'Point make(int x,int y=23){Point value;value.x=x;value.y=y;defer change(&value);return value;}\n'
+            'auto original=forward(0);Point copy=original.snapshot();change(&original);'
+            'Point replacement;replacement=forward(1);'
+            'auto points=[make(11,13),make(17,19)];'
+            'outnum(copy.x);out(32);outnum(copy.y);out(32);'
+            'outnum(replacement.x);out(32);outnum(replacement.y);out(32);'
+            'outnum(points[0].y+points[1].x);out(32);outnum(original.y);out(32);'
+            'auto optional=make(21);outnum(optional.y);', encoding="utf-8",
+        )
+        expected = b"2 3 5 7 30 98 23"
+        intermediate = self.directory / "object-results.ir"
+        self.assert_run(self.cli(source, "-o", intermediate), expected)
+        self.compile(source)
+        self.assert_run(self.run_native(), expected)
+        self.compile(intermediate, "--from-ir")
+        self.assert_run(self.run_native(), expected)
+
+        declaration = 'class Point{int x;int y;};'
+        for body, message in (
+            ('Point wrong(){return 1;}', b"return requires an object of type Point"),
+            ('Point wrong(int x){if(x){Point p;return p;}}', b"must return its object on every path"),
+            ('Point make(){Point p;return p;}outnum(make());', b"use an object-returning call"),
+            ('Point make(){Point p;return p;}int n=0;n=make();', b"assignment requires an object destination"),
+            ('Point make(){Point p;return p;}int address=&make;', b"needs a caller-provided result"),
+        ):
+            with self.subTest(body=body):
+                source.write_text(declaration + body, encoding="utf-8")
+                rejected = self.cli(source, "--check")
+                self.assertEqual((rejected.returncode, rejected.stdout), (1, b""))
+                self.assertIn(message, rejected.stderr)
+
+    def test_methods_use_complete_class_layout_and_can_create_their_own_type(self):
+        source = self.directory / "class-layout.y"
+        source.write_text(
+            'class Box{'
+            'Box copy(){return this.snapshot();}'
+            'int total(int bonus=this.extra){return later+bonus;}'
+            'int later=5;'
+            'Box snapshot(){return this;}'
+            'int extra=7;'
+            'Box initialized(){Box result;return result;}'
+            '};'
+            'Box box;box.later=11;'
+            'auto copy=box.copy();auto defaults=box.initialized();'
+            'outnum(copy.total());out(32);outnum(defaults.total());',
+            encoding="utf-8",
+        )
+        self.assert_run(self.cli(source), b"18 12")
+        self.compile(source)
+        self.assert_run(self.run_native(), b"18 12")
+
+    def test_object_parameters_copy_before_evaluating_the_next_argument(self):
+        source = self.directory / "object-arguments.y"
+        source.write_text(
+            'class Point{int x;real y;'
+            'real compare(Point other){other.x+=this.x;return to_real(other.x)+other.y;}};'
+            'Point original;original.x=1;original.y=.5;'
+            'outnum(sum(original,change(&original)));out(32);'
+            'outnum(original.x);out(32);'
+            'outnum(sum(make(7)));out(32);'
+            'outnum(original.compare(make(2)));'
+            'int change(ref Point item){item.x=99;return 2;}'
+            'Point make(int x){Point item;item.x=x;item.y=.25;return item;}'
+            'real sum(Point point,int delta=point.x){'
+            'point.x+=delta;return to_real(point.x)+point.y;}',
+            encoding="utf-8",
+        )
+        expected = b"3.5 99 14.25 101.25"
+        self.assert_run(self.cli(source), expected)
+        self.compile(source)
+        self.assert_run(self.run_native(), expected)
+
+        source.write_text(
+            'class Point{int x;};class Other{int x;};'
+            'int read(Point value){return value.x;}Other item;read(item);',
+            encoding="utf-8",
+        )
+        rejected = self.cli(source, "--check")
+        self.assertEqual(rejected.returncode, 1)
+        self.assertIn(b"argument requires an object of type Point", rejected.stderr)
+
+    def test_aggregate_conditionals_select_a_complete_value_and_skip_the_other_branch(self):
+        source = self.directory / "aggregate-choice.y"
+        source.write_text(
+            'class Point{int code;real value;};'
+            'Point build(int code){Point point;point.code=code;'
+            'point.value=to_real(code)+.25;return point;}'
+            'int calls=0;Point traced(int code){calls=calls*10+code;return build(code);}'
+            'Point choose(int flag){return (flag)?traced(4):traced(5);}'
+            'Point left=build(1);Point right=build(2);'
+            'Point copy=left;left.value=99.0;Point selected=(0)?left:right;'
+            'selected=(1)?choose(0):traced(9);'
+            'real use(Point value){return value.value;}'
+            'outnum(copy.value);out(32);outnum(use((0)?traced(8):selected));out(32);outnum(calls);out(32);'
+            'int a[2]=[7,8];int b[2]=[9,10];int c[2]=(1)?a:b;'
+            'int d[2];d=(0)?a:b;b[1]=0;'
+            'int count=0;int once(){count++;return 1;}'
+            'outnum(c[1]);out(32);outnum(d[1]);out(32);'
+            'outnum(len((once())?c:d));out(32);outnum(count);',
+            encoding="utf-8",
+        )
+        expected = b"1.25 5.25 5 8 10 2 1"
+        self.assert_run(self.cli(source), expected)
+        self.compile(source)
+        self.assert_run(self.run_native(), expected)
+
+        source.write_text("int a[2];int b[3];auto wrong=(1)?a:b;", encoding="utf-8")
+        rejected = self.cli(source, "--check")
+        self.assertEqual(rejected.returncode, 1)
+        self.assertIn(b"aggregate conditional branches require the same dimensions and type", rejected.stderr)
+
+    def test_fixed_array_results_preserve_shape_values_and_deferred_copy_order(self):
+        source = self.directory / "array-return.y"
+        source.write_text(
+            'class Point{int x;int y;'
+            'Point[2] twice(){return [this,this];}};'
+            'real[3] values(int start=2){return [start,start+1,4];}'
+            'real[3] choose(int flag){return (flag)?values(5):values();}'
+            'int[3] word(){return "中A";}'
+            'int[2] saved(ref int cells[2]){defer reset(&cells);return cells;}'
+            'void reset(ref int cells[2]){cells[1]=0;}'
+            'Point original;original.x=3;original.y=9;auto points=original.twice();original.y=0;'
+            'outnum(points[1].y);out(32);'
+            'real chosen[3];chosen=choose(1);outnum(chosen[1]);out(32);'
+            'outnum(len(word()));out(32);auto text=word();out(text[0]);out(32);'
+            'int cells[2]=[4,8];auto copied=saved(&cells);outnum(copied[1]);out(32);outnum(cells[1]);',
+            encoding="utf-8",
+        )
+        expected = "9 6 3 中 8 0".encode("utf-8")
+        intermediate = self.directory / "array-return.ir"
+        self.assert_run(self.cli(source, "-o", intermediate), expected)
+        self.compile(source)
+        self.assert_run(self.run_native(), expected)
+        self.compile(intermediate, "--from-ir")
+        self.assert_run(self.run_native(), expected)
+
+        for body, message in (
+            ("int[2] wrong(){return [1];}", b"return requires an array of type int[2]"),
+            ("int[2] wrong(int cells[2]){return cells;}", b"return requires an array with a known length"),
+            ("int[2] wrong(int x){if(x){return [1,2];}}", b"must return its array on every path"),
+            ("int[0] wrong(){return [];}", b"return array dimensions must be positive integers"),
+            ("int[0x2] wrong(){return [1,2];}outnum(wrong());", b"use an array-returning call"),
+            ("int wrong(){return [1,2];}", b"function with an array return type"),
+        ):
+            with self.subTest(body=body):
+                source.write_text(body, encoding="utf-8")
+                rejected = self.cli(source, "--check")
+                self.assertEqual(rejected.returncode, 1)
+                self.assertIn(message, rejected.stderr)
+
+    def test_auto_functions_infer_objects_array_shapes_and_strings(self):
+        source = self.directory / "auto-aggregate-return.y"
+        source.write_text(
+            'class Point{auto copy(){return this;}int x;real y;};'
+            'auto forward(int code){return point(code);}'
+            'auto point(int code){Point p;p.x=code;p.y=to_real(code)+.5;return p;}'
+            'auto measure(int flag){if(flag){return [1,2.5];}return [3.0,4];}'
+            'auto text(){return "中文";}'
+            'auto p=forward(3);auto q=p.copy();p.x=9;'
+            'auto counts=measure(1);auto name=text();'
+            'outnum(q.x);out(32);outnum(q.y);out(32);outnum(counts[1]);out(32);outnum(len(name));',
+            encoding="utf-8",
+        )
+        expected = b"3 3.5 2.5 3"
+        self.assert_run(self.cli(source), expected)
+        self.compile(source)
+        self.assert_run(self.run_native(), expected)
+
+        for body, message in (
+            ("auto wrong(int x){if(x){return [1,2];}return [3];}", b"returns both int[2] and int[1]"),
+            ("auto wrong(){return [];}", b"cannot infer the type of an empty array"),
+            ("auto wrong(int x){if(x){return [1,2];}}", b"must return its array on every path"),
+            ("auto wrong(int cells[2]){return cells;}", b"return requires an array with a known length"),
+        ):
+            with self.subTest(body=body):
+                source.write_text(body, encoding="utf-8")
+                rejected = self.cli(source, "--check")
+                self.assertEqual(rejected.returncode, 1)
+                self.assertIn(message, rejected.stderr)
+
+    def test_forward_auto_results_resolve_fields_methods_lengths_and_nested_shapes(self):
+        source = self.directory / "forward-layouts.y"
+        source.write_text(
+            'class Box{auto get(){return this.value;}real value;};'
+            'auto box=make();auto field=box.value;auto method=box.get();'
+            'auto count=len(numbers());auto entries=numbers();auto indexed=entries[1];'
+            'auto table=[numbers(),numbers()];'
+            'int total=0;for(auto item in numbers()){total+=item;}'
+            'auto estimate=measure();auto selected=choose(0);'
+            'outnum(field);out(32);outnum(method);out(32);outnum(count);out(32);'
+            'outnum(indexed);out(32);outnum(table[1][2]);out(32);outnum(total);out(32);'
+            'outnum(estimate);out(32);outnum(selected[1]);'
+            'auto measure(){auto result=make();return result.value+.5;}'
+            'auto choose(int flag){return (flag)?numbers():other();}'
+            'auto make(){Box result;result.value=3.25;return result;}'
+            'auto numbers(){return [7,8,9];}'
+            'auto other(){return [1,2,3];}',
+            encoding="utf-8",
+        )
+        expected = b"3.25 3.25 3 8 9 24 3.75 2"
+        self.assert_run(self.cli(source), expected)
+        self.compile(source)
+        self.assert_run(self.run_native(), expected)
+
+    def test_deferred_layout_keeps_the_bindings_visible_at_the_original_expression(self):
+        source = self.directory / "deferred-layout-scope.y"
+        source.write_text(
+            'class Box{int item;};int count=2;'
+            'auto chosen=pair();outnum(chosen[1]);'
+            'auto pair(){auto box=make();auto values=[box.item,count];'
+            'real count=.5;return values;}'
+            'auto make(){Box box;box.item=11;return box;}',
+            encoding="utf-8",
+        )
+        self.assert_run(self.cli(source), b"2")
+        self.compile(source)
+        self.assert_run(self.run_native(), b"2")
+
+    def test_return_value_access_reads_fields_and_checks_array_indices(self):
+        source = self.directory / "return-value-access.y"
+        source.write_text(
+            'class Point{int x;real y;};class Pair{Point items[2];};'
+            'auto row=matrix()[1];auto part=make(3).y;'
+            'int calls=0;int rowIndex(){calls=calls*10+1;return 1;}'
+            'int colIndex(){calls=calls*10+2;return 1;}'
+            'auto value=matrix()[rowIndex()][colIndex()];'
+            'auto named=bundle().items[1].x;int length=len(matrix()[0]);'
+            'outnum(row[0]);out(32);outnum(part);out(32);outnum(value);out(32);'
+            'outnum(named);out(32);outnum(length);out(32);outnum(calls);'
+            'auto make(int x){Point p;p.x=x;p.y=to_real(x)+.5;return p;}'
+            'auto matrix(){return [[1,2],[3,4]];}'
+            'auto bundle(){Pair pair;pair.items[0]=make(7);pair.items[1]=make(9);return pair;}',
+            encoding="utf-8",
+        )
+        expected = b"3 3.5 4 9 2 12"
+        self.assert_run(self.cli(source), expected)
+        self.compile(source)
+        self.assert_run(self.run_native(), expected)
+
+        source.write_text("auto values(){return [1,2];}outnum(values()[2]);", encoding="utf-8")
+        rejected = self.cli(source, "--check")
+        self.assertEqual(rejected.returncode, 1)
+        self.assertIn(b"array index 2 out of range", rejected.stderr)
+        source.write_text("auto values(){return [1,2];}int i=2;outnum(values()[i]);", encoding="utf-8")
+        interpreted = self.cli(source)
+        self.assertEqual(interpreted.returncode, 1)
+        self.assertIn(b"array index out of bounds (index 2, size 2)", interpreted.stderr)
+        self.compile(source)
+        native = self.run_native()
+        self.assertEqual(native.returncode, 1)
+        self.assertIn(b"array index out of bounds (index 2, size 2)", native.stderr)
+
+    def test_returned_objects_support_chained_methods_and_default_arguments(self):
+        source = self.directory / "return-methods.y"
+        source.write_text(
+            'int calls=0;class Point{int x;real y;'
+            'auto moved(int delta=2){Point copy=this;copy.x+=delta;return copy;}'
+            'auto record(Point other,int extra=1){return to_real(this.x+other.x+extra)+this.y;}'
+            'int[2] coordinates(){return [this.x,to_int(this.y)];}'
+            'void count(){calls+=this.x;}};'
+            'outnum(make(4).moved().moved(3).x);out(32);'
+            'outnum(make(4).record(make(2),1));out(32);'
+            'make(2).moved().count();outnum(calls);out(32);'
+            'outnum(points()[1].moved(4).coordinates()[0]);'
+            'auto make(int x){Point p;p.x=x;p.y=.25;return p;}'
+            'auto points(){return [make(3),make(5)];}',
+            encoding="utf-8",
+        )
+        expected = b"9 7.25 4 9"
+        self.assert_run(self.cli(source), expected)
+        self.compile(source)
+        self.assert_run(self.run_native(), expected)
+
+        source.write_text(
+            'class Point{int x;void clear(){this.x=0;}};'
+            'Point make(){Point result;return result;}auto wrong=make().clear();',
+            encoding="utf-8",
+        )
+        rejected = self.cli(source, "--check")
+        self.assertEqual(rejected.returncode, 1)
+        self.assertIn(b"void function 'Point.clear' does not produce a value", rejected.stderr)
+
+    def test_default_parameters_evaluate_only_missing_values_in_the_callee_scope(self):
+        source = self.directory / "default-arguments.y"
+        source.write_text(
+            '#include <thread.y>\nint evaluations=0;int base=12;'
+            'int next(){evaluations++;return base+evaluations;}'
+            'outnum(add(2));out(32);outnum(add(2,0));out(32);outnum(evaluations);out(32);'
+            'int add(int first,int second=next(),int third=first+second){return first+second+third;}'
+            'class Counter{real current;real get(real value=this.current,real scale=2){return value*scale;}};'
+            'Counter counter;counter.current=1.25;outnum(counter.get());out(32);outnum(counter.get(1.5,3));'
+            'int shadow(){int base=99;return add(1);}out(32);outnum(shadow());out(32);outnum(evaluations);'
+            'Thread worker;worker.init();worker.start(&bump,4);int result[1];worker.join(result);'
+            'int bump(int value=100){return value+5;}out(32);outnum(result[0]);',
+            encoding="utf-8",
+        )
+        expected = b"30 4 1 2.5 4.5 30 2 9"
+        self.assert_run(self.cli(source, "-o", self.directory / "default-arguments.ir"), expected)
+        self.compile(source)
+        self.assert_run(self.run_native(), expected)
+
+        for text, message in (
+            ('int f(int optional=1,int required){return required;}', b"must come after required parameters"),
+            ('int f(int required,int optional=1){return required+optional;}outnum(f());', b"expects 1 to 2 arguments"),
+            ('int f(int optional=1){return optional;}outnum(f(2,3));', b"expects 0 to 1 arguments"),
+        ):
+            with self.subTest(text=text):
+                source.write_text(text, encoding="utf-8")
+                rejected = self.cli(source, "--check")
+                self.assertEqual((rejected.returncode, rejected.stdout), (1, b""))
+                self.assertIn(message, rejected.stderr)
+
+    def test_string_argument_temporaries_survive_nested_calls_and_default_values(self):
+        source = self.directory / "string-arguments.y"
+        source.write_text(
+            '#include <stdio.y>\n#include <real.y>\n'
+            'int first(int text[256]){return text[0];}'
+            'int score(int left=first("A"),int right=left+2){return left+right;}'
+            'void show(int prefix,int word[256],int width){out(prefix);print_str(word,width);}'
+            'show(first("X"),"中🙂",len("中🙂"));out(32);'
+            'outnum(score());out(32);outnum(score(3,4));out(32);outnum(len(""));out(32);'
+            'real value;outnum(parse_real("-1.25",5,&value));out(32);outnum(value);',
+            encoding="utf-8",
+        )
+        expected = "X中🙂 132 7 1 1 -1.25".encode("utf-8")
+        self.assert_run(self.cli(source, "-o", self.directory / "string-arguments.ir"), expected)
+        self.compile(source)
+        self.assert_run(self.run_native(), expected)
+
+        source.write_text(
+            '#include c <string.h>\nextern c u64 byteLength(cstr text) as strlen;'
+            'outnum(byteLength("中🙂",len("中🙂")-1));', encoding="utf-8",
+        )
+        self.compile(source)
+        self.assert_run(self.run_native(), b"7")
+
+    def test_auto_aggregate_assignment_copies_all_cells_and_evaluates_each_index_once(self):
+        source = self.directory / "aggregate-assignment.y"
+        source.write_text(
+            'class Pair {int x;int y;};Pair first;Pair second;second.x=7;second.y=9;'
+            'auto object=first;object=second;second.y=0;first=object;'
+            'auto cells=[1,2,3];auto replacement=[4,5,6];cells=replacement;replacement[2]=0;'
+            'auto matrix=[[1,2],[10,20]];int calls=0;'
+            'int destination(){calls=calls*10+1;return 0;}'
+            'int origin(){calls=calls*10+2;return 1;}'
+            'matrix[destination()]=matrix[origin()];matrix[1][1]=0;cells=cells;'
+            'outnum(object.x);out(32);outnum(object.y);out(32);outnum(cells[2]);out(32);'
+            'outnum(matrix[0][0]);out(32);outnum(matrix[0][1]);out(32);outnum(calls);'
+            'cells=[cells[2],cells[1],cells[0],];matrix[1]=[matrix[0][1],matrix[0][0]];'
+            'int annotated[2];annotated=[cells[0],cells[2]];'
+            'out(32);outnum(annotated[0]);out(32);outnum(annotated[1]);'
+            'out(32);outnum(matrix[1][0]);out(32);outnum(matrix[1][1]);out(32);outnum(first.y);',
+            encoding="utf-8",
+        )
+        expected = b"7 9 6 10 20 21 6 4 20 10 9"
+        self.assert_run(self.cli(source, "-o", self.directory / "assignment.ir"), expected)
+        self.compile(source)
+        self.assert_run(self.run_native(), expected)
+
+    def test_auto_array_literals_infer_dimensions_and_evaluate_elements_in_order(self):
+        source = self.directory / "array-inference.y"
+        source.write_text(
+            'int calls=0;auto nextValue(){calls++;return calls;}'
+            'auto table=[[nextValue(),nextValue(),],[nextValue(),nextValue()],];'
+            'auto row=table[nextValue()-4];auto pairs=[table[0],table[1]];table[1][0]=0;'
+            'auto words=["甲","乙"];'
+            'int explicit[2]=[8,9];'
+            'class Entry { auto caption="蓝"; auto scores=[5,6]; int len(){return this.scores[0];} };'
+            'Entry entry;auto copied=[entry,entry];entry.scores[1]=1;'
+            'int sum=0;for(auto index=0;index<len(explicit);index++){sum+=explicit[index];}'
+            'outnum(table[0][1]);out(32);outnum(table[1][1]);out(32);'
+            'outnum(explicit[1]);out(32);out(words[1][0]);out(32);'
+            'out(copied[1].caption[0]);out(32);outnum(copied[1].scores[1]);out(32);outnum(sum);out(32);'
+            'outnum(row[0]);out(32);outnum(pairs[1][0]);out(32);outnum(calls);out(32);'
+            'auto width=len(table[nextValue()-5]);outnum(width);out(32);outnum(calls);out(32);'
+            'auto method=entry.len();outnum(method);',
+            encoding="utf-8",
+        )
+        expected = "2 4 9 乙 蓝 6 17 3 3 5 2 6 5".encode("utf-8")
+        self.assert_run(self.cli(source, "-o", self.directory / "array.ir"), expected)
+        self.compile(source)
+        self.assert_run(self.run_native(), expected)
+        entries = ",".join(map(str, range(2048)))
+        source.write_text(f"auto values=[{entries}];outnum(values[len(values)-1]);", encoding="utf-8")
+        self.assert_run(self.cli(source, "-o", self.directory / "large-array.ir"), b"2047")
+
+    def test_array_loop_copy_and_reference_bindings(self):
+        source = self.directory / "array-loop.y"
+        source.write_text(
+            'auto matrix=[[1,2,3],[4,5,6]];int sum=0;'
+            'for(auto row in matrix){'
+            'for(auto item in row){if(item==2){continue;}if(item==5){break;}sum+=item;}'
+            'row[0]=0;}'
+            'int calls=0;int nextRow(){calls++;return 1;}int others=0;'
+            'for(auto item in matrix[nextRow()]){others+=item;}'
+            'auto readings=[7,8];int shadow=0;'
+            'for(auto readings in readings){shadow+=readings;}'
+            'class Point {int x;int y;void raiseY(){this.y+=3;}};Point point;point.x=10;point.y=20;'
+            'auto points=[point,point];int pairs=0;'
+            'for(auto item in points){pairs+=item.y;item.y=0;}'
+            'outnum(sum);out(32);outnum(matrix[0][0]);out(32);outnum(others);out(32);'
+            'outnum(calls);out(32);outnum(shadow);out(32);outnum(pairs);out(32);outnum(points[0].y);'
+            'for(ref row in (matrix)){row[0]+=10;for(ref cell in row){cell++;}}'
+            'for(ref item in points){item.raiseY();}'
+            'int first(int data[3]){return data[0];}'
+            'int total=0;for(ref row in matrix){total+=first(row);}'
+            'out(32);outnum(matrix[0][0]);out(32);outnum(matrix[1][2]);out(32);'
+            'outnum(points[1].y);out(32);outnum(total);',
+            encoding="utf-8",
+        )
+        expected = b"8 1 15 1 15 40 20 12 7 23 27"
+        self.assert_run(self.cli(source, "-o", self.directory / "loop.ir"), expected)
+        self.compile(source)
+        self.assert_run(self.run_native(), expected)
+        debug_ir = self.directory / "loop-debug.ir"
+        exported = self.cli(source, "--target", "ir", "--debug-symbols", "-o", debug_ir)
+        self.assertEqual(exported.returncode, 0, exported.stderr)
+        self.assertRegex(debug_ir.read_bytes(), rb"// y-block \d+ \d+ \d+ row \d+ ref 3")
 
     def test_multidimensional_arrays_use_row_major_constant_addresses(self):
         source = self.directory / "matrix.y"
@@ -5753,6 +14227,28 @@ class NativeTests(unittest.TestCase):
         with self.assertRaisesRegex(NativeError, "did not produce"):
             check_executable(self.program, WINDOWS)
 
+    def test_arm64_linux_toolchain_flags_and_elf_machine(self):
+        self.assertEqual(compiler_command(LINUX_ARM64, "zig"), ["zig", "cc", "-target", "aarch64-linux-musl", "-static"])
+        self.assertEqual(compiler_command(LINUX_ARM64, "aarch64-linux-gnu-gcc"), ["aarch64-linux-gnu-gcc"])
+        self.assertEqual(compiler_command(LINUX_ARM64, "zig", linux_libc="glibc"),
+                         ["zig", "cc", "-target", "aarch64-linux-gnu"])
+        self.assertEqual(compiler_command(LINUX_ARM64, "zig", dynamic_linux=True, linux_libc="musl"),
+                         ["zig", "cc", "-target", "aarch64-linux-musl", "-static"])
+        with self.assertRaisesRegex(NativeError, "requires a Zig toolchain"):
+            compiler_command(LINUX_ARM64, "aarch64-linux-gnu-gcc", linux_libc="musl")
+        with self.assertRaisesRegex(NativeError, "Linux executable target"):
+            compiler_command(WINDOWS, "zig", linux_libc="glibc")
+        with patch("src.native.sys.platform", "linux"), patch("src.native.platform.machine", return_value="aarch64"):
+            self.assertEqual(host_target(), LINUX_ARM64)
+        elf = bytearray(121)
+        elf[:7] = b"\x7fELF\x02\x01\x01"
+        pack_into("<HHIQQQIHHH", elf, 16, 2, 183, 1, 4096, 64, 0, 0, 64, 56, 1)
+        pack_into("<IIQQQQQQ", elf, 64, 1, 5, 120, 4096, 4096, 1, 1, 1)
+        self.program.write_bytes(elf)
+        check_executable(self.program, LINUX_ARM64)
+        with self.assertRaisesRegex(NativeError, "did not produce"):
+            check_executable(self.program, LINUX)
+
     def test_truncated_executables_never_replace_previous_output(self):
         elf = bytearray(64)
         elf[:7] = b"\x7fELF\x02\x01\x01"
@@ -5770,7 +14266,7 @@ class NativeTests(unittest.TestCase):
             with self.subTest(target=target):
                 self.program.write_bytes(b"previous output")
 
-                def emit_truncated(args):
+                def emit_truncated(args, **kwargs):
                     Path(args[-1]).write_bytes(truncated)
 
                 with patch("src.native.run_compiler", side_effect=emit_truncated):

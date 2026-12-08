@@ -24,6 +24,18 @@ yc run --vm csv_fields.y
 
 第二行的“刀,尺”按一个字段报告，第三行的第二列是空字段。若只是对 \cmd{,} 做文本拆分，带引号的逗号也会成为分隔符，结构就会错位。CSV 到 Y 值转换时需要同时核对行尾、列号和返回状态。
 
+\section{读取使用分号或制表符的表格}
+
+\cmd{std.csv} 默认为逗号分隔。用 \cmd{delimiter=";"} 读取分号分隔的表格，也可把分隔符设为制表符。文件中的 \cmd{"设备;编号"} 仍是一个字段，因为引号内的分号属于内容。
+
+\source{examples/workbook/fixtures/semicolon.csv}
+\source{examples/workbook/csv_delimiter.y}
+% yc-doctest: examples/workbook/csv_delimiter.y => observations/csv-delimiter.txt
+
+\source{observations/csv-delimiter.txt}
+
+写文件时也可以给 \cmd{csv::create} 同样的分隔符。写完整行后调用 \cmd{finish()} 发布文件。分隔符必须是单个 ASCII 字符，引号、空字节、回车和换行用于语法或记录边界。传入这些字符时，读写入口会返回参数错误。
+
 \section{用统计函数读取固定样本与子区间}
 
 已有实数数组或切片可直接传给 \Verb|#include <statistics.y>| 的函数。例子选用三个值使平均数和方差便于手算，并在同一个程序中打印前两项的平均数。

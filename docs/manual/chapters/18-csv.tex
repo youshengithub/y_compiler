@@ -1,0 +1,61 @@
+\chapter{流式处理 CSV 与数值摘要}\label{ch:csv-lab}
+
+很多应用最终只需要从数据中提取几列并生成摘要。对轻量场景，先确保输入边界、转义和坏行处理符合约定，再决定是否引入额外数据处理库。这个例子对包含逗号的带引号字段使用现成 CSV 阅读器，随后计算一个实数摘要。
+
+\section{读出带引号的列、空字段和行边界}
+
+手册的输入表包含普通汉字、带逗号的字段和空字段。输入采用 UTF-8。\cmd{CsvReader} 可按字段读取缓冲区，并通过 \cmd{row_ended()} 告诉调用者何时结束一条记录。
+
+\noindent\cmd{fixtures/checklist.csv}
+
+\source{examples/workbook/fixtures/checklist.csv}
+
+\noindent\cmd{csv_fields.y}
+
+\source{examples/workbook/csv_fields.y}
+
+\begin{terminal}
+yc run --vm csv_fields.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/csv-fields.txt}
+
+第二行的“刀,尺”按一个字段报告，第三行的第二列是空字段。若只是对 \cmd{,} 做文本拆分，带引号的逗号也会成为分隔符，结构就会错位。CSV 到 Y 值转换时需要同时核对行尾、列号和返回状态。
+
+\section{用统计函数读取固定样本与子区间}
+
+已有实数数组或切片可直接传给 \Verb|#include <statistics.y>| 的函数。例子选用三个值使平均数和方差便于手算，并在同一个程序中打印前两项的平均数。
+
+\noindent\cmd{sample_statistics.y}
+
+\source{examples/workbook/sample_statistics.y}
+
+\begin{terminal}
+yc run --vm sample_statistics.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/sample-statistics.txt}
+
+方差函数第二个参数传 1 时按样本计算。为零项和一项输入单独约定预期结果。多平台测试按业务允许误差核对浮点末位。
+
+\section{附加样本与查找排序位置}
+
+收集数量不定的整数时，可用 \cmd{algorithm.y} 的 \cmd{IntVector}，再按有序下标读取和查找。
+
+\noindent\cmd{integer_vector.y}
+
+\source{examples/workbook/integer_vector.y}
+
+\begin{terminal}
+yc run --vm integer_vector.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/integer-vector.txt}
+
+两个 4 排序后相邻。摘要可指定排序，原始记录仍保留输入顺序。

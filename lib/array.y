@@ -69,12 +69,9 @@ void array_reverse(int arr[256], int n){
     }
 }
 
-// ── array_copy: 复制数组 src → dst ──
+// ── array_copy: 复制数组 src → dst，支持重叠 ──
 void array_copy(int dst[256], int src[256], int n){
-    int i;
-    for(i=0;i<n;i++){
-        dst[i]=src[i];
-    }
+    array_move(dst,src,n);
 }
 
 // ── bubble_sort: 冒泡排序 ──

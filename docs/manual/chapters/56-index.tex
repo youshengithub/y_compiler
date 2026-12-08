@@ -1,0 +1,94 @@
+\chapter{术语、主题索引与复现路径}\label{ch:index}
+
+\section{术语}
+\begin{description}
+  \item[ABI] 二进制接口约定。包括参数与返回值传递、类型宽度、链接符号及目标架构。用错 ABI 时，即使源码可以编译，仍可能无法链接或正确运行。
+  \item[FFI] 调用另一种语言接口的机制。Y 用外部声明及适配层连接 C/C++。头文件、原生库和目标工具链共同决定接口。
+  \item[IR] 供编译器各阶段传递的中间表示。Y 的文本 IR 可在 VM 中执行，也可降级为 C。它保留指令、跳转和可选的调试信息。
+  \item[VM] 执行 Y IR 的虚拟机。便于直接观察源码对应的指令、运行状态和调试变量。
+  \item[LSP] 编辑器与语言服务交换诊断和符号的协议。\cmd{yc lsp} 提供 Y 侧服务。
+  \item[DAP] 调试器和编辑器之间的调试接口协议。调试任务通常由 VS Code 扩展连到 VM 或原生后端。
+  \item[拥有者] 负责释放资源的对象。资源的借用者可访问数据，使用期限取决于拥有者的有效范围。
+  \item[锁文件] 供恢复动作使用的精确版本与摘要记录。库锁与环境锁各负责一部分前置条件。
+  \item[包索引] 静态服务提供的库目录，说明有哪些名称、版本和包摘要。
+  \item[应用清单] 发布目录中的 \cmd{application.json}，记录目标、入口程序和已发布文件摘要。
+\end{description}
+
+\section{语言与标准库主题}
+\begin{multicols}{2}
+\raggedright
+\begin{description}
+  \item[数组与切片] \pageref{ch:arrays-lab}
+  \item[类型推导] \pageref{ch:generic-lab}
+  \item[布尔逻辑与短路] \pageref{ch:control-lab}
+  \item[类、方法、引用] \pageref{ch:objects-lab}
+  \item[具名参数] \pageref{ch:generic-lab}
+  \item[函数值与回调] \pageref{ch:callbacks-lab}
+  \item[错误、清理、借用] \pageref{ch:error-lab}
+  \item[Result 与 Option] \pageref{ch:data}
+  \item[文本和 UTF-8] \pageref{ch:text-lab}
+  \item[标准输入和选项] \pageref{ch:cli-io-lab}
+  \item[目录和文件] \pageref{ch:fs-lab}
+  \item[字节和 CRC32] \pageref{ch:bytes-lab}
+  \item[整数范围和实数] \pageref{ch:numeric-lab}
+  \item[CSV 和统计] \pageref{ch:csv-lab}
+  \item[JSON 和事件] \pageref{ch:json-lab}
+  \item[包含与宏] \pageref{ch:preprocess-lab}
+  \item[本地线程与同步] \pageref{ch:concurrency-lab}
+  \item[UTC 与时间戳] \pageref{ch:time-lab}
+  \item[标准模块接口] \pageref{ch:stdlib-reference}
+  \item[语法速查] \pageref{ch:syntax-reference}
+\end{description}
+\end{multicols}
+
+\section{构建、调试与交付主题}
+\begin{multicols}{2}
+\raggedright
+\begin{description}
+  \item[安装和第一个程序] \pageref{ch:start}
+  \item[项目清单和入口] \pageref{ch:project-lab}
+  \item[库包与依赖图] \pageref{ch:package-lab}、\pageref{ch:solver-lab}
+  \item[镜像与候选选择] \pageref{ch:registry-lab}
+  \item[环境与原生探针] \pageref{ch:environment-lab}
+  \item[离线恢复] \pageref{ch:restore-lab}
+  \item[格式化与诊断] \pageref{ch:fmt-lab}
+  \item[项目测试] \pageref{ch:testing-lab}
+  \item[IR 与运行时] \pageref{ch:ir-lab}
+  \item[VM 调试和性能统计] \pageref{ch:vm-debug-lab}
+  \item[原生构建和交付] \pageref{ch:native-build-lab}
+  \item[C 绑定与错误检查] \pageref{ch:c-ffi-lab}
+  \item[C++ 对象和重载] \pageref{ch:cpp-lab}
+  \item[绑定生成配方] \pageref{ch:bind-lab}
+  \item[原生值和定长缓冲] \pageref{ch:cpp-values-lab}、\pageref{ch:spans-lab}
+  \item[Windows 构建] \pageref{ch:windows-lab}
+  \item[Linux 构建] \pageref{ch:linux-lab}
+  \item[VS Code 调试] \pageref{ch:vscode-lab}
+  \item[语言服务器] \pageref{ch:lsp-lab}
+  \item[CI 与摘要] \pageref{ch:ci-lab}
+  \item[体积与缓存] \pageref{ch:measurement-lab}
+  \item[最小报告] \pageref{ch:triage-lab}
+  \item[编译器与源码地图] \pageref{ch:compiler-lab}
+  \item[构建 wheel 与 VSIX] \pageref{ch:tools-release}
+  \item[命令行速查] \pageref{ch:cli-reference}
+\end{description}
+\end{multicols}
+
+\section{完整案例导航}
+\begin{description}
+  \item[跨平台笔记程序] 第~\ref{ch:sqlite-upstream}~章介绍 SQLite 和 fmt 模块，第~\ref{ch:sqlite-delivery}~章完成应用发布与坏路径测试。
+  \item[原生统一故障处理] 第~\ref{ch:foreign-errors-lab}~章用同一个 \cmd{catch} 捕获 C 状态码和 C++23 的 \cmd{expected}。
+  \item[逐行文本账单] 第~\ref{ch:bill-lab}~章将参数、文件、解析、错误码、测试与交付组合成纯 Y 应用。
+  \item[补充练习] 第~\ref{ch:worked-solutions}~章给出四个独立练习和核对结果。
+\end{description}
+
+\section{随书文件怎样重跑}
+LaTeX 的入口是 \cmd{manual.tex}，各章在 \cmd{chapters/}，相同的可运行源文件在 \cmd{examples/}，分章实测文字在 \cmd{observations/}。带原生依赖需要本机工具链或对应的发行包。纯 Y 例子可单独复制到临时目录，用 \cmd{yc check} 和 \cmd{yc run --vm} 验证。
+
+书内实验命令默认从所述案例目录执行。为避免污染真实项目，带文件写入、锁定或发布的案例建议在临时副本上运行。对带预期错误的例子，先读案例说明，再比较实测标准错误和进程状态。实测记录中的机器路径用示例目录标识代替，排版可能分行。自动工具应使用自己采集的原始输出。
+
+需要自行排版时，在手册目录使用 XeLaTeX 编译两次。Windows 默认使用微软雅黑与宋体，其他平台可准备 Noto CJK 或重设入口文件中的字体宏。TeX 发行版需要提供 \cmd{geometry}、\cmd{xcolor}、\cmd{fancyhdr}、\cmd{fancyvrb}、\cmd{multicol} 和 \cmd{hyperref}。
+
+\begin{terminal}
+xelatex -halt-on-error -interaction=nonstopmode manual.tex
+xelatex -halt-on-error -interaction=nonstopmode manual.tex
+\end{terminal}

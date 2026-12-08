@@ -18,7 +18,7 @@ jobs:
           - os: windows-latest
             executable: terminal.exe
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: 90
     defaults:
       run:
         shell: bash
@@ -36,7 +36,14 @@ jobs:
         run: |
           python -X utf8 tests/test_all.py
           python -X utf8 tests/test_e2e.py
-          python -X utf8 -m unittest -v tests.test_cache tests.test_diagnostics tests.test_ir tests.test_native tests.test_remote_admin tests.test_remote_desktop
+          python -X utf8 -m unittest -v \
+            tests.test_cache tests.test_diagnostics tests.test_ir tests.test_editor \
+            tests.test_usability tests.test_text_boundaries tests.test_unicode_case tests.test_collection_contracts tests.test_value_semantics \
+            tests.test_library_contracts tests.test_numeric_contracts \
+            tests.test_data_formats tests.test_json_document tests.test_calendar_contracts tests.test_library_reliability \
+            tests.test_library_versions tests.test_library_resolution tests.test_library_catalogs \
+            tests.test_project_tools tests.test_line_coverage tests.test_windows_test_job \
+            tests.test_native tests.test_remote_admin tests.test_remote_desktop
       - name: Reuse cached GCC runtime and program objects
         if: runner.os == 'Linux'
         run: |
@@ -62,6 +69,7 @@ jobs:
           mkdir -p output/installed-smoke
           cd output/installed-smoke
           yc --version
+          python -P -m ycompiler --version
           yc ../../examples/terminal.y --target ir -o sample.ir
           yc --from-ir sample.ir --target native -o '${{ matrix.executable }}'
           test "$(printf 'Y\n' | './${{ matrix.executable }}')" = 'Enter your name: Hello, Y'

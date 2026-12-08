@@ -1,5 +1,11 @@
 \chapter{在 CI 里验证构建与发行文件}\label{ch:ci-lab}
 
+\section{检查手册的运行输出}
+
+从仓库根目录运行 \cmd{yc doctest "manual book"}，会执行手册中标记过的示例，比较退出状态、标准输出和错误输出。Windows 可加 \cmd{--target both --cc cl}，同时验证虚拟机和 MSVC 原生程序。
+
+在 LaTeX 源码的注释中，用 \verb|% yc-doctest: examples/workbook/yield_lines.y =>| 接 \cmd{observations/yield-lines.txt} 指定源码与输出记录，标记写成一行。路径相对于手册目录，示例的工作目录也是手册目录。输出不一致会报告实际输出，并返回非零退出状态。更新示例后，从实际运行结果更新记录，再验证一次。
+
 持续集成让每次改动接受同样的验证。对有原生依赖的项目，运行器应安装对应平台的工具链并恢复锁。生成物还有独立的检查，包括测试 XML、应用清单和真正可启动的目录。
 
 \section{把本地能运行的步骤变成 CI 顺序}

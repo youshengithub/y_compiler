@@ -2,6 +2,17 @@
 
 JSON 的引号、值类型和容器层级是数据协议的一部分。直接用字符串拼接产生 JSON 可能漏掉必要转义，逐项解析也需要区分对象、键、数字与数组结束。Y 标准库提供了相应的读写工具。
 
+\section{直接输出基本值与数组}
+
+用 \cmd{json::stringify} 编码文本、整数、实数、布尔值和这些类型的一维数组或切片。函数返回拥有型文本，可在保存的文本仍有效时通过 \cmd{view()} 输出。下面分别编码一个有符号的零和一组水果名称。
+
+\source{examples/workbook/json_values.y}
+% yc-doctest: examples/workbook/json_values.y => observations/json-values.txt
+
+\source{observations/json-values.txt}
+
+直接传入浮点数时，负零输出为 \cmd{-0.0}，支持有符号零的消费者可以恢复其符号。非有限的浮点数会返回错误。要写 UTF-8 文件可用 \cmd{json::write_file(path, value)?}，完整编码并写入成功后才会替换目标文件。\cmd{json::parse_file} 能读取文件开头的 UTF-8 字节顺序标记，也可以读没有标记的 UTF-8。
+
 \section{构建一段结构化输出}
 
 先开始对象，再分别写入键和值。关闭对象后把完整内容复制到缓冲区。成功标志需要由后续读写逻辑解释，输出生成程序也应检查每个新字段是否符合当前容器状态。

@@ -322,14 +322,14 @@ def test_ir_negative_jmp():
 
 def test_compiler_dim():
     """DIM: 变量声明"""
-    from src.token_ana import y_token, varea, token_type
-    import src.Compile_tree as Compile_tree
+    from src.frontend.tokens import y_token, varea, token_type
+    from src.frontend import codegen
 
     area = varea(None, True, "Main")
     area.append_var(y_token(token_type.structure, "int", 1))
     area.append_var(y_token(token_type.structure, "double", 1))
 
-    code, area = Compile_tree.Complie("DIM", "$TYPE$$EMPTY$$TOKEN$", ["int", "x"], [], area)
+    code, area = codegen.Complie("DIM", "$TYPE$$EMPTY$$TOKEN$", ["int", "x"], [], area)
     tk = area.find_token("x")
     check("DIM int x: token注册", tk is not None)
     check("DIM int x: kind=variable", tk.kind == token_type.variable)
@@ -339,16 +339,16 @@ def test_compiler_dim():
 
 def test_compiler_dim_string():
     """DIM 带字符串初值: start_pos 应为 int"""
-    from src.token_ana import y_token, varea, token_type
-    import src.Compile_tree as Compile_tree
+    from src.frontend.tokens import y_token, varea, token_type
+    from src.frontend import codegen
 
     area = varea(None, True, "Main")
     area.append_var(y_token(token_type.structure, "int", 1))
 
     # 先占位
-    Compile_tree.Complie("DIM", "$TYPE$$EMPTY$$TOKEN$", ["int", "x"], [], area)
+    codegen.Complie("DIM", "$TYPE$$EMPTY$$TOKEN$", ["int", "x"], [], area)
 
-    code, area = Compile_tree.Complie("DIM", "$TYPE$$EMPTY$$TOKEN$=$STRING$", ["int", "s", "AB"], [], area)
+    code, area = codegen.Complie("DIM", "$TYPE$$EMPTY$$TOKEN$=$STRING$", ["int", "s", "AB"], [], area)
     tk = area.find_token("s")
     check("DIM+STRING: token注册", tk is not None)
     check("DIM+STRING: start_pos是int", isinstance(tk.start_pos, int))
@@ -357,8 +357,8 @@ def test_compiler_dim_string():
 
 def test_compiler_if_no_else():
     """IF: 纯if语句（无else）不崩溃"""
-    from src.token_ana import varea, y_token, token_type
-    import src.Compile_tree as Compile_tree
+    from src.frontend.tokens import varea, y_token, token_type
+    from src.frontend import codegen
 
     area = varea(None, True, "Main")
     area.append_var(y_token(token_type.structure, "int", 1))
@@ -368,7 +368,7 @@ def test_compiler_if_no_else():
     body_code = "MOV $1 42\n"
 
     try:
-        code, area = Compile_tree.Complie("IF", "if($JUDGE$)$AREA$", [], [judge_code, body_code], area)
+        code, area = codegen.Complie("IF", "if($JUDGE$)$AREA$", [], [judge_code, body_code], area)
         check("纯IF(无else)不崩溃", True)
         check("纯IF生成JPIF", "JPIF" in code)
         check("纯IF不含JMP(无else跳转)", "JMP" not in code)
@@ -378,8 +378,8 @@ def test_compiler_if_no_else():
 
 def test_compiler_if_else():
     """IF: if-else 仍正确"""
-    from src.token_ana import varea, y_token, token_type
-    import src.Compile_tree as Compile_tree
+    from src.frontend.tokens import varea, y_token, token_type
+    from src.frontend import codegen
 
     area = varea(None, True, "Main")
     area.append_var(y_token(token_type.structure, "int", 1))
@@ -388,28 +388,28 @@ def test_compiler_if_else():
     body_code = "MOV $1 42\n"
     else_code = "MOV $1 99\n"
 
-    code, area = Compile_tree.Complie("IF", "if($JUDGE$)$AREA$else$AREA$", [], [judge_code, body_code, else_code], area)
+    code, area = codegen.Complie("IF", "if($JUDGE$)$AREA$else$AREA$", [], [judge_code, body_code, else_code], area)
     check("IF-ELSE含JPIF", "JPIF" in code)
     check("IF-ELSE含JMP", "JMP" in code)
 
 
 def test_compiler_empty_area():
     """AREA: 空代码块{}生成NOP而非NOPs"""
-    from src.token_ana import varea, y_token, token_type
-    import src.Compile_tree as Compile_tree
+    from src.frontend.tokens import varea, y_token, token_type
+    from src.frontend import codegen
 
     area = varea(None, True, "Main")
     area.append_var(y_token(token_type.structure, "int", 1))
 
-    code, area = Compile_tree.Complie("AREA", "$AREA_S$$AREA_E$", [], [], area)
+    code, area = codegen.Complie("AREA", "$AREA_S$$AREA_E$", [], [], area)
     check("空AREA生成NOP", "NOP" in code)
     check("空AREA不含NOPs", "NOPs" not in code)
 
 
 def test_compiler_arithmetic():
     """算术节点: ADD/SUB/MUL/DIV/MOD"""
-    from src.token_ana import varea, y_token, token_type
-    import src.Compile_tree as Compile_tree
+    from src.frontend.tokens import varea, y_token, token_type
+    from src.frontend import codegen
 
     area = varea(None, True, "Main")
     area.append_var(y_token(token_type.structure, "int", 1))
@@ -421,26 +421,26 @@ def test_compiler_arithmetic():
     area.append_var(t2, 1)
 
     # ADD $OPN$+$OPN$
-    code, _ = Compile_tree.Complie("ADD", "$OPN$+$OPN$", ["a", "b"], [], area)
+    code, _ = codegen.Complie("ADD", "$OPN$+$OPN$", ["a", "b"], [], area)
     check("ADD OPN+OPN 含 MOV + ADD", "MOV EAX" in code and "ADD EAX" in code)
 
     # SUB $OPN$-$OPN$
-    code, _ = Compile_tree.Complie("SUB", "$OPN$-$OPN$", ["a", "b"], [], area)
+    code, _ = codegen.Complie("SUB", "$OPN$-$OPN$", ["a", "b"], [], area)
     check("SUB OPN-OPN 含 SUB", "SUB EAX" in code)
 
     # MUL $OPN$*$OPN$
-    code, _ = Compile_tree.Complie("MUL", "$OPN$*$OPN$", ["a", "b"], [], area)
+    code, _ = codegen.Complie("MUL", "$OPN$*$OPN$", ["a", "b"], [], area)
     check("MUL OPN*OPN 含 MUL", "MUL EAX" in code)
 
     # MOD $OPN$%$OPN$
-    code, _ = Compile_tree.Complie("MOD", "$OPN$%$OPN$", ["a", "b"], [], area)
+    code, _ = codegen.Complie("MOD", "$OPN$%$OPN$", ["a", "b"], [], area)
     check("MOD OPN%OPN 含 MOD", "MOD EAX" in code)
 
 
 def test_compiler_judge():
     """JUDGE: 比较运算符翻译"""
-    from src.token_ana import varea, y_token, token_type
-    import src.Compile_tree as Compile_tree
+    from src.frontend.tokens import varea, y_token, token_type
+    from src.frontend import codegen
 
     area = varea(None, True, "Main")
     area.append_var(y_token(token_type.structure, "int", 1))
@@ -449,33 +449,33 @@ def test_compiler_judge():
     area.append_var(t, 1)
 
     # <= 优先于 <
-    code, _ = Compile_tree.Complie("JUDGE", "$OPN$<=$OPN$", ["x", "5"], [], area)
+    code, _ = codegen.Complie("JUDGE", "$OPN$<=$OPN$", ["x", "5"], [], area)
     check("JUDGE <= → LE指令", "LE" in code)
 
     # >= 优先于 >
-    code, _ = Compile_tree.Complie("JUDGE", "$OPN$>=$OPN$", ["x", "5"], [], area)
+    code, _ = codegen.Complie("JUDGE", "$OPN$>=$OPN$", ["x", "5"], [], area)
     check("JUDGE >= → GE指令", "GE" in code)
 
     # ==
-    code, _ = Compile_tree.Complie("JUDGE", "$OPN$==$OPN$", ["x", "5"], [], area)
+    code, _ = codegen.Complie("JUDGE", "$OPN$==$OPN$", ["x", "5"], [], area)
     check("JUDGE == → EQUAL指令", "EQUAL" in code)
 
     # !=
-    code, _ = Compile_tree.Complie("JUDGE", "$OPN$!=$OPN$", ["x", "5"], [], area)
+    code, _ = codegen.Complie("JUDGE", "$OPN$!=$OPN$", ["x", "5"], [], area)
     check("JUDGE != → EQUAL+RF", "EQUAL" in code and "RF" in code)
 
     # <
-    code, _ = Compile_tree.Complie("JUDGE", "$OPN$<$OPN$", ["x", "5"], [], area)
+    code, _ = codegen.Complie("JUDGE", "$OPN$<$OPN$", ["x", "5"], [], area)
     check("JUDGE < → LESS指令", "LESS" in code)
 
     # >
-    code, _ = Compile_tree.Complie("JUDGE", "$OPN$>$OPN$", ["x", "5"], [], area)
+    code, _ = codegen.Complie("JUDGE", "$OPN$>$OPN$", ["x", "5"], [], area)
     check("JUDGE > → GREATER指令", "GREATER" in code)
 
 
 def test_token_kind_type():
     """y_token: kind 和 type 字段分离正确"""
-    from src.token_ana import y_token, token_type
+    from src.frontend.tokens import y_token, token_type
 
     t = y_token()
     t.set_as_variable("myvar", 1, "int", 0, [])
@@ -493,7 +493,7 @@ def test_token_kind_type():
 
 def test_preprocesser():
     """预处理器: #define, #undefine, #include(错误处理), 注释, 空格"""
-    from src.preprocesser import Preprocesser
+    from src.frontend.preprocessor import Preprocesser
 
     p = Preprocesser()
 
@@ -523,7 +523,7 @@ def test_preprocesser():
 
 def test_postprocesser():
     """后处理器: 标签替换、JMP偏移"""
-    from src.postprocesser import Postprocesser
+    from src.frontend.postprocessor import Postprocesser
 
     p = Postprocesser()
 

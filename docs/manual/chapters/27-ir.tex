@@ -1,0 +1,66 @@
+\chapter{了解 IR 与虚拟机执行轨迹}\label{ch:ir-lab}
+
+IR 是前端和后端之间的数据。先观察一个很小的整数程序，记录生成的 IR，再用 VM 执行同一个文件。最后故意制造无效操作数，在运行前验证 IR 校验能否直接指出问题。
+
+\section{从源码导出并重放一份小 IR}
+
+这段源程序做一个字面量运算。运行生成的 IR 与运行源程序应有同样的输出。下面的记录保留了实际生成的 IR 文件，可以检查常量折叠和空操作等处理阶段。
+
+\noindent\cmd{tiny_ir.y}
+
+\source{examples/workbook/tiny_ir.y}
+
+\begin{terminal}
+yc tiny_ir.y --target ir -o report.ir
+yc check --from-ir report.ir
+yc run --vm --from-ir report.ir
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/tiny-ir.txt}
+
+不同优化策略可能保留不同的中间指令，程序输出应按语言语义核对。合适的 IR 实验记录包含 Y 源码、编译器版本与命令行选项，对照执行结果才可判断是否真的发生回归。
+
+\section{写一份最小的算术 IR}
+
+手写 IR 适合隔离验证某个操作的语义。下面只用寄存器值、整数加法和输出，逐行文本与输入阶段的语法相同。空行与注释不会占用指令索引。
+
+\noindent\cmd{arith.ir}
+
+\source{examples/workbook/arith.ir}
+
+\begin{terminal}
+yc check --from-ir arith.ir
+yc run --vm --from-ir arith.ir
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/hand-ir.txt}
+
+\cmd{EAX} 在这里是 Y VM 的寄存器。前端使用自己的调用约定生成 IR。实际原生寄存器由目标工具链分配。使用 \cmd{--from-ir} 可以重放已生成的程序，无需再经过 Y 源码的语法和类型阶段。
+
+\section{识别语法正确与运行时陷阱的区别}
+
+第一个片段少写了算术指令的操作数，IR 校验应拒绝它。第二个片段有完整的操作数，却在执行时遇到零除数。将两类失败并列记录，帮助区分输入校验和执行阶段。
+
+\noindent\cmd{invalid_ir.ir}
+
+\source{examples/workbook/invalid_ir.ir}
+
+\noindent\cmd{trap_ir.ir}
+
+\source{examples/workbook/trap_ir.ir}
+
+\begin{terminal}
+yc check --from-ir invalid_ir.ir
+yc check --from-ir trap_ir.ir
+yc run --vm --from-ir trap_ir.ir
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/ir-faults.txt}
+
+常规校验不求值每条算式。运行用例仍要覆盖零、最小值、最大值和实际范围的边界条件。编写业务函数时，对可预见的数据错误先检查输入，剩余的运行故障保留程序栈与出错位置。

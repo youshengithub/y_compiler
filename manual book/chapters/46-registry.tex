@@ -1,6 +1,6 @@
 \chapter{搭一个可独立验证的本地库镜像}\label{ch:registry-lab}
 
-库镜像可以由静态文件服务提供。这个实验用仅绑定本机的临时服务，创建同一接口的两个版本，再让共享依赖需要一个不同的版本，以验证求解器是否会找到共存的组合。外部发布时只需要服务相同的静态目录。
+库索引可以放在本地目录，也可以通过 HTTP 或 HTTPS 提供。这个实验直接读取本地目录，创建同一接口的两个版本，再让共享依赖需要一个不同的版本，以验证求解器是否会找到共存的组合。团队可以发布实验得到的同一种静态目录。
 
 \section{准备带版本约束的真实包}
 
@@ -18,7 +18,7 @@ python registry_workshop.py yc ./scratch
 
 \source{observations/registry-backtrack.txt}
 
-包版本较新的 \cmd{bridge} 1.1.0 与根项目对核心版本的要求冲突。求解回到 1.0.0，并安装核心 1.1.0。脚本所用服务只在本机实验端口监听，结束后关闭。Windows 遇到长路径限制时，把第二个参数换成一个更短的工作目录。
+包版本较新的 \cmd{bridge} 1.1.0 与根项目对核心版本的要求冲突。求解回到 1.0.0，并安装核心 1.1.0。项目清单把 \cmd{registry.index} 设为 \cmd{../mirror}，路径相对于清单所在目录。命令行传入的 \cmd{--index catalog} 则从当前工作目录查找。Windows 遇到长路径限制时，把第二个参数换成一个更短的工作目录。
 
 \section{保持一次失败的升级可理解}
 
@@ -28,9 +28,19 @@ python registry_workshop.py yc ./scratch
 yc lib tree
 yc lib why core
 yc lib outdated
+yc lib upgrade bridge --dry-run
 \end{terminal}
 
 确定升级需要放宽的是哪一个业务依赖，并在业务测试完成后才更新锁。范围放宽可能引入原生接口的主版本变化，应联合上游验证 ABI 与运行布局。若冲突来自 PATH 中不止一套工具或本地镜像指针，先确认脚本读取了同一份清单。
+
+带 \cmd{--dry-run} 的升级会校验本地归档或镜像中的候选构建，并输出所请求库的选定版本。项目清单、锁文件和已安装的库保持原样。用 \cmd{--json} 可以保存这次求解后的库名与版本，再按项目的发布流程应用变更。
+
+有时兼容版本已经确定，但一个间接依赖有两种都可以用的构建。此时错误会指出该库和版本。比如 \cmd{core} 的 2.0.0 有 \cmd{+native} 与 \cmd{+portable}，可以在根项目的依赖表明确选择后重试。这样构建的选择会随项目一起记录。
+
+\begin{terminal}
+[dependencies]
+core = { version = "2.0.0+portable" }
+\end{terminal}
 
 \section{从实验镜像走向正式交接}
 
@@ -38,11 +48,14 @@ yc lib outdated
 
 \begin{terminal}
 yc lib index catalog --bundle multiplier.ylib
-yc lib fetch -o dist --index https://packages.example.org/y
+yc lib search multiplier --index catalog
+yc lib fetch -o dist --index catalog
 yc lib sync --bundle-dir dist
 \end{terminal}
 
-例子中的地址应替换为团队实际维护的镜像。在 CI 保存每次发布的目录结构、包摘要与测试记录。对有保密要求的项目，把真实镜像配置和认证按团队环境提供，源码和手册中的命令用可替换的地址。
+如果目录发布到了团队镜像，查询与收集归档的命令可改用镜像地址。收集归档所需的确切版本由当前项目锁给出。在 CI 保存每次发布的目录结构、包摘要与测试记录。
+
+已有一批归档时，可以用 \cmd{yc lib index catalog --bundle-dir dist} 读取 \cmd{dist} 这一层的所有 \cmd{.ylib}。可重复指定目录，也能与单个 \cmd{--bundle} 合用。索引记录每份包的版本和摘要，适合复制给没有镜像连接的开发机器。
 
 \section{判断这次变化来自选版还是取得构建输入}
 当镜像增加新版本时，既有项目如果继续使用原锁，选定的版本和摘要仍能用于恢复。更改约束后重新求解，则可能形成另一套完整依赖图。即使直接依赖只有一个，共享的传递依赖也会受别的库约束。审查升级时，先读锁文件里发生变化的节点，再查看上游直接约束由谁声明。若功能回归出现在某个间接库，可尝试用原锁复现，再逐步验证变动后的组合。

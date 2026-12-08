@@ -50,6 +50,8 @@ JUnit 记录的是本次选中测试的运行结果。使用精确选择后，�
 
 \section{记录一个不匹配的结果}
 
+当长输出只有后半部分不同，\cmd{yc test} 会指出首处差异的行与列。列号按 Unicode 码点计数。文本输出要是有效的 UTF-8。如果用例验证的是任意字节，测试清单可用 \cmd{stdout_file} 或 \cmd{stderr_file} 指定预期内容。
+
 故意让测试清单中的期望比实际输出多 1。运行器会报告实际观察值，可据此选择修正程序或更新契约。以下使用独立实例，避免变动上一节能通过的项目。
 
 \noindent\cmd{projects/test-mismatch/yproject.toml}

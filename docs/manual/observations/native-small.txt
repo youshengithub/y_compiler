@@ -1,0 +1,8 @@
+yc check --native native_small.y
+[退出状态 0]
+yc run --vm native_small.y
+36
+yc run --native native_small.y
+36
+yc build native_small.y -o output/native-small.exe
+x86_64-windows: output\native-small.exe

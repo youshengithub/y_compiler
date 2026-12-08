@@ -40,7 +40,31 @@ yc check settings.y
 
 生成时常量取自当时的头文件、宏和工具目标。原生构建能检查所支持常量的实际值是否与绑定一致。若改变 \cmd{REPORT_FACTOR}，重新生成绑定或明确应用所期望的配置。普通 VM 执行只读已经生成的值，因此也要记录生成命令。
 
-常量快照和函数调用是两种数据流。生成的常量声明固化了一次读取头文件的值，生成完成后可以随 Y 源码进入前端和 VM。外部调用则要让相应实现进入原生程序。若两者来自同一原生库，例如结构容量和写入函数，应把快照与头文件版本一起审查，避免容量仍旧而实现已升级。
+常量快照和函数调用是两种数据流。生成的常量声明固化了一次读取头文件的值，生成完成后可以随 Y 源码进入前端和 VM。构建原生程序时，工具链把外部调用链接到相应实现。VM 调用常用的固定签名 C 函数时，可在运行命令里选择本地动态库。若常量和函数来自同一原生库，例如结构容量和写入函数，应把快照与头文件版本一起审查，避免容量仍旧而实现已升级。
+
+\section{从 VM 调用一个动态库函数}
+
+\source{examples/workbook/dynamic_numbers.c}
+
+\source{examples/workbook/call_dynamic_numbers.y}
+
+进入随书 \cmd{examples/workbook} 目录后，先把 C 文件编译成对应平台的动态库。Windows 示例使用 Zig。
+
+\begin{terminal}
+zig cc -shared dynamic_numbers.c -o dynamic_numbers.dll
+yc run --vm call_dynamic_numbers.y --vm-library ./dynamic_numbers.dll
+\end{terminal}
+
+Linux 可用系统 C 编译器生成共享库，再按同样的方式运行。
+
+\begin{terminal}
+cc -shared -fPIC dynamic_numbers.c -o libdynamic_numbers.so
+yc run --vm call_dynamic_numbers.y --vm-library ./libdynamic_numbers.so
+\end{terminal}
+
+\source{observations/vm-dynamic-numbers.txt}
+
+\cmd{extern c} 的参数和返回类型要与导出函数的 C 签名一致。\cmd{--vm-library} 可重复使用，库中同名的符号应有唯一来源。整数、布尔值、浮点数和 UTF-8 输入可以直接传入。\cmd{out_i32} 和 \cmd{inout_real} 等参数可写回标量。数值数组和切片按声明的元素类型传入，具有可写权限的字节切片能保留重叠区域的别名关系。可在 \cmd{yc test} 里同样指明本地库，为包装函数检查输出和退出状态。
 
 \section{检查 Y 源码与原生链接分别发现什么}
 

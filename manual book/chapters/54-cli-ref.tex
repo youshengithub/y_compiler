@@ -12,6 +12,7 @@
   \item[\cmd{yc file.y --target ir}] 输出文本指令。用 \cmd{-o} 选路径，加 \cmd{--debug-symbols} 保留可定位的信息。
   \item[\cmd{yc file.y --target c}] 输出用于后端的 C。另可选 \cmd{cpp-adapter} 检视 C++ 适配层。
   \item[\cmd{yc check --from-ir file.ir}] 读后处理的 IR 格式。\cmd{yc run --from-ir --vm} 在 VM 执行它。
+  \item[\cmd{yc file.y --compact-ir --target ir}] 在静态控制流可验证时移除不可达指令，并重映射跳转、调用和调试位置。程序含间接控制流、程序计数器读写或 \cmd{yc-unsafe} 标记时会保留完整指令布局。该选项仅用于 Y 源码的 VM 和 IR 目标。
 \end{description}
 
 需要压缩命令时，把常用路径、选项与目标写进项目。需要定位一个临时错误时，可在明确的单文件命令中用覆盖项复现。
@@ -33,12 +34,21 @@
 
 \begin{description}
   \item[\cmd{yc fmt --check .}] 检查格式，\cmd{--write} 写回源码，\cmd{--indent} 与 \cmd{--tabs} 控制缩进。
-  \item[\cmd{yc test}] 执行清单测试。用 \cmd{--list} 查名称，\cmd{--exact} 作精确筛选，\cmd{--junit} 导出报告。
+  \item[\cmd{yc test}] 执行清单测试。用 \cmd{--list} 查名称，\cmd{--exact} 作精确筛选，\cmd{--junit} 导出报告。用 \cmd{stdin_file}、\cmd{stdout_file} 或 \cmd{stderr_file} 按原始字节指定测试数据。文件路径相对于项目目录，输出存在差异时显示第一个不同字节的位置。
   \item[\cmd{yc lsp}] 启动语言服务器，用标准输入和输出交换协议消息。在编辑器中交由扩展管理其生命周期。
   \item[\cmd{yc debug-adapter}] VM 调试适配器，供 IDE 的调试客户端使用。
   \item[\cmd{yc debug-native}] 本机终端调试入口。根据已安装工具选择 GDB、LLDB 或 CDB。
   \item[\cmd{yc bind-header}] 选择原生符号、绑定配方、宏或编译数据库，输出 Y 的外部声明。
 \end{description}
+
+生成项目的 VM 源码行覆盖率可用下面的命令。同一次运行可用 \cmd{--junit} 保存每项测试的结果。分开查看两份报告时，JUnit 显示测试是否符合预期，LCOV 显示测试执行过哪些行。
+
+\begin{terminal}
+yc test --jobs 4 --coverage reports/coverage.info
+yc run --vm app.y --coverage reports/app.info
+\end{terminal}
+
+报告以文件为单位列出已标注语句的行。未进入的行计数为零。若一行有多个语句位置，取该行各入口计数的最大值。项目里多个 VM 用例覆盖同一行时把各用例的计数相加。已经退出并合并统计的工作线程也计入报告。程序发生运行错误时，报告会保留退出前的行计数。需要对保存的 IR 继续收集时，在导出 IR 时加 \cmd{--debug-symbols}。
 
 三类检查可独立运行：格式、编译与行为。将每一道检查按预期报告，能让后续接手的人知道问题到了哪一步。
 

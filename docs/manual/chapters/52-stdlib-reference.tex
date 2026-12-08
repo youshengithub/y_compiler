@@ -1,0 +1,65 @@
+\chapter{标准模块接口速查}\label{ch:stdlib-reference}
+
+这份速查按应用任务组织模块。每一组说明值类型、失败表达和借用边界。要复制一段完整的程序，可从末尾的案例索引跳转到相应章节。具体签名也可通过编辑器定义跳转到当前版本标准库源码。
+
+\section{结果、可选值与范围}
+
+\begin{description}
+  \item[\cmd{std.result}] \cmd{Result<T>} 的 \cmd{is_ok()} 用于先判状态。\cmd{value()} 读取成功值。\cmd{error()} 返回 \cmd{Error}，包括 \cmd{code} 和 \cmd{message}。
+  \item[\cmd{ok(value)}] 构建成功结果。当返回值借用已有对象时，注意拥有者仍应有效。只有完成状态的接口可用 \cmd{Status}、\cmd{success()}、\cmd{failure(code)}。
+  \item[\cmd{err_with<T>(code, message)}] 添加错误文本。若消息引用短期拥有者，要让它活到错误处理完成。对于跨函数或跨作用域传播，稳定的字面量可用于最小样例。
+  \item[\cmd{std.option}] \cmd{some(value)} 有值，\cmd{none<T>()} 缺少值。用 \cmd{is_some()} 区分两种状态，随后选择读取、提供默认或调用一个无参备用函数。
+  \item[\cmd{std.iter}] \cmd{range(stop)} 或 \cmd{range(start, stop, step)}。省略步长为 1，终点排除，零步长会报错。用 \cmd{len(range)} 查询范围元素数。
+\end{description}
+
+实例见第~\ref{ch:error-lab}~章与第~\ref{ch:numeric-lab}~章。通过 \cmd{try/catch} 可以在当前函数捕获由 \cmd{?} 传播的结果错误。直接处理 Option 仍由 \cmd{is_some()} 或备用值完成。
+
+\section{文本与命令行}
+
+\begin{description}
+  \item[\cmd{std.text.find}] 返回匹配的起始码点位置，类型为 \cmd{Option<int>}。用 \cmd{contains} 只检查存在性。前后缀分别用 \cmd{starts_with} 和 \cmd{ends_with}。
+  \item[\cmd{slice(source, start, count)}] 成功时给出一段独立的 \cmd{OwnedText}。空长度可作为有效区间。计数以码点为准。
+  \item[\cmd{replace(source, old, replacement)}] 生成新文本，\cmd{count} 可限制替换次数。空字符串和重复匹配按第~\ref{ch:text-lab}~章说明。
+  \item[\cmd{split(source, separator)}] 返回借用输入与分隔符的 \cmd{Splitter}。循环读取 \cmd{next()?}，用 \cmd{value()?} 访问当前字段。
+  \item[\cmd{decimal}、\cmd{concat}、\cmd{trim}] 生成拥有者。用 \cmd{using auto} 保存需要的生命周期，用 \cmd{view()} 借用传递。
+  \item[\cmd{parse_int(source, base)}] 返回 \cmd{Result<int>}，\cmd{base=0} 识别前缀。超出所选进制、范围溢出和非法格式会通过结果报告。
+  \item[\cmd{format} 与 \cmd{io::print_format}] 支持位置字段和字面量模板里的命名字段。区别在取得文本拥有者或直接写到标准输出。
+  \item[\cmd{std.args}] \cmd{count()}、\cmd{get(index)} 可直接访问输入。用 \cmd{Reader} 读取选项与值。在推进或取值之前完成对当前名字视图的使用。
+  \item[\cmd{std.io.read_line}] 取得 \cmd{Result<OptionalText>}，EOF 与空行不同。通过 \cmd{maximum} 限制单行字节数。
+\end{description}
+
+把外部文本当作待检查的数据，对解析结果和借用期限分别建模。命令行输入、标准输入和文件路径在接口层分开，可简化测试。
+
+\section{目录、文件与字节数据}
+
+\begin{description}
+  \item[\cmd{fs::info(path)}] 元数据值提供存在性、种类、字节大小和修改时间。查询后实际访问的数据仍接受本次 I/O 检查。
+  \item[\cmd{fs::path_parts}] 从路径文本读取父目录、名称、词干和后缀。
+  \item[\cmd{fs::child_path}] 组合目录与合法的单一级文件名。
+  \item[\cmd{fs::open(path)}] 返回受管理的文件阅读器。它能读数组、字节片段、行或整文件。 \cmd{read_line(maximum)} 在可重试错误时可回到原位置。
+  \item[\cmd{fs::open_dir(path)}] 返回目录读取器。使用 \cmd{next()?} 与 \cmd{name()?}，并在读取下一条之前完成对名字视图的访问。
+  \item[\cmd{fs::read_text}、\cmd{fs::read_bytes}] 返回分别拥有文本或字节资源的结果。读取大文件时选用流式接口。
+  \item[\cmd{fs::write_text}、\cmd{fs::write_bytes}] 写入同目录暂存文件并在成功时替换目标。需要逐块写入时用 \cmd{create} 得到写入器。
+  \item[\cmd{bytes::allocate(count)}] 创建指定长度的缓冲区。\cmd{with_capacity} 准备容量，随后可以添加数据。
+  \item[\cmd{Buffer.view()}] 取得 \cmd{Span}。范围有偏移和长度，\cmd{slice(start,count)} 产生借用子段。只能在拥有者有效期间使用。
+  \item[\cmd{Span.get}、\cmd{Span.set}] 读取或写入字节。写值限制 0 到 255，且目标需要可写。\cmd{copy_to} 与 \cmd{crc32} 支持复制和校验。
+\end{description}
+
+案例从第~\ref{ch:fs-lab}~章继续到第~\ref{ch:bytes-lab}~章。直接用 \cmd{std.text.from_utf8} 可以从字节视图构造 \cmd{OwnedText}，把编码错误留在清楚的结果边界。
+
+\section{传统包含入口的选择}
+
+已有项目常见以下包含文件。每个文件都有自己的缓冲区、容量和状态约定，调用前查看源码或项目测试，再决定是否包成模块接口。
+
+\begin{terminal}
+#include <checked_math.y>   // checked integer arithmetic
+#include <statistics.y>     // real arrays and slices
+#include <slices.y>         // overlapping copy, sort, text buffers
+#include <number_buffer.y>  // growable numeric buffers
+#include <csv.y>            // incremental CSV fields
+#include <json.y>           // tokenized JSON reader
+#include <json_writer.y>    // structured JSON writer
+#include <atomic_file.y>    // staging, commit, and abort
+\end{terminal}
+
+标准库模块与头文件 API 可以共同存在。新组件如果希望调用者不接触旧式缓冲区，可用模块公开更容易使用的 \cmd{text} 和 \cmd{Result} 包装，并在内部保留已验证的库调用。

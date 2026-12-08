@@ -1,0 +1,69 @@
+\chapter{C 与 C++ 统一错误值的案例}\label{ch:foreign-errors-lab}
+
+原生接口的失败表达方式各不相同。一个 C 函数用状态码和输出指针，另一个 C++23 函数用 \cmd{std::expected<int,int>}。本章把两者包装成 Y 的 \cmd{Result<int>}，使应用用同一个捕获类型处理。
+
+\section{准备具有明确失败约定的两份接口}
+
+C 函数只在状态为零时写入结果，拒绝不适用的负值和乘法范围。C++ 的例子则在运行时用 \cmd{unexpected(8)} 表达不可计算的除法。两个签名分别依赖 C 和 C++23 工具链。
+
+\noindent\cmd{native_result/checked.h}
+
+\source{examples/workbook/native_result/checked.h}
+
+\noindent\cmd{native_result/checked.c}
+
+\source{examples/workbook/native_result/checked.c}
+
+\noindent\cmd{native_result/measure.hpp}
+
+\source{examples/workbook/native_result/measure.hpp}
+
+在 C 接口中，调用者先判断 \cmd{native_status}，成功后才读输出值。C++ 函数只在有值时返回计算结果。接口语义明确之后，绑定可以生成外层 Y 函数，不要求下游每次都重复相同转换。
+
+\section{分别生成外层模块和保持类型契约}
+
+状态生成命令告知参数 2 是输出指针，并由整数状态判断成功。C++ 参数使用头文件公开的 \cmd{expected}，生成器按选中的原生函数创建 Y 返回记录和模块函数。下方源码包随附已生成文件，便于在有 C++23 支持但尚未配置 libclang 的主机上先构建。
+
+\noindent\cmd{native_result/c_bindings.y}
+
+\source{examples/workbook/native_result/c_bindings.y}
+
+\noindent\cmd{native_result/cpp_bindings.y}
+
+\source{examples/workbook/native_result/cpp_bindings.y}
+
+\begin{terminal}
+yc bind-header checked.h --symbol checked_double \
+  --pointer-arg checked_double:2=out --status-result checked_double \
+  --export checked_double=twice -o c_bindings.y
+yc bind-header measure.hpp --cpp-standard 23 --symbol measure::divide \
+  --export measure::divide=share -o cpp_bindings.y
+\end{terminal}
+
+C 失败码和 C++ 错误类型的内容都转成 \cmd{std.result.Error}。如果错误码属于两个不同领域，外层应用可再提供自己的业务错误类型或在日志中保存接口来源。这里保留不同整数编号，便于从示例输出辨认路径。
+
+\section{通过同一个捕获分支验证三条路径}
+
+项目清单启用 C++23，同时把 C 文件交给原生工具链编译。用单个主程序先计算一次成功值，再分别触发 C 和 C++ 的失败。三次调用都在最近的 \cmd{catch} 范围内。
+
+\noindent\cmd{native_result/yproject.toml}
+
+\source{examples/workbook/native_result/yproject.toml}
+
+\noindent\cmd{native_result/main.y}
+
+\source{examples/workbook/native_result/main.y}
+
+\begin{terminal}
+cd native_result
+yc check --native
+yc run --native
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/cross-language-catch.txt}
+
+运行结束返回成功，表示三条预期路径都已处理。如发生未预料的错误，可在 \cmd{catch} 中检查编号并返回非零状态。C++ 语言异常转换成原生日志的方式与 \cmd{std::expected} 的错误值不同。这里处理的是包装成 \cmd{Result} 的可预期失败。
+
+Windows/MSVC 与 Linux/GCC 的实际运行输出一致。Linux 的绑定生成使用 libclang 19，检查和链接都按工程选用的 C++23 工具链完成。

@@ -1,0 +1,62 @@
+\chapter{函数值与同步原生回调}\label{ch:callbacks-lab}
+
+函数值让应用在运行时选择一个具有固定签名的动作。纯 Y 先用 \cmd{auto fn = &function} 保存签名。原生同步回调则用 \cmd{extern callback} 显式声明原生 ABI 类型。
+
+\section{将带类型的函数值传给泛型参数}
+
+用两个同时接受整数、返回整数的函数展示签名保持。通过 \cmd{auto apply(auto action, auto value)} 传递函数值，编译器仍可检查调用时的实参。改变选择时签名保持一致。
+
+\noindent\cmd{function_values.y}
+
+\source{examples/workbook/function_values.y}
+
+\begin{terminal}
+yc run --vm function_values.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/typed-function-value.txt}
+
+同一变量现在保存另一个同签名函数。保留完整签名有助于 IDE 展示入参、返回值，也让更深的泛型调用保留类型信息。外部回调在这个规则之外还需要与传递调用的 C/C++ ABI 一致。
+
+\section{把同线程回调传给 C}
+
+C 函数在本次同步调用中执行两次 \cmd{transform}，并把结果加在一起。Y 端的 \cmd{Increment} 类型声明用于约束函数指针签名。样本使用自身提供的头文件，方便检查调用时机。
+
+\noindent\cmd{native_callbacks/transform.h}
+
+\source{examples/workbook/native_callbacks/transform.h}
+
+\noindent\cmd{native_callbacks/main.y}
+
+\source{examples/workbook/native_callbacks/main.y}
+
+\begin{terminal}
+cd native_callbacks
+yc run --native main.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/c-sync-callback.txt}
+
+回调返回 11 和 12，和为 23。外部函数应在这次调用执行期间、由当前线程调用 Y 回调。用法受该接口提供的同步能力约束。原生库如果需要保留函数指针以供以后或其他线程调用，应通过明确支持这一生命周期的接口重新设计。
+
+\section{通过带类型函数值发现实参数量错误}
+
+带类型的 Y 函数值会保存其参数数量。故意在调用处多给一个整数，再比较编译器指出的真实签名。进入 C 回调之前，同样应先用一个纯 Y 入口测试函数自身。
+
+\noindent\cmd{native_callbacks/wrong_signature.y}
+
+\source{examples/workbook/native_callbacks/wrong_signature.y}
+
+\begin{terminal}
+yc check wrong_signature.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/callback-arity-check.txt}
+
+修复时恢复到单个整数实参。需要改变函数接口时，更新声明和所有调用方。对原生回调也保留生成器使用的原生签名记录，并在目标平台重跑有效输入。

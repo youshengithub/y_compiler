@@ -1,0 +1,62 @@
+\chapter{体积、构建缓存与可比较的测量}\label{ch:measurement-lab}
+
+轻量化应有固定可重放的测量条件。程序大小、生成 C 代码大小、冷构建时间、热构建时间和实际运行时间属于不同量。先选择一个功能足够小的样本，检查行为一致，再比较数值。
+
+\section{固定一份程序和输出}
+
+用一个只做打印和整数运算的应用隔离常见框架开销。先验证输出，再选择平台和优化级别。编译器实现、目标、构建选项和工具链都是测量的一部分。
+
+\noindent\cmd{size_subject.y}
+
+\source{examples/workbook/size_subject.y}
+
+\begin{terminal}
+yc run --vm size_subject.y
+yc run --native size_subject.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/size-baseline-output.txt}
+
+先确保被比较程序具有相同的功能。优化某个样本后的大小数字只能说明该样本，需要代表性输入和平台才能评价更大范围的程序。带 C++ 适配、资源或动态库时，同时记录构建输出和实际发布目录大小。
+
+\section{分开比较 C 文件与二进制产物}
+
+在同一 Linux x86-64 环境对一个简单输出程序进行三次测量。这里保留既有回归记录的字节数，第一列是普通原生生成的 C，第二列是 GCC \cmd{-Os} 可执行文件。记录采用同一种 \cmd{wc -c} 度量。
+
+{\small\color{ymuted}Linux/GCC 实测字节数摘录}
+
+\source{observations/linux-size-evidence.txt}
+
+这次运行的输出一致。静态可达性足够明确时，发布构建可以裁去不参与执行的指令，再重建静态跳转位置。包含底层地址依赖或原生回调的程序可能保留原布局。调试观察重在源码映射与当前值，发布度量可在单独的高优化构建中完成。
+
+\section{区分热构建、冷构建和运行时间}
+
+把构建缓存路径放进本次实验的同一个临时目录，分别记录第一次构建和同选项再次构建。然后用一个显式禁用缓存的构建确认完整路径。Windows 与 Linux 可以各自计时。不同机器的数字只在工具环境、输入和选项纳入记录时才可比较。
+
+\begin{terminal}
+yc build size_subject.y -O s --cache-dir output/size-cache -o output/first
+yc build size_subject.y -O s --cache-dir output/size-cache -o output/second
+yc build size_subject.y -O s --no-cache -o output/uncached
+\end{terminal}
+
+对运行耗时，用已经构建的程序重复启动并测量，不要把编译时间包含进去。对启动时需要准备数据的服务，分别记录进程启动与实际第一条请求。缓存可提升开发迭代，首次安装和目标平台发布仍应以干净环境核对。
+
+\section{用小脚本记录可重放的资产大小}
+
+下面的工具仅查询本地创建的普通文件。将相同源程序的生成 C、可执行文件或已发布资源作为参数传入，即可留下可比较记录。运行 \cmd{--help} 查当前编译器的优化级别与缓存选项。
+
+\noindent\cmd{file_sizes.py}
+
+\source{examples/workbook/file_sizes.py}
+
+\begin{terminal}
+python file_sizes.py size_subject.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/fixed-file-size.txt}
+
+同一个脚本也能核对发布资产的体积增长。若输出目录含调试信息、静态库和运行时动态库，应分别记录，以免用可执行文件体积掩盖分发包的实际成本。

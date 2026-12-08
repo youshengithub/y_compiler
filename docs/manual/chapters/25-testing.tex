@@ -1,0 +1,66 @@
+\chapter{写可复用的项目测试}\label{ch:testing-lab}
+
+应用至少要有一个成功用例和一个明确失败用例。每个用例在清单中描述入口、参数、输入和可核对的结果。测试运行器区分源码编译失败、运行状态不匹配和标准输出差异，适合把过去的命令行验证收入 CI。
+
+\section{练习成功与非零退出状态两条路径}
+
+示例 \cmd{report-test} 根据一个形状明确的数字参数选择结果。测试分别验证正常输入和退出状态 7。带失败状态的用例只要符合声明的状态和输出，就算通过。
+
+\noindent\cmd{projects/test-report/main.y}
+
+\source{examples/workbook/projects/test-report/main.y}
+
+\noindent\cmd{projects/test-report/yproject.toml}
+
+\source{examples/workbook/projects/test-report/yproject.toml}
+
+\begin{terminal}
+cd projects/test-report
+yc test --list
+yc test --describe
+yc test --jobs 2
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/report-tests.txt}
+
+测试清单让输入到输出的契约可以读到。对于仅在原生程序里用到的接口，设置 \cmd{target = "native"}。对于 VM 与原生应一致的代码，运行 \cmd{yc test --target both} 核对结果。
+
+\section{JUnit 与选择性运行}
+
+使用测试名选择当前关注的路径。把其他用例保留在默认全量测试里，避免日常开发时遗漏。成功的报告可放到 CI 的测试结果区域。下面读取生成的 JUnit XML 验证本次只运行一条用例。
+
+\begin{terminal}
+cd projects/test-report
+yc test invalid --exact --junit output/invalid.xml
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/junit-selection.txt}
+
+测试报告中的名字可对应回清单。某个案例期望非零状态时，测试仍可通过。编译失败是另一条路径，应优先修正语法或依赖。测试运行器会单独报告这个阶段。
+
+\section{记录一个不匹配的结果}
+
+故意让测试清单中的期望比实际输出多 1。运行器会报告实际观察值，可据此选择修正程序或更新契约。以下使用独立实例，避免变动上一节能通过的项目。
+
+\noindent\cmd{projects/test-mismatch/yproject.toml}
+
+\source{examples/workbook/projects/test-mismatch/yproject.toml}
+
+\noindent\cmd{projects/test-mismatch/main.y}
+
+\source{examples/workbook/projects/test-mismatch/main.y}
+
+\begin{terminal}
+cd projects/test-mismatch
+yc test format
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/test-mismatch.txt}
+
+当业务格式确实变了，应更新快照或明确新的预期。区分外部契约与程序内部细节可减少脆弱测试。标准输出只比较需要下游稳定依赖的文本时，错误定位也更直接。

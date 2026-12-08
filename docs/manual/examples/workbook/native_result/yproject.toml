@@ -1,0 +1,14 @@
+
+[project]
+name = "bridge"
+source = "main.y"
+target = "native"
+strict_includes = true
+
+[native]
+cpp_standard = 23
+sources = ["checked.c"]
+
+[modules]
+cmath = "c_bindings.y"
+cppmath = "cpp_bindings.y"

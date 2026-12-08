@@ -1,0 +1,59 @@
+\chapter{借用、拥有和错误恢复}\label{ch:ownership-lab}
+
+资源接口同时回答三个问题。是谁打开的，哪个范围内用它，什么时候释放。Y 的 \cmd{using} 和 \cmd{defer} 帮助把清理放在获取所在的作用域。\cmd{Result<T>} 让读取失败有明确的返回值。
+
+\section{用 defer 验证逆序清理}
+
+用两个打印动作模拟释放，先登记外层动作，再登记同一个内层块中的两个动作。提前返回时最内层先执行，内层的动作按登记的逆序执行。用这类小实验约定团队的清理顺序。
+
+\noindent\cmd{defer_order.y}
+
+\source{examples/workbook/defer_order.y}
+
+\begin{terminal}
+yc run --vm defer_order.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/defer-order.txt}
+
+外层调用直到 \cmd{process()} 返回后才得到 42。若一个资源内部还借用另一个资源，被借用的资源应更早获取，便于在较晚时候释放。使用零散的手动 \cmd{close} 时，也可以用相同测试检查顺序。
+
+\section{从作用域转出 OwnedText}
+
+创建拥有文本的对象，在函数内部通过 \cmd{using} 管理所有失败路径。成功时用 \cmd{move} 将拥有权交给调用者，用户侧继续用 \cmd{using} 管理返回资源。这样可以避免把指向即将释放缓冲区的 \cmd{text} 单独返回。
+
+\noindent\cmd{move_text.y}
+
+\source{examples/workbook/move_text.y}
+
+\begin{terminal}
+yc run --vm move_text.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/move-text.txt}
+
+\cmd{digits} 仅在构造结果时借给 \cmd{concat}。返回的拥有者接管新缓冲区，而原有数字文本可按作用域释放。实参是 \cmd{text} 时，接口可能只观察它，也可能构造新的独立结果。使用前应辨认该接口的生命周期约定。
+
+\section{内层取得错误，外层继续处理}
+
+这里让查询返回固定的错误，内层 \cmd{catch} 记录它，外层仍可以继续运行。\cmd{catch} 中也可结束当前函数或用另外一个操作产生新的错误。\cmd{?} 的接收类型约束依然有效。
+
+\noindent\cmd{nested_recover.y}
+
+\source{examples/workbook/nested_recover.y}
+
+\begin{terminal}
+yc run --vm nested_recover.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/nested-recover.txt}
+
+内层处理块执行后，外层的下一条操作仍可成功。对于底层文件读取错误，库中可以保留原始错误，应用入口再决定是输出状态、尝试备用路径还是结束程序。将“别处已处理”和“需要传播”看成接口选择，会减少对资源清理位置的误解。
+
+处理用户输入时，可以把成功与失败各放进一条测试，用相同的运行路径检查退出状态和输出。错误内容来自资源视图时，要保证错误被使用期间它的拥有者仍有效。字面量错误消息适合小型示例。

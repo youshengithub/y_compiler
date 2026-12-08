@@ -1,0 +1,4 @@
+
+c compile-link-run probe ok
+cpp compile-link-run probe ok
+3.45.1

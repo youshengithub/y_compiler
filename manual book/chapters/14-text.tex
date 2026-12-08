@@ -20,9 +20,22 @@ yc run --vm unicode_units.y
 
 字符“中”的码点是 20013。它在 UTF-8 中占三个字节，后面的 \cmd{Y} 占一个字节。代码中的两个数字和实际输出适合当作编码回归。复制一个字节区间给原生接口之前，要确认它仍由完整的编码单元组成。
 
+\section{直接拼接、取下标和切片}
+
+可以用 \cmd{+} 直接拼接字符串，也可以用 \cmd{+=} 更新文本变量。示例里的 \cmd{label} 从拼接表达式推导为 \cmd{text}，所以可以直接打印，也可以继续取下标或切片。先保存的 \cmd{previous} 保留拼接问候前的内容。
+
+\source{examples/workbook/text_operators.y}
+% yc-doctest: examples/workbook/text_operators.y => observations/text-operators.txt
+
+\source{observations/text-operators.txt}
+
+\cmd{label[-1]} 取得最后一个码点组成的文本。\cmd{label[3:]} 从下标三取到末尾，\cmd{label[::2]} 每隔一个码点取一项，\cmd{label[::-1]} 反转码点的顺序。切片排除右边界，过大的边界会被裁剪。单下标越界和步长为零会在对应位置报告错误。
+
+这些运算按 Unicode 码点计数。一个由多个码点组成的显示字符可以切分成多个部分，正如按码点处理的其他文本接口。动态结果在局部作用域内自动释放。需要跨函数交出动态文本时，可以用 \cmd{text::concat} 或 \cmd{text::slice} 返回显式的拥有结果。
+
 \section{搜索、切片与替换的边界}
 
-搜索失败用 \cmd{Option<int>} 表示，切片失败用 \cmd{Result<OwnedText>} 表示。一次程序输出存在位置、缺少位置和一个借用视图。替换结果的新拥有者独立于原始字符串。
+搜索失败用 \cmd{Option<int>} 表示。显式调用 \cmd{text::slice} 时，接口用 \cmd{Result<OwnedText>} 报告失败。这种接口接收起点和码点数。一次程序输出存在位置、缺少位置和一个借用视图。替换结果的新拥有者独立于原始字符串。
 
 \noindent\cmd{search_replace.y}
 
@@ -37,6 +50,19 @@ yc run --vm search_replace.y
 \source{observations/search-replace.txt}
 
 位置 1 指第二个码点。只替换一处时，原末尾的“猫”仍保持。空查找串会匹配每个码点的边界，包含文本两端。对需替换词语的应用，请明确规范化、大小写和是否要替换子串的规则，随后用实际输入作为测试。
+
+\section{按首次或末次匹配拆成三段}
+
+读取日志、标签或配置行时，有时只需要知道分隔符所在的一处。\cmd{text::partition} 按首次出现的位置拆分，\cmd{text::rpartition} 按末次出现的位置拆分。两者都保留分隔符。只需要下标时，用 \cmd{text::rfind} 查找最后一个匹配，返回 Unicode 码点下标。
+
+\source{examples/workbook/partition_text.y}
+% yc-doctest: examples/workbook/partition_text.y => observations/partition-text.txt
+
+\source{observations/partition-text.txt}
+
+第一行把后续冒号保留在右侧，第二行把前面的冒号留在左侧。末次匹配的下标为 5。查不到分隔符时，\cmd{partition} 把原文本放在前段，\cmd{rpartition} 把它放在后段，其余两段为空。传入空分隔符会得到错误。只查询下标的 \cmd{rfind} 接受空查找串，此时指向文本末尾。
+
+拆分对象持有三段文本。\cmd{before()}、\cmd{separator()} 和 \cmd{after()} 只借用其中一段。对象由 \cmd{using} 管理，作用域结束后会释放。若某一段需要交给更长寿命的对象，用 \cmd{text::copy} 取得独立副本。
 
 \section{拆分保留空字段}
 
@@ -55,6 +81,52 @@ yc run --vm split_fields.y
 \source{observations/split-fields.txt}
 
 空字段存在，因此字段总数为 5。在调用下一次 \cmd{next} 前完成对当前视图的使用。若需要长期保存字段，可把它复制给独立的拥有者。带引号、转义和跨行字段的 CSV 应走 CSV 解析器，见第~\ref{ch:csv-lab}~章。
+
+一次需要用到全部字段时，直接调用 \cmd{split(source, separator)?} 可以取得文本列表，列表会保存每一项。然后可用 \cmd{fields.join(separator)?} 把字段拼成一段新文本。可运行示例见第~\ref{ch:collections-lab}~章。
+
+\section{按空白分词与重复文本}
+
+省略分隔符的 \cmd{split(source)?} 会合并连续的 Unicode 空白，并跳过开头和末尾的空字段。下面的输入同时用了普通空格、制表符和全角空格。指定 \cmd{maxsplit=1} 只完成第一次拆分，最后一个字段保留剩余文本，包括末尾空格。设成零时只跳过开头的空白。
+
+\source{examples/workbook/text_spacing.y}
+% yc-doctest: examples/workbook/text_spacing.y => observations/text-spacing.txt
+
+\source{observations/text-spacing.txt}
+
+有明确分隔符的格式可以调用 \cmd{split(source, separator)} 保留空字段。示例最后按冒号只拆一次，后面的冒号留在第二项里。指定零次时，整个输入成为唯一的一项。只需要按顺序处理每个词时，可用 \cmd{text::words(source)} 逐项读取。\cmd{name * 3} 与 \cmd{3 * name} 都会重复整段文本，零或负次数产生空文本。需要通过 \cmd{Result} 处理分配失败时，可调用 \cmd{text::repeat(name, 3)}。
+
+\section{按行拆分和保留原换行符}
+
+用 \cmd{splitlines(source)?} 一次取得所有行。它把 CRLF 当作一个换行，支持独立的 CR、LF、NEL 及 Unicode 行和段落分隔符，也支持 Python 定义中的其他控制分隔符。两个相邻的换行之间保存空行。空文本得到空列表，结尾的换行符不会再产生一项。
+
+\source{examples/workbook/split_lines.y}
+% yc-doctest: examples/workbook/split_lines.y => observations/split-lines.txt
+
+\source{observations/split-lines.txt}
+
+只要按顺序处理时，可以让 \cmd{text::lines} 一次提供一行。例中比较了保留结尾后的码点数。第一行保留 CRLF，长度多两个码点。最后一行保留 Unicode 行分隔符，长度多一个码点。要把行写回原有格式时，传入 \cmd{keepends=true}，即可在写回时沿用原始换行符。迭代对象的当前视图有效到下一次推进。需要在推进后继续使用的行可用 \cmd{text::copy(line)} 取得独立副本，或一开始用文本列表收集。
+
+\section{清理两端和移除完整前后缀}
+
+用 \cmd{strip} 去掉两端的 Unicode 空白，用 \cmd{lstrip} 或 \cmd{rstrip} 只清理一端。可提供 \cmd{characters} 参数来指定待移除的字符集合。函数会从端点反复移除集合中的字符，直到遇到集合以外的字符。例如，逗号和空格可组成一个集合，用于清理简单配置行首尾的分隔符。
+
+\source{examples/workbook/strip_text.y}
+% yc-doctest: examples/workbook/strip_text.y => observations/strip-text.txt
+
+\source{observations/strip-text.txt}
+
+\cmd{removeprefix} 和 \cmd{removesuffix} 的参数表示一整段文本。示例移除 \cmd{---} 时，每次最多移除一个连续、顺序一致的 \cmd{---}。处理扩展名、协议前缀或固定标记时，这种规则适合表达精确匹配。各接口返回独立的文本拥有者，可以在源文本释放后使用。
+
+\section{用标准形式比较 Unicode 文本}
+
+同一个词可能由不同的码点序列表示。比如带重音的字母可用一个带重音码点，也可用基础字母和一个附标。两种输入用 NFC 正规化后可以逐码点比较。Y 使用 Unicode 15.0 的数据，默认格式为 NFC。可明确指定 NFD、NFKC 或 NFKD。
+
+\source{examples/workbook/normalize_text.y}
+% yc-doctest: examples/workbook/normalize_text.y => observations/normalize-text.txt
+
+\source{observations/normalize-text.txt}
+
+示例的第一个结果把两个码点组成带重音的字母。第二个用 NFKC 将全角字母和带圆圈的数字转成常用拼写。各形式都返回自己的文本拥有者。读取来自文件或数据库的名称时，应为比较规则选择同一种表示。
 
 \section{命名格式和模板报错}
 

@@ -66,6 +66,12 @@ Some=42; default=17
 
 \cmd{width(&samples)} 把定长数组作为引用传入，\cmd{N:int} 从形状中推导为 3。对公开接口，\cmd{const ref int values[3]} 既保留长度，也表明只读。调用时可写 \cmd{&values}。可写 \cmd{ref} 参数要求调用处显式取地址。低层整数地址与传统的无界数组参数留给确实需要它们的接口。
 
+\section{函数与方法重载}
+
+同名函数和方法可以用不同的参数签名区分。比如对接受 \cmd{int} 和 \cmd{real} 的两个 \cmd{scale}，传入 \cmd{3} 或 \cmd{3.0} 会选中不同签名。参数名可用于匹配具名实参。若匹配程度相同，需补的默认实参较少的候选优先。要采用同一个名字，两个声明的参数签名需能区分。
+
+有些调用同时需要确定重载和内部泛型的类型。设 \cmd{read} 有 \cmd{(int, int)} 和 \cmd{(real, text)} 两个签名。在 \cmd{read(seed(), "ms")} 中，第二个实参先排除整数版本，剩余签名再为 \cmd{seed()} 提供 \cmd{real} 目标类型。当候选需要为内部泛型推导出不同类型，编译器会在调用处给出候选列表，可用 \cmd{seed<real>()} 指明所需类型。
+
 \section{泛型与返回类型上下文}
 写 \cmd{T twice<T: numeric>(T value)} 可以在数值类型上复用同一个定义，调用 \cmd{twice(21)} 时由实参推导 \cmd{T}。有多个参数绑定同一个 \cmd{T} 时，各处推导出的类型应一致。可显式写 \cmd{twice<real>(21)} 指定期望类型。
 

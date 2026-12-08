@@ -2,6 +2,20 @@
 
 算式是否成功并不只是编译问题。整数运算可能超出范围，实数永远受有效数字限制，整数循环终点也需要按范围约定处理。下面用可手工核对的边界值作练习。
 
+\section{直接取得检查后的运算结果}
+
+导入 \cmd{std.math as math}，即可用 \cmd{checked_add}、\cmd{checked_subtract}、\cmd{checked_multiply} 和 \cmd{checked_divide}。它们返回 \cmd{Result<int>}。在返回 \cmd{Status} 或 \cmd{Result} 的函数里，可以直接把成功值赋给变量。
+
+\begin{terminal}
+auto total = math::checked_add(18, 24)?;
+\end{terminal}
+
+这里的 \cmd{total} 得到四十二。出错时，可以用 \cmd{?} 传播，也可以先接住返回值，用 \cmd{is_ok()} 检查。结果越过有符号 64 位整数范围时，错误码为负一。除以零的错误码为负二。整数除法沿用向下取整，例如负七除以二得到负四。第~\ref{ch:bill-lab}~章用这套接口在调用处报告出错行。
+
+\section{数组和切片的合计与极值}
+
+把数值数组或切片传给 \cmd{sum}、\cmd{min} 和 \cmd{max}。例如 \cmd{sum([2, 4, 6])} 得到十二，\cmd{min(values)} 返回 \cmd{Option<T>}。切片可以没有元素，此时合计为零，极值缺少值。对于布尔数组和切片，\cmd{any} 检查是否至少有一项为真，\cmd{all} 检查是否全为真。空切片的 \cmd{any} 为假，\cmd{all} 为真。
+
 \section{带检查的整数算术保留原值}
 
 \cmd{checked_math.y} 提供通过返回状态报告算术结果的函数。它们通过可写引用接收结果位置。失败时让原结果保留，便于调用者决定替代值。下面同时观察成功乘法和溢出的加法。

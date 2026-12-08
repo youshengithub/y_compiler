@@ -1,6 +1,8 @@
 #ifndef __HEX_Y__
 #define __HEX_Y__
 
+#include <memory.y>
+
 #define HEX_BAD -1
 #define HEX_SHORT -2
 
@@ -11,25 +13,12 @@ int hex_digit_value(int point){
     return -1;
 }
 
-int hex_span(int address,int length){
-    if(address<0 || length<0 || length>100000 || address>100000-length){return 0;}
-    return 1;
-}
-
-int hex_overlap(int left,int first,int right,int second){
-    if(left==right || first==0 || second==0){return 0;}
-    if(left<right+second && right<left+first){return 1;}
-    return 0;
-}
-
 // Lowercase hexadecimal with a trailing zero. Supports exact in-place use.
-int hex_encode(int bytes[1024],int count,int output[2049],int capacity){
-    int base;int target;
-    base=&bytes[0];target=&output[0];
-    if(hex_span(base,count)==0 || hex_span(target,capacity)==0){return HEX_BAD;}
+int hex_encode(const int bytes[],int count,int output[],int capacity){
+    if(count<0 || count>len(bytes) || capacity<0 || capacity>len(output)){return HEX_BAD;}
     int needed;needed=count*2;
     if(capacity<=needed){return HEX_SHORT;}
-    if(hex_overlap(base,count,target,needed+1)!=0){return HEX_BAD;}
+    if(array_partially_overlaps(bytes[:count],output[:needed+1])!=0){return HEX_BAD;}
     int i;
     for(i=0;i<count;i++){if(bytes[i]<0 || bytes[i]>255){return HEX_BAD;}}
     int alphabet[17]="0123456789abcdef";
@@ -44,13 +33,11 @@ int hex_encode(int bytes[1024],int count,int output[2049],int capacity){
 }
 
 // Accept upper and lower case. Reject odd lengths or a non-hex character.
-int hex_decode(int text[2048],int count,int output[1024],int capacity){
-    int base;int target;
-    base=&text[0];target=&output[0];
-    if(hex_span(base,count)==0 || hex_span(target,capacity)==0 || count%2!=0){return HEX_BAD;}
+int hex_decode(const int text[],int count,int output[],int capacity){
+    if(count<0 || count>len(text) || capacity<0 || capacity>len(output) || count%2!=0){return HEX_BAD;}
     int required;required=count/2;
     if(capacity<required){return HEX_SHORT;}
-    if(hex_overlap(base,count,target,required)!=0){return HEX_BAD;}
+    if(array_partially_overlaps(text[:count],output[:required])!=0){return HEX_BAD;}
     int i;
     for(i=0;i<count;i++){if(hex_digit_value(text[i])<0){return HEX_BAD;}}
     int hi;int lo;

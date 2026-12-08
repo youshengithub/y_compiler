@@ -1,0 +1,19 @@
+yc fmt --write --indent 2 style_unformatted.y
+文件 style_unformatted.y
+int calculate(int left, int right) {
+  if (right != 0) {
+    return left + right;
+  }
+  return left;
+}
+
+int main() {
+  int value = calculate(
+    6,
+    36);
+  outnum(value);
+  out("\n");
+  return 0;
+}
+yc fmt --check --indent 2 style_unformatted.y
+[退出状态 0]

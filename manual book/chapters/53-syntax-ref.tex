@@ -4,6 +4,8 @@ Y 的语法保留 C 风格的块、声明和表达式。下面按阅读源码时
 
 \section{值、表达式和调用}
 
+文本形参可以直接给出字符串默认值，例如 \cmd{text name="朋友"}。省略该实参时才求值，传入空字符串会保留空值。默认表达式可以读取前面已经确定的形参。由默认表达式生成的临时文本在本次调用的清理完成后释放。
+
 变量模式由一个类型和一个名字开始，\cmd{auto} 则依赖初始化表达式。形状写在变量名后，按值返回固定形状时注记写在函数返回类型里。类型推导可以从默认实参与目标类型补足。
 
 \begin{terminal}
@@ -34,6 +36,18 @@ for (auto index, ref item in values) { item += index; }
 \end{terminal}
 
 示意里的 \cmd{Meter} 需提供可用的 \cmd{const} 方法和更新方法。变量 \cmd{selected} 借用原始数组，使用时需要让源有效。静态引用的元素与形状不应依靠调用者手工维护长度。
+
+\section{可增长的集合}
+
+下面是列表和空字典的声明形式。把这两条声明放在应用的入口或其他函数中。
+
+\begin{terminal}
+import std.collections as c;
+using auto values = c::list([1, 2])?;
+using auto counts = c::Dict<int>();
+\end{terminal}
+
+\cmd{len(values)} 查询列表或字典变量的长度。\cmd{for (auto item in values)} 按值遍历列表。完整入口、元组解构和实测输出见第~\ref{ch:collections-lab}~章。
 
 \section{作用域、入口与错误处理}
 

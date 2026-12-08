@@ -38,6 +38,17 @@ yc run --vm utc_validation.y
 
 Epoch 示例把时间单位和原点变成可复查的测试。日期解析器报告失败时，调用者可以返回带字段名和行号的错误。若应用接受不同格式，可以先按输入约定归一化，再用同一时间转换接口。
 
+\section{带固定时区偏移的时间}
+
+\cmd{time::parse_iso} 可以读取带 \cmd{Z} 或分钟偏移的时间文本，返回统一的 Unix 毫秒数。示例的时间比 Unix 纪元早 10 毫秒。格式化成 UTC 和东五区半的时间后，会显示两个不同的日期。它们表示同一个时刻。
+
+\source{examples/workbook/time_offsets.y}
+% yc-doctest: examples/workbook/time_offsets.y => observations/time-offsets.txt
+
+\source{observations/time-offsets.txt}
+
+\cmd{time::format_iso} 的偏移量以分钟表示，允许的范围是负 1439 到正 1439。零使用 \cmd{Z}，小数部分固定为三位。解析整秒或一至三位小数。超出毫秒精度、缺少时区或无效日历日期会返回错误。业务需要按地区处理夏令时时，可使用 \cmd{std.zoneinfo} 查询给定时刻；固定偏移本身没有地区规则。
+
 \section{实际运行耗时使用单调时间}
 
 日历时间用于展示日志和记录时间戳。测量一次调用耗时时，可以使用系统的单调毫秒读数做差，避免日历时钟被调整时造成误判。这个用例测试两个相邻读数之间的可观察关系。

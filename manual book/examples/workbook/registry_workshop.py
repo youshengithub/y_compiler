@@ -1,17 +1,14 @@
 
-from functools import partial
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 from subprocess import run
 import sys
-from threading import Thread
 from uuid import uuid4
 
 compiler = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("yc")
 driver = [str(compiler)]
 if compiler.suffix == ".py":
-    driver = [sys.executable, str(compiler)]
+    driver = [sys.executable, str(compiler.resolve())]
 work_base = Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else Path.cwd()
 root = work_base / ("registry-work-" + uuid4().hex[:8])
 root.mkdir(parents=True)
@@ -45,6 +42,7 @@ publish("bridge", "1.0.0", bridge, '[dependencies]\ncore={version="^1.0.0"}\n')
 publish("bridge", "1.1.0", bridge, '[dependencies]\ncore={version="2.0.0"}\n')
 (application / "yproject.toml").write_text(
     '[project]\nsource="main.y"\nstrict_includes=true\n'
+    '[registry]\nindex="../mirror"\n'
     '[dependencies]\ncore={version="^1.0.0"}\nbridge={version="^1.0.0"}\n',
     encoding="utf-8",
 )
@@ -53,20 +51,8 @@ publish("bridge", "1.1.0", bridge, '[dependencies]\ncore={version="2.0.0"}\n')
     encoding="utf-8",
 )
 
-class Quiet(SimpleHTTPRequestHandler):
-    def log_message(self, *_):
-        pass
-
-with ThreadingHTTPServer(("127.0.0.1", 0), partial(Quiet, directory=mirror)) as server:
-    thread = Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        url = f"http://127.0.0.1:{server.server_port}"
-        yc("lib", "lock", "--index", url)
-        lock = json.loads((application / "y.lock.json").read_text(encoding="utf-8"))
-        for entry in sorted(lock["libraries"], key=lambda item: item["name"]):
-            print(entry["name"], entry["version"])
-        print("output:", yc("run", "--locked"))
-    finally:
-        server.shutdown()
-        thread.join()
+yc("lib", "lock")
+lock = json.loads((application / "y.lock.json").read_text(encoding="utf-8"))
+for entry in sorted(lock["libraries"], key=lambda item: item["name"]):
+    print(entry["name"], entry["version"])
+print("output:", yc("run", "--locked"))

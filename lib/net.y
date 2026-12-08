@@ -4,77 +4,77 @@
 #include <system.y>
 
 int tcp_listen(int address[46], int length, int port){
-    asm("SYS 32\n");
+    asm("HOST tcp_listen\n");
     return EAX;
 }
 
 int tcp_connect(int address[46], int length, int port){
-    asm("SYS 33\n");
+    asm("HOST tcp_connect\n");
     return EAX;
 }
 
 int tcp_accept(int handle){
-    asm("SYS 34\n");
+    asm("HOST tcp_accept\n");
     return EAX;
 }
 
 int tcp_receive(int handle, int data[256], int count){
-    asm("SYS 35\n");
+    asm("HOST tcp_receive\n");
     return EAX;
 }
 
 int tcp_send(int handle, int data[256], int count){
-    asm("SYS 36\n");
+    asm("HOST tcp_send\n");
     return EAX;
 }
 
 int tcp_close(int handle){
-    asm("SYS 37\n");
+    asm("HOST tcp_close\n");
     return EAX;
 }
 
 int tcp_local_port(int handle){
-    asm("SYS 38\n");
+    asm("HOST tcp_local_port\n");
     return EAX;
 }
 
 int tcp_set_read_timeout(int handle, int milliseconds){
-    asm("SYS 39\n");
+    asm("HOST tcp_set_read_timeout\n");
     return EAX;
 }
 
 int tcp_connect_host(int name[254], int length, int port){
-    asm("SYS 40\n");
+    asm("HOST tcp_connect_host\n");
     return EAX;
 }
 
 int tcp_shutdown_write(int handle){
-    asm("SYS 41\n");
+    asm("HOST tcp_shutdown_write\n");
     return EAX;
 }
 
 int tcp_set_write_timeout(int handle, int milliseconds){
-    asm("SYS 42\n");
+    asm("HOST tcp_set_write_timeout\n");
     return EAX;
 }
 
 int tcp_peer_endpoint(int handle, int address[46], int capacity, int port[1]){
-    asm("SYS 43\n");
+    asm("HOST tcp_peer_endpoint\n");
     return EAX;
 }
 
 int tcp_local_endpoint(int handle, int address[46], int capacity, int port[1]){
-    asm("SYS 44\n");
+    asm("HOST tcp_local_endpoint\n");
     return EAX;
 }
 
 int tcp_receive_for(int handle, int data[256], int count, int milliseconds){
-    asm("SYS 100\n");
+    asm("HOST tcp_receive_for\n");
     return EAX;
 }
 
 int tcp_connect_for(int address[46], int length, int port, int milliseconds){
-    asm("SYS 107\n");
+    asm("HOST tcp_connect_for\n");
     return EAX;
 }
 
@@ -84,12 +84,12 @@ int tcp_connect_for(int address[46], int length, int port, int milliseconds){
 // Wait for a set of sockets owned by the current thread. A zero interest
 // disables a slot. Returns the number of ready slots, or -1 on error.
 int net_wait(int handles[64],int interests[64],int events[64],int count,int milliseconds){
-    asm("SYS 119\n");
+    asm("HOST net_wait\n");
     return EAX;
 }
 
 int tcp_set_nonblocking(int handle,int enabled){
-    asm("SYS 122\n");
+    asm("HOST tcp_set_nonblocking\n");
     return EAX;
 }
 

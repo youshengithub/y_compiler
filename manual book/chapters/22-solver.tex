@@ -96,3 +96,16 @@ yc lib why core --json
 \source{observations/shared-core-json.txt}
 
 锁会保留选中的实际版本和摘要。普通锁定尽量沿用仍满足约束的已锁版本，明确升级时运行 \cmd{yc lib lock --update}。当 \cmd{rc.10} 与 \cmd{rc.2} 同属已纳入的预发行系列，数字组件的顺序决定候选优先级。对稳定范围，避免无意写入预发行约束。
+
+\section{选择同版本构建与恢复锁定的库文件}
+
+镜像可同时提供 \cmd{1.2.0+portable} 和 \cmd{1.2.0+optimized}。它们的版本优先级相同，依赖要求可能不同。添加或升级时，工具会检验每个构建能否和其它库一起使用。两个构建都满足要求时，可以在命令中指定完整的版本，例如 \cmd{measure@1.2.0+portable}。
+
+如果锁定库的安装目录损坏，先准备和锁文件 SHA-256 一致的 \cmd{.ylib}，再从项目根目录执行恢复。例如归档放在 \cmd{dist} 时，可以运行以下命令。
+
+\begin{terminal}
+yc sync --repair --from-directory dist
+yc run --locked
+\end{terminal}
+
+恢复会校验归档并检查完整的新目录。替换前，原来的库目录会保存到 \cmd{.y/library-backups/}。命令会打印备份路径，所以临时编辑的源码和笔记也能从备份找回。

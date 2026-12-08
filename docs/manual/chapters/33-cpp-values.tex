@@ -1,0 +1,63 @@
+\chapter{记录、可选返回与互操作类型映射}\label{ch:cpp-values-lab}
+
+互操作并不要求 Y 对整个 C++ 对象布局作无条件假设。值记录、可选值和写回缓冲区都有显式转换。应按 API 的语义选择界面形状，让调用者能清楚区分数据、状态与所有权。
+
+\section{值记录中的字段映射}
+
+下面的 C++ 函数返回一对实数与整数。Y 绑定逐个声明字段和原生类型名，适配代码按原生记录签名构造和返回值。对常用的小型数值记录，调用处按结构体一样读取字段。
+
+\noindent\cmd{native_records/points.hpp}
+
+\source{examples/workbook/native_records/points.hpp}
+
+\noindent\cmd{native_records/record.y}
+
+\source{examples/workbook/native_records/record.y}
+
+\begin{terminal}
+cd native_records
+yc run --native record.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/cpp-value-record.txt}
+
+适配只对声明的字段建立映射。若原生头文件修改字段类型或名称，以原生编译错误核对两份签名。这个方式适合可按值转换的记录，资源对象和复杂继承的类宜通过方法与不透明句柄访问。
+
+\section{std::optional 对应显式的存在标志}
+
+原生返回 \cmd{std::optional<T>} 时，Y 侧可声明与对应值类型关联的可选记录。先读 \cmd{present} 再读 \cmd{value}。值为零时也可以是存在状态。下方的 C++ 接口在输入负数时返回空值。
+
+\noindent\cmd{native_records/maybe.hpp}
+
+\source{examples/workbook/native_records/maybe.hpp}
+
+\noindent\cmd{native_records/maybe.y}
+
+\source{examples/workbook/native_records/maybe.y}
+
+\begin{terminal}
+yc run --native maybe.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/cpp-maybe.txt}
+
+这组实测输出区分了空结果和合法的零。原生可选记录的字段表示不同于标准库 \cmd{Option<T>} 的方法形式。对应用公开统一模块接口时，可在适配层将两种形式转换为同一套业务结果。
+
+\section{引用更新和对象返回的选择规则}
+
+如果 C++ 函数需要更新参数，明确它修改的是调用者是否持有的值、范围或对象。标量值记录适合按值返回，一个可更新的大数组适合显式可写视图，原生所有权对象适合独立的拥有者接口。下面是一组典型的签名关系，适用于进一步设计绑定。
+
+\begin{terminal}
+C++                         Y binding boundary
+T                           compatible scalar or record
+std::optional<T>            extern optional Name(T)
+const Meter &               object_constref_MeterPtr
+std::unique_ptr<Meter>       unique_ptr_MeterPtr
+std::span<const uint8_t>     packed input span, where declared
+\end{terminal}
+
+本版也支持部分 \cmd{expected}、元组、变体和组合记录。嵌套拥有者、模板实例和平台相关整数类型需要逐项测试。优先将大型接口拆成几个可稳定验证的入口比一次暴露整个 C++ API 更容易维护。

@@ -1,9 +1,8 @@
 
-#include <checked_math.y>
-
 import std.args as args;
 import std.fs as fs;
 import std.io as io;
+import std.math as math;
 import std.result as result;
 import std.text as strings;
 
@@ -28,10 +27,12 @@ result::Status summarize(text path) {
             io::print_format("invalid line {}\n", line_number)?;
             return result::failure_with(3, u8"金额不是有效整数");
         }
-        if (!checked::add(total, parsed.value(), &total)) {
+        auto next_total = math::checked_add(total, parsed.value());
+        if (!next_total.is_ok()) {
             io::print_format("overflow at line {}\n", line_number)?;
             return result::failure_with(4, u8"累计金额超出整数范围");
         }
+        total = next_total.value();
         count += 1;
     }
     io::print_format("items={items}; total={total}\n",

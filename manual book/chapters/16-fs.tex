@@ -1,6 +1,42 @@
 \chapter{文件、目录与可恢复的读取}\label{ch:fs-lab}
 
+\section{路径对象和逐行生成器}
+
+\cmd{path("examples")} 构造拥有型路径。通过 \cmd{root / "config.json"} 追加单个路径组件，或用 \cmd{parent()}、\cmd{suffix()} 查询目录和扩展名。已有的 \cmd{fs::open}、\cmd{fs::read_text} 等接口也能直接接收路径变量。\cmd{glob("*.txt")} 在当前目录匹配名字，\verb|*| 匹配任意长度，\verb|?| 匹配一个 Unicode 码点。匹配到的路径保存在独立的文本列表中。
+
+需要查找各级子目录时用 \cmd{rglob("*.txt")?}。深度从起点开始算。设置 \cmd{max_depth=0} 只查看起点目录。设置 \cmd{max_depth=1} 还会查看一层子目录。模式作用在每个名字上，区分大小写，以点开头的名字也会参与匹配。目录链接的名字本身可以匹配，遍历只深入实际的子目录。批处理需要稳定顺序时，可在遍历结果前对文本列表调用 \cmd{sort()?}。
+
+\source{examples/workbook/recursive_glob.y}
+% yc-doctest: examples/workbook/recursive_glob.y => observations/recursive-glob.txt
+
+\source{observations/recursive-glob.txt}
+
+示例把结果转为路径对象再提取文件名，因此不同平台显示相同的名字。结果中的原始文本带完整的起点和相对路径，可直接交给打开文件的接口。
+
+\source{examples/workbook/yield_lines.y}
+% yc-doctest: examples/workbook/yield_lines.y => observations/yield-lines.txt
+
+\noindent\begin{minipage}{\linewidth}
+{\small\color{ymuted}运行 \cmd{yc run --vm examples/workbook/yield_lines.y} 的输出}\par
+\source{observations/yield-lines.txt}
+\end{minipage}
+
+进入循环时，先求值文件名并打开文件。调用 \cmd{yield} 时，外面的循环先处理当前行，生成器还没有开始读取下一行。示例在第二行执行 \cmd{break}，因此第三行不会读取，读文件和当前行占用的资源也会释放。
+
+生成器用 \cmd{generator} 声明，返回类型写每项的类型。无值的 \cmd{return} 表示读完。生成器调用直接写在 \cmd{for-in} 的来源位置。每轮收到的文本只在该轮有效，长期保存时可以先追加到自己的文本列表中。
+
 读取文件前可以先查询路径，也可以直接打开并处理返回值。查询操作给出瞬时元数据。要使用文件内容，仍应检查本次打开或读取的结果。这里以小型本地样本演示使用路径、缓冲区和行读取。
+
+\section{一次取得文本文件里的所有行}
+
+短文件可以用路径对象的 \cmd{read_lines()} 直接读成拥有型文本列表。默认去掉每行的行结束符，文件以换行结束时不会凭空多出一行。用 \cmd{keepends=true} 可以保留原有的换行。函数式写法是 \cmd{fs::read_lines(path)}。
+
+\source{examples/workbook/read_lines.y}
+% yc-doctest: examples/workbook/read_lines.y => observations/read-lines.txt
+
+\source{observations/read-lines.txt}
+
+已有文本数组或切片时，可以用 \cmd{fs::write_lines} 写文件。默认在每项后加一个换行，包括最后一项。可传 \cmd{ending} 指定结束符，文件将在全部行写完后一次替换。大文件仍可逐行读取以控制内存用量。
 
 \section{拆解路径与查询元数据}
 
@@ -23,6 +59,15 @@ yc run --vm path_info.y
 \source{observations/path-info.txt}
 
 路径工具使用当前平台的分隔符规则。元数据中的文件长度按字节计算，所以多字节 UTF-8 数据不能用字数去核对。若需要跟踪修改，可读取 \cmd{modified_millis()} 并与应用保存的时间戳比较。链接与普通文件的判断可进一步用 \cmd{is_other()}。
+
+准备输出目录时，下面两种写法都可依次创建缺少的父目录和最终目录。第二行使用已有的路径对象 \cmd{directory}。
+
+\begin{terminal}
+fs::mkdir("output/reports", parents=true, exist_ok=true)?;
+directory.mkdir(parents=true, exist_ok=true)?;
+\end{terminal}
+
+省略 \cmd{parents} 时要求上一级已存在。省略 \cmd{exist_ok} 时重复创建会报告错误。目标已是文件或链接时会返回错误，先前创建成功的目录继续存在。
 
 \section{超长行失败与原位置重试}
 
@@ -59,6 +104,17 @@ yc run --vm publish_report.y
 \source{observations/publish-report.txt}
 
 输出的最后一行重新检查从磁盘读取的文本和字节数。接口内部在同目录暂存写入内容，成功后替换目标。要持久化结构化数据，还须设计版本字段、错误恢复和备份策略。低层原子替换解决的是单文件发布时的可见性。
+
+\section{发布已有文件与清理路径}
+
+当新内容已写进单独的临时文件，可用 \cmd{pending.replace(target)} 发布。路径对象的方法返回新的目标路径对象。示例在同一目录写两份文件，把临时文件移动到目标位置，再读回新内容。开始时会检查示例使用的两个名字是否已被占用。
+
+\source{examples/workbook/replace_path.y}
+% yc-doctest: examples/workbook/replace_path.y => observations/replace-path.txt
+
+\source{observations/replace-path.txt}
+
+第一行是替换后读出的内容，第二行确认原临时路径已不存在。最后一行确认目标文件也被清理。\cmd{unlink()} 删除文件。设置 \cmd{missing_ok=true} 后，重复清理一个已不存在的文件仍然成功。遇到权限错误时，调用依旧返回失败。把临时文件放在目标所在目录，可由文件系统执行一次替换。
 
 \section{遍历固定目录并防止路径拼接错误}
 

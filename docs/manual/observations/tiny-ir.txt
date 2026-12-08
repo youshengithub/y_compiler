@@ -1,0 +1,14 @@
+yc tiny_ir.y --target ir -o report.ir
+IR: report.ir
+文件 report.ir
+ALLOC 1
+MOV EAX 6
+MUL EAX 7
+MOV $0 EAX
+OUTNUM $0
+TEXT 0a
+TOUT EAX
+yc check --from-ir report.ir
+[退出状态 0]
+yc run --vm --from-ir report.ir
+42

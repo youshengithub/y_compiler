@@ -1,0 +1,6 @@
+yc run --staged
+ready
+yc build --build-profile release -o output/application
+output\application\quick-report-x86_64-windows-4c6880a902bba965
+yc test
+PASS smoke

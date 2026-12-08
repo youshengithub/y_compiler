@@ -1,0 +1,200 @@
+\chapter{列表、字典、元组和集合}\label{ch:collections-lab}
+
+\cmd{list}、\cmd{dict}、\cmd{pair} 和 \cmd{triple} 可直接调用。知道长度且希望把数据直接放在值里的场景，可用第~\ref{ch:arrays-lab}~章的定长数组。数量要随输入增长时，用列表保存按位置排列的数据。需要由名称找到值时，用字典。两个或三个类型不同的结果可以放进一个元组，再在调用端解构。
+
+\section{运行同一个小程序}
+
+示例创建四个数值读数，并按文本键记录水果数量。这里列表元素的类型是 \cmd{real}，字典值的类型是 \cmd{int}。元组的一项是文本，另一项是数值。用 \cmd{using auto} 管理列表和字典，两个对象从其声明作用域退出时释放各自的存储。
+
+\source{examples/workbook/collection_loops.y}
+
+在手册源码目录执行下面的命令。第二条命令需要本机原生工具链。源码检出中也可按第~\ref{ch:start}~章的说明，用 \cmd{python /path/to/main.py} 代替 \cmd{yc}。
+
+\begin{terminal}
+yc run --vm examples/workbook/collection_loops.y
+yc run --run-native examples/workbook/collection_loops.y
+\end{terminal}
+
+\noindent\begin{minipage}{\linewidth}
+{\small\color{ymuted}Windows 上的 VM 与 MSVC 原生程序标准输出一致}\par
+\source{observations/collection-loops.txt}
+\end{minipage}
+
+\section{列表的长度和遍历顺序}
+
+\cmd{list} 从输入的数组取得元素类型并复制数据。之后追加一项，\cmd{len(readings)} 得到四。它与 \cmd{readings.size()} 读到的是同一个当前值。没有初始项时，可写 \cmd{using auto readings = collections::List<real>();}。空列表在第一次追加时按需申请存储。追加、批量追加、更新和取出都可以返回失败，示例在这些调用后用 \cmd{?} 传播错误。
+
+\cmd{for (auto index, auto value in readings)} 从下标零开始。只需要元素时，写 \cmd{for (auto value in readings)}。本例的 \cmd{value} 推导为 \cmd{real}，它是这一项的值，给局部循环变量赋值只改变当前副本。要更新列表中的数据，用 \cmd{readings.set(index, value)?}。列表的 \cmd{get(-1)} 和 \cmd{set(-1, value)} 从末尾定位，\cmd{pop()} 取出并移除最后一项。超出范围或从空列表弹出时会返回结果错误。
+
+\cmd{count(value)} 统计匹配数，\cmd{index(value)} 返回第一项的位置或一个空的 \cmd{Option}。\cmd{start} 和 \cmd{stop} 可限定搜索区间，负值从尾部计数。用 \cmd{value_or(-1)} 给找不到的情况指定备用位置。删除第一个匹配项可用 \cmd{remove(value)?}，返回本次是否删除。数值列表和文本列表用相同的方法。
+
+\source{examples/workbook/list_editing.y}
+% yc-doctest: examples/workbook/list_editing.y => observations/list-editing.txt
+
+\source{observations/list-editing.txt}
+
+\cmd{reverse()?} 改变原列表顺序，\cmd{reversed()?} 返回反转后的独立列表。示例先保存副本，再从原列表删除一个“梨”。比较结尾的两行，可以看到旧副本依然保存原来的三个词。
+
+每轮开始前，循环会用当前下标和当前列表长度判断是否继续。假设有三项，在读取第一项后调用 \cmd{clear()}，下一轮检查长度为零，循环就结束。追加的项可能在当前循环中读到。例如在读取第一项后只追加一次，循环能走到新的尾项。要重复处理一份固定输入时，在对应遍历中保持其长度稳定。用 \cmd{continue} 跳过一项仍会递增下标。
+
+编译器复用列表的长度查询和数值读取方法。循环只保存下标和本轮的元素，读数留在原有的数值缓冲区里。先把集合绑定到变量，再交给 \cmd{len} 或 \cmd{for-in}，这样列表的所有者和遍历发生的范围都能从源码中直接看出来。
+
+只需要摘要时，可调用 \cmd{readings.sum()}、\cmd{readings.min()} 或 \cmd{readings.max()}。本例四项的合计为十二，最小值为一点二五，最大值为四点五。空列表的和为零，极值返回缺少值的 \cmd{Option}。示例用 \cmd{value_or(0.0)} 显式提供空列表时显示的数字。数组与切片的写法见第~\ref{ch:numeric-lab}~章。
+
+\section{在有类型信息的地方直接写空集合}
+
+函数已经声明切片参数的元素类型时，调用者可传 \cmd{[]}。示例的 \cmd{count} 接收整数切片，所以第一行打印零。默认提供的 \cmd{sum([])}、\cmd{any([])} 和 \cmd{all([])} 分别得到零、假和真。后两项分别表示空输入里没有一项成立，以及空输入里没有一项违反条件。
+
+\source{examples/workbook/empty_collection_context.y}
+% yc-doctest: examples/workbook/empty_collection_context.y => observations/empty-collection-context.txt
+
+\source{observations/empty-collection-context.txt}
+
+分组字典可以同时写空组和有数据的组。示例中的 \cmd{[7]} 提供了整数类型，“甲”仍保留为空组。给已有组赋 \cmd{[]} 会清空该组。若每组都为空，会使用整数作为元素类型。\cmd{list([])?} 和 \cmd{sorted([])?} 也默认用整数。需要实数时，可写 \cmd{sorted<real>([])?}。
+
+单独声明 \cmd{auto values=[]} 缺少元素类型。如果两个重载都接收切片且形参元素类型不同，仅传 \cmd{[]} 无法判断要用哪个函数。可给调用提供可确定类型的其他实参，或先准备一个带类型的列表。
+
+\section{用字典区分零值和缺键}
+
+构造字典时，传入一组键值对。也可以用 \cmd{collections::Dict<int>()} 建立空字典，然后调用 \cmd{set(key, value)?}。重复用同一个键时，更新该键的值，\cmd{len} 仍只计一项。用 \cmd{contains(key)} 只检查存在性，用 \cmd{remove(key)} 删除并得到是否找到。字典会保存键的文本副本，来自临时拥有者的输入视图在插入成功后即可随原所有者释放。
+
+示例里“梨”的值恰好是零，“橙子”没有条目。两次 \cmd{get} 返回不同的 \cmd{Option<int>} 状态。前者的 \cmd{value_or(-1)} 保留真实的零，后者才使用负一。如果负数也可能是业务数据，可以用 \cmd{is_some()} 明确区分，再在存在分支调用 \cmd{value()}。字典按文本键读取，\cmd{len(counts)} 查询不同键的数量。
+
+\section{从一行文本统计词频}
+
+示例读入一行标准输入，用空格拆分，跳过空字段，再把每个词的次数累加到字典。输入立即结束时，用“梨 桃 梨”作示例。\cmd{get(word).value_or(0)} 让首次出现的词从零开始计数。写入后用 \cmd{for (auto word, count in counts)} 同时读取词和次数。
+
+\source{examples/workbook/dictionary_iteration.y}
+% yc-doctest: examples/workbook/dictionary_iteration.y => observations/dictionary-iteration.txt
+
+\source{observations/dictionary-iteration.txt}
+
+只看键时，可写 \cmd{for (auto word in counts)}。列表推导式也能直接遍历键。保存键值对列表时，用 \cmd{counts.items()?} 取得结果，由 \cmd{using auto} 管理，再从每一项读取 \cmd{first} 和 \cmd{second}。\cmd{keys()} 只复制键，\cmd{values()} 只复制值。文本值字典也有这三种操作，分组字典可遍历键。
+
+循环进入时复制数据，顺序由字典内部布局决定。把 \cmd{counts.clear();} 放到循环体里，本次遍历仍会输出两个词。要在循环结束后保存某个文本键或文本值，可以把它追加到另一个集合。复制失败沿当前函数的结果值或 \cmd{try/catch} 处理。
+
+\section{把文本存进列表和字典}
+
+用于文本的 \cmd{list} 和 \cmd{dict} 也接受普通双引号字面量，调用形式和数值集合相同。用 \cmd{collections::TextList()} 和 \cmd{collections::TextDict()} 可以创建同类型的空集合。集合会复制放入的文本，因此也能保存一时借来的文本，例如文件读取结果的视图。
+
+\source{examples/workbook/text_collections.y}
+
+\noindent\begin{minipage}{\linewidth}
+{\small\color{ymuted}运行 \cmd{yc run --vm examples/workbook/text_collections.y} 的输出}\par
+\source{observations/text-collections.txt}
+\end{minipage}
+
+\cmd{fruit.get(-1)?} 得到一份独立的 \cmd{OwnedText}，由 \cmd{using} 管理。用 \cmd{view()} 访问内容，原列表就算清空也能继续读取。直接用 \cmd{pop()?} 还会从列表中移除这一项。
+
+\cmd{cities.get("四川")?} 得到 \cmd{OptionalText}，保存查询时的文本。之后把“四川”更新为“绵阳”，已取出的结果仍打印“成都”。查询缺键时，外层的 \cmd{?} 成功，里面的 \cmd{is_some()} 为假。用 \cmd{value_or("未知")} 显示缺键时的文本。如果字典值本身是空字符串，\cmd{is_some()} 为真，仍会保留那段空文本。
+
+\cmd{split(source, separator)?} 直接得到拥有全部字段的文本列表。示例先用逗号拆成三个水果名，再用 \cmd{fields.join(" / ")?} 生成标签。可试着把源文本改成末尾有逗号，观察最后一个空字段也参与拼接。\cmd{fields.join()?} 会直接连接字段，空列表拼接得到空文本。
+
+\section{直接遍历文本列表}
+
+用 \cmd{for (auto field in fields)} 遍历已绑定的文本列表。也可像示例末尾那样直接遍历 \cmd{split} 的结果。循环入口只调用一次 \cmd{split}，并在退出时释放这个临时列表。多写一个循环变量即可得到从零开始的下标。
+
+\cmd{field} 是 \cmd{text}，可以直接打印和传给文本函数。循环每轮持有当前项的独立副本。因此在本轮调用 \cmd{set} 替换当前项，或者调用 \cmd{clear} 清空列表，已经读出的文本仍能用到本轮结束。清空后，下一轮检查长度会结束循环。
+
+本轮的文本在 \cmd{continue}、\cmd{break}、\cmd{return} 或结果错误离开本轮时释放。需要保存某项时，可在本轮把它追加到另一个文本列表。要把错误交给外层时，错误消息也要能活过当前轮次，例如使用字面量。
+
+\section{一行筛选并转换列表}
+
+列表推导式的写法是 \cmd{[表达式 for 元素 in 来源 if 条件]}。示例先遍历原始读数，筛出正数，再把通过筛选的读数乘以二。它还把逗号分隔的水果名拆开，跳过空字段，对每个保留的名称调用 \cmd{text::trim}。
+
+\source{examples/workbook/list_comprehensions.y}
+% yc-doctest: examples/workbook/list_comprehensions.y => observations/list-comprehensions.txt
+
+\noindent\begin{minipage}{\linewidth}
+{\small\color{ymuted}命令 \cmd{yc run --vm examples/workbook/list_comprehensions.y} 的输出}\par
+\source{observations/list-comprehensions.txt}
+\end{minipage}
+
+进入推导式时只求值一次来源。每轮先判断 \cmd{if}，通过后才执行转换。省略 \cmd{if} 会转换每一项，输出的顺序和来源一致。把示例中的条件改成 \cmd{score > 100}，会得到元素类型仍为 \cmd{int} 的空列表。
+
+用 \cmd{auto} 或 \cmd{using auto} 接收结果，两种声明都会在作用域结束时自动释放列表。推导式可用在显式返回 \cmd{Result} 或 \cmd{Status} 的函数和 \cmd{try} 块内。示例的 \cmd{trim(name)?} 取得拥有文本的结果，列表保存它的副本。分配或转换失败时会释放已经保存的各项。迭代变量 \cmd{score} 和 \cmd{name} 只在各自的推导式内可用。
+
+\section{推导式中直接解构每一项}
+
+来源每次产生多项时，可写 \cmd{for [name, count] in source}，将当前项按位置拆给两个局部变量。投影表达式和筛选条件都可以用这两个名字。下面从字典的键值对选出数量至少为三的水果，生成只含名字的文本列表。
+
+\source{examples/workbook/destructuring_comprehension.y}
+% yc-doctest: examples/workbook/destructuring_comprehension.y => observations/destructuring-comprehension.txt
+
+\source{observations/destructuring-comprehension.txt}
+
+这里 \cmd{counts.items()} 先取得键值对列表。\cmd{name} 的类型是文本，\cmd{count} 的类型是整数。可以用 \cmd{_} 忽略不用的字段，例如 \cmd{[count for [_, count] in counts.items()?]}。这些绑定的作用域在这条推导式内部，遍历来源表达式会在创建逐项绑定之前求值。
+
+\section{将两个或三个结果一起交给调用者}
+
+\cmd{pair} 返回按顺序保存两个字段的值，\cmd{triple} 保存三个字段。调用后按声明顺序解构，或者用 \cmd{first}、\cmd{second}、\cmd{third} 读取。比如示例中的 \cmd{name} 是文本，\cmd{count} 是整数。当一个字段来自借用文本时，保留该值的元组也需要在原拥有者有效的范围内使用。向 \cmd{pair} 和 \cmd{triple} 传入普通双引号字面量时，标量字段会推导成 \cmd{text}。
+
+可把第一项计数改成非零后复跑，观察列表和字典的长度。再把读取的键改成不存在的名字，确认处理缺键的表达式仍返回默认值。这个练习可以把数据量、实际值和存在状态三个观察项分别核对。
+
+\section{下标、切片、并排遍历和排序}
+
+这个程序从列表取切片，从嵌套字典取出一组数值，并按位置配对。它也展示了如何把对象存进列表，再用字符串插值打印对象的字段。
+
+数值列表的 \cmd{sort_by} 接受一个比较函数。它接收左右两个元素和 \cmd{reverse}，在左边的元素应排在前面时返回真。以后读到同一排序键的元素仍保持原先的相对顺序。假设一组分数还保存了录入序号，按分数降序排序时，同分项仍按原先的录入顺序出现。\cmd{sorted_by} 使用同一种比较规则返回独立副本。
+
+\source{examples/workbook/collection_conveniences.y}
+% yc-doctest: examples/workbook/collection_conveniences.y => observations/collection-conveniences.txt
+
+\noindent\begin{minipage}{\linewidth}
+{\small\color{ymuted}命令 \cmd{yc run --vm examples/workbook/collection_conveniences.y} 的输出}\par
+\source{observations/collection-conveniences.txt}
+\end{minipage}
+
+\cmd{scores[1:]} 从下标一到末尾复制数据。用 \cmd{scores[:-1]} 可以取到最后一项之前。边界会限制在列表长度内，终止位置不包含在结果中。直接读取单项时，\cmd{people[-1]} 表示最后一个对象。普通下标也可以写入，例如 \cmd{scores[0] = 7}。查找缺键或下标越界时，可通过当前函数的结果值或 \cmd{try/catch} 处理。
+
+字典的键是文本。\cmd{"乙" in groups} 检查键是否存在，数字列表和文本列表中的 \cmd{in} 则检查元素。字典字面量的列表值可以有不同长度，元素类型一致即可。\cmd{groups["甲"]} 返回独立的可增长列表。\cmd{sorted(scores)?} 返回排序后的数值副本，原列表保留输入顺序。
+
+\cmd{zip(last_two, first_group)?} 在较短输入结束时停止。每对值由 \cmd{first} 和 \cmd{second} 读取。除了两组数值列表，还可输入两个纯值数组或切片。对象列表复制每个元素，此处的 \cmd{User} 只有编号字段。纯值对象可包含数值、布尔值、定长数组及同类对象。
+
+插值中的表达式按书写顺序求值。正文需要花括号时，写成 \verb|{{| 或 \verb|}}|。如果要把插值结果保存给后续步骤，可用 \cmd{auto} 接收并通过 \cmd{view()} 访问。
+
+\section{用数据类、词频和分组整理记录}
+
+用 \cmd{data class} 声明只含标量字段的数据类。字段顺序就是构造实参的顺序，也可在调用时按字段名提供参数。两个同类型的记录可以用 \cmd{==} 或 \cmd{equals} 逐字段比较。\cmd{println(user)} 会显示类型名、字段名和字段值。
+
+\source{examples/workbook/python_style_tools.y}
+% yc-doctest: examples/workbook/python_style_tools.y => observations/python-style-tools.txt
+
+\noindent\begin{minipage}{\linewidth}
+{\small\color{ymuted}运行 \cmd{yc run --vm examples/workbook/python_style_tools.y} 的输出}\par
+\source{observations/python-style-tools.txt}
+\end{minipage}
+
+\cmd{counter} 遍历文本并返回每个词出现的次数。缺失的词可以用字典的 \cmd{get(key).value_or(0)} 处理。文本分组用 \cmd{text_groups}，数值分组用 \cmd{defaultdict}。第一次向某个键追加数据时会创建该组。查询得到的列表与字典中该组的存储独立。
+
+数据类的文本字段可能借用原始文本。比如构造函数传入某个 \cmd{OwnedText} 的视图时，记录也依赖该拥有者的作用域。字符串字面量可以在程序运行期间使用。路径对象和逐行生成器见第~\ref{ch:fs-lab}~章。
+
+\section{用集合去重，在循环里拆开多项值}
+
+\cmd{set([values])?} 可以从整数或文本数组创建集合。相同值只保存一次。插入新值时 \cmd{add(value)?} 返回真，重复插入返回假。\cmd{remove(value)} 返回删除前是否存在。示例按原值打印成员检查的结果，\cmd{in} 的结果显示为 1 或 0。
+
+\source{examples/workbook/sets_and_destructuring.y}
+% yc-doctest: examples/workbook/sets_and_destructuring.y => observations/sets-and-destructuring.txt
+
+\source{observations/sets-and-destructuring.txt}
+
+用 \cmd{for (auto item in names)} 可以遍历循环开始时的成员快照。需要排序时，先用 \cmd{names.values()?} 取得可独立使用的列表。文本按实际内容比较，区分大小写。示例的第二部分用 \cmd{zip} 按位置配对，并在每轮把名称和数量拆开。方括号里的名字对应元组字段。要同时保留行号时，可以遍历下标与元组，再从元组读出名称和数量。
+
+\section{在列表里保存含文本的记录}
+
+用 \cmd{auto people=list<User>();} 创建空的记录列表。直接写 \cmd{list()} 时，元素类型为 \cmd{int}。空列表到第一次追加时才分配缓冲区，离开作用域时会自动清理。也可以用 \cmd{list([first,second])?} 从已有记录构建列表。
+
+要逐个填入键值，可以用 \cmd{auto counts=dict();} 创建空字典。键是文本，值默认为整数。\cmd{dict<text>()} 则创建值也为文本的空字典。
+
+示例在内层作用域用插值组成名字和组别，再追加一项。离开内层作用域后，原始文本被释放，列表仍能读出小42所在的组。
+
+\source{examples/workbook/text_record_list.y}
+% yc-doctest: examples/workbook/text_record_list.y => observations/text-record-list.txt
+
+\source{observations/text-record-list.txt}
+
+\cmd{auto user=people[-1];} 取得最后一项的独立副本，在声明所在的作用域内可以使用。列表替换当前项后，\cmd{user} 仍是小42。\cmd{people[1:]} 也会复制出一个新列表，后续的替换只作用于原列表。要显式接收具备清理方法的副本，可写 \cmd{using auto saved=people.get(-1)?;}，用 \cmd{auto user=saved.view();} 读取其中的记录。
+
+循环可以写成 \cmd{for(auto index, user in people)}，其中下标从零开始。在本轮清空列表后，仍可以从已经取出的只读记录打印各个字段。下一轮检查长度时会结束循环。从循环里保存某项时，可以追加到另一个列表。列表推导式也能生成新记录，示例最后给保留成员的得分加一。
+
+\cmd{zip(["梨","桃"],[4,7])} 把两个数组按位置配对，得到的两项分别可以用 \cmd{first} 和 \cmd{second} 读取名称与数量。两个数组长度不同时，在较短的一边结束。列表保存配对中的文本，读取规则和数据类列表相同。

@@ -1,0 +1,8 @@
+yc lib tree --json
+{"roots": ["left", "right"], "libraries": [{"name": "left", "version": "1.0.0", "manif
+    est": "<示例工作簿>\\solver\\left\\yproject.toml", "dependencies": ["core"]}, {"na
+    me": "right", "version": "1.1.0", "manifest": "<示例工作簿>\\solver\\right\\yproje
+    ct.toml", "dependencies": ["core"]}, {"name": "core", "version": "1.4.2", "manifes
+    t": "<示例工作簿>\\solver\\core\\yproject.toml", "dependencies": []}]}
+yc lib why core --json
+{"name": "core", "version": "1.4.2", "paths": [["left", "core"], ["right", "core"]]}

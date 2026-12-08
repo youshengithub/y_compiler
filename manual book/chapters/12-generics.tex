@@ -38,6 +38,26 @@ yc run --vm named_defaults.y
 
 \cmd{trace} 保存书写顺序 3、1，编码得到的位次则按函数定义排列。默认的中间参数取 \cmd{first + 1}。当不同参数含义相似，命名参数能增加可读性。重载有相近形状时，参数名和标量类型一起决定可用匹配。
 
+泛型或 \cmd{auto} 参数也遵循同一套求值规则。下面的量程校正有整数和实数两种重载。省略 \cmd{reading} 时，编译器根据实参或默认的 \cmd{input} 推导类型，再选择校正函数。直接给出 \cmd{reading} 时，该位置使用调用方给的值。
+
+\source{examples/workbook/auto_defaults.y}
+% yc-doctest: examples/workbook/auto_defaults.y => observations/auto-defaults.txt
+
+\source{observations/auto-defaults.txt}
+
+\section{同名的普通方法和泛型方法}
+
+固定参数的方法可以同时提供一种常用类型的普通实现和一份泛型实现。编译器先在可访问的普通候选中查找匹配。普通候选都不适用时，再从实参推导同名泛型。下面整数调用得到 \cmd{12}，实数调用保留小数并得到 \cmd{1.75}。
+
+\source{examples/workbook/method_fallback.y}
+% yc-doctest: examples/workbook/method_fallback.y => observations/method-fallback.txt
+
+\source{observations/method-fallback.txt}
+
+同样的选择规则适用于参数写成 \cmd{input=1.5} 和来自后面声明的函数返回值。需要显式选择泛型实现时，可在方法名后写出类型参数。
+
+在泛型类的固定方法中，如果默认表达式包含显式泛型用法，省略该实参时才展开相应表达式。已经给出的实参直接使用调用方传入的值。编辑器中的签名提示、悬停和跳转会指向最终选中的声明。实参尚未写完时，编辑器会用已知的形参名和类型缩小候选范围。
+
 \section{目标类型传给嵌套调用}
 
 结果类型仅在返回位置出现时，可以通过接收者补足。将无参泛型嵌入只接受同一类型的 \cmd{echo}，再在调用处写具体目标类型，检查推导如何跨过一层调用。

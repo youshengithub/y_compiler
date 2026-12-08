@@ -2,6 +2,8 @@
 
 这份速查按应用任务组织模块。每一组说明值类型、失败表达和借用边界。要复制一段完整的程序，可从末尾的案例索引跳转到相应章节。具体签名也可通过编辑器定义跳转到当前版本标准库源码。
 
+默认短名为 \cmd{args}、\cmd{bytes}、\cmd{collections}、\cmd{fs}、\cmd{io}、\cmd{iter}、\cmd{math}、\cmd{option}、\cmd{result} 和 \cmd{text}。使用短名或直接调用默认入口时，编译器会按需加载相应模块。除了 \cmd{println} 和 \cmd{range}，集合构造、求和、极值和布尔序列判断也提供直接入口。
+
 \section{结果、可选值与范围}
 
 \begin{description}
@@ -10,6 +12,8 @@
   \item[\cmd{err_with<T>(code, message)}] 添加错误文本。若消息引用短期拥有者，要让它活到错误处理完成。对于跨函数或跨作用域传播，稳定的字面量可用于最小样例。
   \item[\cmd{std.option}] \cmd{some(value)} 有值，\cmd{none<T>()} 缺少值。用 \cmd{is_some()} 区分两种状态，随后选择读取、提供默认或调用一个无参备用函数。
   \item[\cmd{std.iter}] \cmd{range(stop)} 或 \cmd{range(start, stop, step)}。省略步长为 1，终点排除，零步长会报错。用 \cmd{len(range)} 查询范围元素数。
+  \item[\cmd{std.collections}] 提供列表、字典、\cmd{zip} 和 \cmd{sorted}。用 \cmd{len} 查询元素数，用下标访问元素。\cmd{pair} 和 \cmd{triple} 创建可解构的值。对象列表和嵌套字典见第~\ref{ch:collections-lab}~章。
+  \item[\cmd{std.math}] 提供检查范围的整数加减乘除，直接返回 \cmd{Result<int>}。从 \cmd{checked_add(a, b)} 取得合计，或处理范围错误。完整示例见第~\ref{ch:numeric-lab}~章与第~\ref{ch:bill-lab}~章。
 \end{description}
 
 实例见第~\ref{ch:error-lab}~章与第~\ref{ch:numeric-lab}~章。通过 \cmd{try/catch} 可以在当前函数捕获由 \cmd{?} 传播的结果错误。直接处理 Option 仍由 \cmd{is_some()} 或备用值完成。
@@ -20,12 +24,14 @@
   \item[\cmd{std.text.find}] 返回匹配的起始码点位置，类型为 \cmd{Option<int>}。用 \cmd{contains} 只检查存在性。前后缀分别用 \cmd{starts_with} 和 \cmd{ends_with}。
   \item[\cmd{slice(source, start, count)}] 成功时给出一段独立的 \cmd{OwnedText}。空长度可作为有效区间。计数以码点为准。
   \item[\cmd{replace(source, old, replacement)}] 生成新文本，\cmd{count} 可限制替换次数。空字符串和重复匹配按第~\ref{ch:text-lab}~章说明。
-  \item[\cmd{split(source, separator)}] 返回借用输入与分隔符的 \cmd{Splitter}。循环读取 \cmd{next()?}，用 \cmd{value()?} 访问当前字段。
+  \item[\cmd{text::split(source, separator)}] 返回借用输入与分隔符的 \cmd{Splitter}。循环读取 \cmd{next()?}，用 \cmd{value()?} 访问当前字段。
+  \item[\cmd{collections::split}] 可直接写 \cmd{split(source, separator)}，返回拥有全部字段的列表。用 \cmd{fields.join(separator)} 拼成一段新文本。
   \item[\cmd{decimal}、\cmd{concat}、\cmd{trim}] 生成拥有者。用 \cmd{using auto} 保存需要的生命周期，用 \cmd{view()} 借用传递。
   \item[\cmd{parse_int(source, base)}] 返回 \cmd{Result<int>}，\cmd{base=0} 识别前缀。超出所选进制、范围溢出和非法格式会通过结果报告。
   \item[\cmd{format} 与 \cmd{io::print_format}] 支持位置字段和字面量模板里的命名字段。区别在取得文本拥有者或直接写到标准输出。
   \item[\cmd{std.args}] \cmd{count()}、\cmd{get(index)} 可直接访问输入。用 \cmd{Reader} 读取选项与值。在推进或取值之前完成对当前名字视图的使用。
   \item[\cmd{std.io.read_line}] 取得 \cmd{Result<OptionalText>}，EOF 与空行不同。通过 \cmd{maximum} 限制单行字节数。
+  \item[\cmd{std.io.println}] 换行打印 \cmd{text}、\cmd{int}、\cmd{real} 或 \cmd{bool}。布尔值打印为 \cmd{true} 或 \cmd{false}。
 \end{description}
 
 把外部文本当作待检查的数据，对解析结果和借用期限分别建模。命令行输入、标准输入和文件路径在接口层分开，可简化测试。
@@ -46,6 +52,28 @@
 \end{description}
 
 案例从第~\ref{ch:fs-lab}~章继续到第~\ref{ch:bytes-lab}~章。直接用 \cmd{std.text.from_utf8} 可以从字节视图构造 \cmd{OwnedText}，把编码错误留在清楚的结果边界。
+
+\section{字节编码与 URL 组件}
+
+\cmd{encoding} 模块的 \cmd{to_base64} 和 \cmd{to_hex} 接受字节视图，返回可打印的拥有文本。\cmd{from_base64} 与 \cmd{from_hex} 返回字节缓冲区。示例用十六进制核对 Base64 解码的三个字节，其中包括零和 255。
+
+\source{examples/workbook/encoding_components.y}
+% yc-doctest: examples/workbook/encoding_components.y => observations/encoding-components.txt
+
+\source{observations/encoding-components.txt}
+
+\cmd{url_quote} 针对单一 URL 组件，因此示例里的斜杠也会转义。空格编码为 \verb|%20|，加号编码为 \verb|%2B|。\cmd{url_unquote} 保留输入中未经转义的加号，并检查解码后的 UTF-8。无效的十六进制转义会作为错误返回。
+
+\section{用重复字段读写二进制记录}
+
+\cmd{binary::pack} 按给定格式写整数。\verb|<| 和 \verb|>| 分别表示小端和大端。下面的 \cmd{2H} 写入两个无符号 16 位数，\cmd{3x} 预留三个字节，\cmd{q} 写有符号 64 位整数。空白可以隔开字段，次数紧接字段代码。程序先打印长度和十六进制，再打印解码出的三个整数。
+
+\source{examples/workbook/binary_fields.y}
+% yc-doctest: examples/workbook/binary_fields.y => observations/binary-fields.txt
+
+\source{observations/binary-fields.txt}
+
+填充字段没有对应数值。编码把填充字节置零，解码会跳过它们。用 \cmd{binary::size(format)?} 可以事先检查格式和预期字节数。解码要求传入视图的长度与格式一致。编码前也会检查输入数值的数量和每项的值域。
 
 \section{传统包含入口的选择}
 

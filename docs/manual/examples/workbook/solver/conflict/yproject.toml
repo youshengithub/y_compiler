@@ -1,0 +1,4 @@
+
+[dependencies]
+left = { path = "../left" }
+incompatible = { path = "../incompatible" }

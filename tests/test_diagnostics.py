@@ -1,6 +1,6 @@
 """Check source locations from the public compiler command."""
 
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from concurrent.futures import ThreadPoolExecutor
 import io
 import json
@@ -9,24 +9,408 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-import tempfile
 from threading import Barrier
 import unittest
 from unittest.mock import patch
 
-from src.cli import compile_source, save_ir
-from src import Compile_tree
-from src.Construct_tree import Compiler
-from src.runner import Runner
+from src.artifacts import work_directory
+from src.cli import compile_source, main as cli_main, save_ir
+from src.frontend import codegen
+from src.frontend.parser import Compiler
+from src.vm.runner import Runner
 
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 class ParseIsolationTests(unittest.TestCase):
+    def test_assertion_uses_the_normalized_condition_when_message_is_omitted(self):
+        from src.source_format import format_source
+        from src.vm.runner import ExecutionError
+
+        source = """int assert(int n){return n+1;}
+int main(){
+int count=assert(2);
+assert (count==3);
+assert /* explanation */ !false;
+assert (count==4) || false;
+return 0;
+}
+"""
+        formatted = format_source(source)
+        self.assertIn("    int count=assert(2);", formatted)
+        self.assertIn("    assert (count==3);", formatted)
+        self.assertEqual(format_source(formatted), formatted)
+        path = ROOT / "断言.y"
+        for program in (source, formatted):
+            locations = {}
+            ir = compile_source(path, source_text=program, locations=locations)
+            runner = Runner(verbose=False, stdout=io.StringIO())
+            runner.set_debug(enabled=False, locations=locations)
+            with self.subTest(program=program), self.assertRaises(ExecutionError) as failure:
+                runner.RUN(ir)
+            self.assertIn("assertion failed: (count==4) || false", str(failure.exception))
+            self.assertIn(f"{path}:6", str(failure.exception))
+
+    def test_assertion_reports_non_text_messages_during_compilation(self):
+        from src.frontend.preprocessor import SourceError
+
+        sources = ("int main(){assert true, 5;return 0;}",
+                   "int main(){int message[2];assert false, message;return 0;}")
+        for source in sources:
+            with self.subTest(source=source), self.assertRaisesRegex(SourceError, "assert message requires text"):
+                compile_source(ROOT / "assert-message-type.y", source_text=source)
+
+    def test_grammar_alternatives_preserve_adjacent_less_than_operators(self):
+        choice = "$<OP|STRING>$"
+        for symbol in ("<", "<=", ">", ">=", "==", "!="):
+            with self.subTest(symbol=symbol):
+                self.assertEqual(
+                    Compiler.revise_config(choice + symbol + choice),
+                    [f"${left}${symbol}${right}$" for left in ("OP", "STRING") for right in ("OP", "STRING")],
+                )
+        self.assertEqual(Compiler.revise_config("$IF$<;|>"), ["$IF$;", "$IF$"])
+        self.assertEqual(Compiler.revise_config(r"<\w|\s>"), [r"\w", r"\s"])
+
+    def test_computed_text_cannot_be_used_after_its_scope(self):
+        from src.frontend.preprocessor import SourceError
+
+        cases = (
+            ('text make(text source){return source+"!";}', "cannot return a view"),
+            ('int main(){text saved=""; {text value="梨"; saved=value[:];} println(saved);return 0;}',
+             "has left its owner's scope"),
+            ('int main(){text value="梨";value[0]="桃";return 0;}', "text characters cannot be assigned"),
+        )
+        for source, diagnostic in cases:
+            with self.subTest(source=source), self.assertRaisesRegex(SourceError, diagnostic):
+                compile_source(ROOT / "computed-text-borrow.y", source_text=source)
+
+    def test_text_operators_report_invalid_indices_and_strides(self):
+        from src.vm.runner import ExecutionError
+
+        for access, diagnostic in (("value[-3]", "text index is out of bounds"),
+                                   ("value[::step]", "text slice step cannot be zero")):
+            source = ('int main(){text value="梨🐈";int step=0;println(' + access + ');return 0;}')
+            ir = compile_source(ROOT / "computed-text-index.y", source_text=source)
+            with self.subTest(access=access), self.assertRaisesRegex(ExecutionError, diagnostic):
+                Runner(verbose=False, stdout=io.StringIO()).RUN(ir)
+
+    def test_text_operator_temporaries_are_released_in_conditions_and_loop_bodies(self):
+        source = '''
+        int repetitions(text word) {
+            int count=0;
+            while(count<200 && len(word+"!")>0) {
+                auto pair=(word+"子")[0:1];
+                count++;
+                if(count%2==0) { continue; }
+                if(len(pair)==0) { return -1; }
+            }
+            return count;
+        }
+        int main() { println(repetitions(u8"梨🐈")); return 0; }
+        '''
+        ir = compile_source(ROOT / "computed-text-loop.y", source_text=source)
+        output = io.StringIO()
+        runner = Runner(verbose=False, stdout=output)
+        own = runner._own_text
+        peak = 0
+        observed_owners = None
+
+        def track(text, owners):
+            nonlocal peak, observed_owners
+            observed_owners = owners
+            peak = max(peak, len(owners) + 1)
+            return own(text, owners)
+
+        with patch.object(runner, "_own_text", side_effect=track):
+            runner.RUN(ir)
+        self.assertEqual(output.getvalue(), "200\n")
+        self.assertLessEqual(peak, 2)
+        self.assertEqual(observed_owners, {})
+
+    def test_dictionary_loop_keys_and_values_remain_local_to_the_iteration(self):
+        from src.frontend.preprocessor import SourceError
+
+        before = 'result::Status main() { auto labels={"甲":"乙"}; text saved=""; '
+        after = 'println(saved); return result::success(); }'
+        samples = (
+            ('for(auto key, value in labels) { saved=key; }', "has left its owner's scope"),
+            ('for(auto key, value in labels) { saved=value; }', "has left its owner's scope"),
+            ('for(ref key in labels) {}', "requires by-value loop variables"),
+            ('for(auto key, key in labels) {}', "must be distinct names"),
+        )
+        for body, diagnostic in samples:
+            with self.subTest(body=body), self.assertRaisesRegex(SourceError, diagnostic):
+                compile_source(ROOT / "dictionary-loop-binding.y", source_text=before + body + after)
+
+    def test_dictionary_loop_cleans_a_partial_snapshot_and_leaves_the_source_intact(self):
+        source = '''
+        result::Status main() {
+            auto counts=dict();
+            counts["梨"]=2;
+            counts["桃"]=1;
+            try {
+                for(auto key, count in counts) { println("unexpected entry"); }
+            } catch(result::Error error) {
+                println(error.message);
+            }
+            println(len(counts));
+            println(counts["梨"]);
+            return result::success();
+        }
+        '''
+        ir = compile_source(ROOT / "dictionary-snapshot-failure.y", source_text=source)
+        output = io.StringIO()
+        runner = Runner(verbose=False, stdout=output)
+        own = runner._own_text
+        allocations = []
+
+        def fail_second_snapshot_key(text, owners):
+            allocations.append(owners)
+            if len(allocations) == 4:
+                raise MemoryError
+            return own(text, owners)
+
+        with patch.object(runner, "_own_text", side_effect=fail_second_snapshot_key):
+            runner.RUN(ir)
+        self.assertEqual(output.getvalue(), "could not copy the record text\n2\n2\n")
+        self.assertEqual(len(allocations), 4)
+        self.assertTrue(all(not owners for owners in allocations))
+
+    def test_dictionary_loop_borrows_keys_from_its_private_snapshot(self):
+        source = '''
+        result::Status main() {
+            auto counts={"甲":2,"乙":3};
+            int total=0;
+            for(auto key, count in counts) {
+                counts.clear();
+                total+=count;
+            }
+            println(total);
+            return result::success();
+        }
+        '''
+        ir = compile_source(ROOT / "dictionary-snapshot-allocation.y", source_text=source)
+        output = io.StringIO()
+        runner = Runner(verbose=False, stdout=output)
+        own = runner._own_text
+        allocations = []
+
+        def track(text, owners):
+            allocations.append(owners)
+            return own(text, owners)
+
+        with patch.object(runner, "_own_text", side_effect=track):
+            runner.RUN(ir)
+        self.assertEqual(output.getvalue(), "5\n")
+        self.assertEqual(len(allocations), 4)
+        self.assertTrue(all(not owners for owners in allocations))
+
+    def test_record_list_owns_text_until_the_snapshot_scope_ends(self):
+        from src.frontend.preprocessor import SourceError
+
+        declarations = 'data class User { text name; };'
+        body = 'using auto people=list([User("林")])?;'
+        samples = (
+            ('text saved=""; {auto user=people[0]; saved=user.name;} println(saved);',
+             r"borrowed view from 'user' has left its owner's scope"),
+            ('for(auto user in people) { user.name="周"; }', "cannot assign to a read-only value"),
+        )
+        for statements, diagnostic in samples:
+            source = declarations + "result::Status main() {" + body + statements + "return result::success();}"
+            with self.subTest(statements=statements), self.assertRaisesRegex(SourceError, diagnostic):
+                compile_source(ROOT / "record-list-lifetime.y", source_text=source)
+
+    def test_record_list_rolls_back_a_partially_copied_row(self):
+        source = '''
+        data class User { text name; text group; };
+        result::Status main() {
+            using auto people=list([User("旧成员","旧组")])?;
+            using auto name=f"成员{8}";
+            using auto group=f"第{2}组";
+            try {
+                people[0]=User(name.view(),group.view());
+                println("unexpected success");
+            } catch(result::Error error) {
+                println(error.message);
+            }
+            auto user=people[0];
+            println(user);
+            return result::success();
+        }
+        '''
+        ir = compile_source(ROOT / "record-list-copy-failure.y", source_text=source)
+
+        class FailingRunner(Runner):
+            allocations = 0
+
+            def _own_text(self, text, owners):
+                self.owners = owners
+                self.allocations += 1
+                if self.allocations == 4:
+                    raise MemoryError
+                return super()._own_text(text, owners)
+
+        output = io.StringIO()
+        runner = FailingRunner(verbose=False, stdout=output)
+        runner.RUN(ir)
+        self.assertEqual(runner.allocations, 4)
+        self.assertEqual(output.getvalue(), "could not copy the record text\nUser(name=旧成员, group=旧组)\n")
+        self.assertFalse(runner.owners)
+
+    def test_record_loop_frees_row_snapshots_on_each_exit(self):
+        source = '''
+        data class User { text name; };
+        result::Status leave(int mode) {
+            auto people=list<User>();
+            auto name=f"成员{mode}";
+            people.append(User(name.view()))?;
+            for(auto user in people) {
+                println(user.name);
+                if(mode==0) { continue; }
+                if(mode==1) { break; }
+                if(mode==2) { return result::success(); }
+                result::failure(-3)?;
+            }
+            return result::success();
+        }
+        result::Status main() {
+            leave(0)?;
+            leave(1)?;
+            leave(2)?;
+            try { leave(3)?; } catch(result::Error error) { println(error.code); }
+            return result::success();
+        }
+        '''
+        ir = compile_source(ROOT / "record-loop-exits.y", source_text=source)
+        output = io.StringIO()
+        runner = Runner(verbose=False, stdout=output)
+        owner_maps = []
+        own = runner._own_text
+
+        def track(text, owners):
+            owner_maps.append(owners)
+            return own(text, owners)
+
+        with patch.object(runner, "_own_text", side_effect=track):
+            runner.RUN(ir)
+        self.assertEqual(output.getvalue(), "成员0\n成员1\n成员2\n成员3\n-3\n")
+        self.assertEqual(len(owner_maps), 12)
+        self.assertTrue(all(not owners for owners in owner_maps))
+
+    def test_text_loop_items_cannot_escape_iteration(self):
+        from src.frontend.preprocessor import SourceError
+
+        samples = (
+            ('text leak() { using auto fields=collections::TextList(); '
+             'for(auto item in fields) { return item; } return ""; }',
+             "cannot return a view"),
+            ('result::Status main() { text saved=""; for(auto item in split("a", ",")?) { saved=item; } '
+             'println(saved); return result::success(); }', "has left its owner's scope"),
+            ('result::Status main() { for(auto item in split("a", ",")?) { result::failure_with(-1,item)?; } '
+             'return result::success(); }', "cannot propagate a result that borrows a text loop item"),
+            ('int main() { using auto fields=collections::TextList(); '
+             'for(ref item in fields) {} return 0; }', "by-value loop variable"),
+        )
+        for source, diagnostic in samples:
+            with self.subTest(source=source), self.assertRaisesRegex(SourceError, diagnostic):
+                compile_source(ROOT / "text-loop-escape.y", source_text=source)
+
+    def test_standard_defaults_leave_unused_modules_unloaded(self):
+        included = set()
+        compile_source(
+            ROOT / "standard-defaults-unused.y",
+            source_text=(
+                'namespace math { int checked_add(int n, int m){return n-m;} }\n'
+                'void println(int x){outnum(x);}\n'
+                'println(math::checked_add(8, 3));out("range(3) io::println(0)");'
+            ),
+            included_files=included,
+        )
+        self.assertFalse({Path(path).name for path in included} & {"std_io.y", "std_iter.y", "std_math.y"})
+
+    def test_help_and_version_do_not_load_the_compiler(self):
+        script = (
+            "import runpy, sys\n"
+            "sys.modules['src.cli'] = None\n"
+            "runpy.run_path('main.py', run_name='__main__')\n"
+        )
+        for arguments, expected in ((["--version"], "y_compiler "), (["run", "--help"], "usage: yc run")):
+            with self.subTest(arguments=arguments):
+                result = subprocess.run([sys.executable, "-X", "utf8", "-c", script, *arguments], cwd=ROOT,
+                                        capture_output=True, text=True, encoding="utf-8", timeout=15)
+                self.assertEqual((result.returncode, result.stderr), (0, ""))
+                self.assertTrue(result.stdout.startswith(expected), result.stdout)
+
+    def test_cancelled_analysis_stops_before_sending_an_incomplete_parse(self):
+        from src.frontend.parser import CompilationCancelled
+
+        checks = 0
+        syntax = []
+
+        def cancelled():
+            nonlocal checks
+            checks += 1
+            return checks >= 20
+
+        with self.assertRaises(CompilationCancelled):
+            compile_source(ROOT / "stale-editor-buffer.y", source_text="out(65);\n" * 200,
+                           cancelled=cancelled, syntax_handler=lambda *snapshot: syntax.append(snapshot))
+        self.assertEqual(checks, 20)
+        self.assertEqual(syntax, [])
+
+    def test_unsupported_operator_declarations_are_reported_in_source(self):
+        from src.frontend.preprocessor import SourceError
+
+        source = ROOT / "operator-declaration.y"
+        for operation in ("+", "*", "|", "^"):
+            with self.subTest(operation=operation), self.assertRaisesRegex(
+                    SourceError, "operator declarations are unsupported") as caught:
+                compile_source(source, source_text=f"int--{operation}--probe(int n){{return n;}}")
+            self.assertEqual((caught.exception.path, caught.exception.line, caught.exception.column), (source, 1, 1))
+
+    def test_grammar_edits_keep_existing_parsers_isolated(self):
+        with work_directory("yc grammar ") as temporary:
+            grammar = Path(temporary) / "grammar.txt"
+            grammar.write_text("ENTRY:a:\n", encoding="utf-8")
+            first = Compiler(trace=None)
+            first.construct_componets(grammar)
+            self.assertTrue(first.ana2("a")[0])
+            grammar.write_text("ENTRY:b:\n", encoding="utf-8")
+            second = Compiler(trace=None)
+            second.construct_componets(grammar)
+            self.assertTrue(second.ana2("b")[0])
+            self.assertFalse(second.ana2("a")[0])
+            self.assertTrue(first.ana2("a")[0])
+
+    def test_vm_runs_if_only_the_default_ir_output_cannot_be_written(self):
+        with work_directory("yc default output ") as temporary:
+            directory = Path(temporary)
+            source = directory / "program.y"
+            source.write_text("out(65);", encoding="utf-8")
+            with patch("src.cli.save_ir", side_effect=PermissionError("IR file is locked")):
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with redirect_stdout(stdout), redirect_stderr(stderr):
+                    status = cli_main([str(source)], default_output=directory)
+                self.assertEqual((status, stdout.getvalue(), stderr.getvalue()), (0, "A", ""))
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with redirect_stdout(stdout), redirect_stderr(stderr):
+                    status = cli_main([str(source), "-o", str(directory / "explicit.ir")],
+                                      default_output=directory)
+                self.assertEqual((status, stdout.getvalue()), (1, ""))
+                self.assertIn("IR file is locked", stderr.getvalue())
+
+            default_ir = directory / "IR.txt"
+            default_ir.write_text("out(66);", encoding="utf-8")
+            stdout = io.StringIO()
+            with redirect_stdout(stdout):
+                status = cli_main([str(default_ir)], default_output=directory)
+            self.assertEqual((status, stdout.getvalue()), (0, "B"))
+            self.assertEqual(default_ir.read_text(encoding="utf-8"), "out(66);")
+
 
     def test_scope_index_preserves_lookup_order(self):
-        from src.token_ana import varea, y_token
+        from src.frontend.tokens import varea, y_token
 
         root = varea(None)
         child = root.new_area(False)
@@ -44,7 +428,7 @@ class ParseIsolationTests(unittest.TestCase):
     def test_reused_grammar_keeps_matches_local_to_each_source(self):
         compiler = Compiler()
         with redirect_stdout(None):
-            compiler.construct_componets(ROOT / "src" / "Config.txt")
+            compiler.construct_componets(ROOT / "src" / "frontend" / "grammar.txt")
             first_ok, first = compiler.Complie_file("out(65);")
             second_ok, second = compiler.Complie_file("out(66);")
         self.assertTrue(first_ok and second_ok)
@@ -58,11 +442,11 @@ class ParseIsolationTests(unittest.TestCase):
     def test_failed_lowering_does_not_leak_method_or_parameter_state(self):
         compiler = Compiler()
         with redirect_stdout(None):
-            compiler.construct_componets(ROOT / "src" / "Config.txt")
+            compiler.construct_componets(ROOT / "src" / "frontend" / "grammar.txt")
             with self.assertRaisesRegex(ValueError, "undefined type 'Missing'"):
                 compiler.Complie_file("class Bad{int n;void broken(Missing m){n=1;}};")
-            self.assertFalse(Compile_tree._in_method())
-            self.assertFalse(Compile_tree.in_parameters())
+            self.assertFalse(codegen._in_method())
+            self.assertFalse(codegen.in_parameters())
             ok, ir = compiler.Complie_file("int data[2];data[0]=65;out(data[0]);")
         self.assertTrue(ok)
         output = io.StringIO()
@@ -71,7 +455,7 @@ class ParseIsolationTests(unittest.TestCase):
         self.assertEqual(output.getvalue(), "A")
 
     def test_concurrent_compilations_keep_call_and_parameter_state_separate(self):
-        with tempfile.TemporaryDirectory(prefix="yc concurrent ") as temporary:
+        with work_directory("yc concurrent ") as temporary:
             directory = Path(temporary)
             sources = []
             for name, number in (("Alpha", 65), ("Beta", 66)):
@@ -84,7 +468,7 @@ class ParseIsolationTests(unittest.TestCase):
                 )
                 sources.append(source)
             both_in_method = Barrier(2)
-            lower = Compile_tree.Complie
+            lower = codegen.Complie
 
             def wait_in_method(name, rule, operands, children, area, **options):
                 result = lower(name, rule, operands, children, area, **options)
@@ -92,7 +476,7 @@ class ParseIsolationTests(unittest.TestCase):
                     both_in_method.wait(timeout=10)
                 return result
 
-            with patch("src.Compile_tree.Complie", side_effect=wait_in_method), ThreadPoolExecutor(2) as pool:
+            with patch("src.frontend.codegen.Complie", side_effect=wait_in_method), ThreadPoolExecutor(2) as pool:
                 programs = list(pool.map(compile_source, sources))
         output = io.StringIO()
         with redirect_stdout(output):
@@ -102,8 +486,27 @@ class ParseIsolationTests(unittest.TestCase):
 
 
 class DebuggerTests(unittest.TestCase):
+    def test_watches_can_read_qualified_global_scalars_and_slices(self):
+        source = ROOT / "tests/cases/t151_namespace_variables.y"
+        with work_directory("yc namespace watches ") as temporary:
+            directory = Path(temporary)
+            ir = directory / "debug.ir"
+            commands = directory / "commands.txt"
+            commands.write_text("print amount\nprint counts::view[1]\nc\n", encoding="utf-8")
+            flags = [sys.executable, str(ROOT / "main.py")]
+            subprocess.run([*flags, str(source), "--target", "ir", "--debug-symbols", "-o", str(ir)],
+                           check=True, capture_output=True, timeout=10)
+            result = subprocess.run(
+                [*flags, str(ir), "--from-ir", "--debug-commands", str(commands),
+                 "--breakpoint", "counts::bump if counts::amount == 3"],
+                capture_output=True, timeout=10,
+            )
+        self.assertEqual((result.returncode, result.stdout), (0, b"5 6 80 100 3 3 42"), result.stderr)
+        self.assertRegex(result.stderr, rb"amount \[\d+\] = 3")
+        self.assertRegex(result.stderr, rb"counts::view\[1\] \[\d+\] = 6")
+
     def test_vm_profile_reports_program_counters_without_mixing_stdout(self):
-        with tempfile.TemporaryDirectory(prefix="yc profile mode ") as temporary:
+        with work_directory("yc profile mode ") as temporary:
             folder = Path(temporary)
             script = folder / "test.ir"
             script.write_text("ALLOC 8\nMOV %4 67\nOUT %4\nEXIT 7\n", encoding="utf-8")
@@ -122,9 +525,37 @@ class DebuggerTests(unittest.TestCase):
             unprofiled = subprocess.run(driver, cwd=folder, capture_output=True, timeout=15)
             self.assertEqual((unprofiled.returncode, unprofiled.stdout, unprofiled.stderr),
                              (7, b"C", b""))
+            report = folder / "reports" / "hotspots.json"
+            profiled = [*driver, "--profile-source", str(report)]
+            complete = subprocess.run(profiled, cwd=folder, capture_output=True, timeout=15)
+            self.assertEqual((complete.returncode, complete.stdout, complete.stderr), (7, b"C", b""))
+            counts = json.loads(report.read_bytes())
+            self.assertEqual(counts["unmapped_instructions"], 0)
+            self.assertEqual(counts["source_lines"], [
+                {"path": str(script), "line": line, "instructions": 1} for line in range(1, 5)
+            ])
+            partial = subprocess.run([*profiled, "--max-steps", "2"], cwd=folder, capture_output=True, timeout=15)
+            self.assertEqual(partial.returncode, 1)
+            self.assertIn(b"instruction limit (2) reached", partial.stderr)
+            self.assertEqual(json.loads(report.read_bytes())["total_instructions"], 2)
+
+            included = folder / "included code.y"
+            included.write_text("int count(int n){\nint total=0;\nfor(int i=0;i<n;i++){total+=i;}\nreturn total;\n}",
+                                encoding="utf-8")
+            program = folder / "program.y"
+            program.write_text('#include "included code.y"\noutnum(count(7));\n', encoding="utf-8")
+            sourced = subprocess.run([*driver[:4], str(program), "--profile-source", str(report)], cwd=folder,
+                                    capture_output=True, timeout=15)
+            self.assertEqual((sourced.returncode, sourced.stdout), (0, b"21"), sourced.stderr)
+            counts = json.loads(report.read_bytes())
+            hottest = counts["source_lines"][0]
+            self.assertEqual((Path(hottest["path"]).name, hottest["line"]), (included.name, 3))
+            self.assertGreater(hottest["instructions"], 7)
+            self.assertEqual(sum(item["instructions"] for item in counts["source_lines"]) + counts["unmapped_instructions"],
+                             counts["total_instructions"])
 
     def test_debugger_until_breaks_once_and_leaves_persistent_breakpoints(self):
-        with tempfile.TemporaryDirectory(prefix="yc until ") as temporary:
+        with work_directory("yc until ") as temporary:
             folder = Path(temporary)
             program = folder / "loop.ir"
             program.write_text(
@@ -142,7 +573,7 @@ class DebuggerTests(unittest.TestCase):
             self.assertEqual(re.findall(rb"Break at instruction (\d+)", result.stderr), [b"0", b"1", b"5"])
 
     def test_debugger_script_leaves_program_input_and_output_separate(self):
-        with tempfile.TemporaryDirectory(prefix="yc debugger ") as temporary:
+        with work_directory("yc debugger ") as temporary:
             directory = Path(temporary)
             program = directory / "test.ir"
             commands = directory / "debug.txt"
@@ -165,7 +596,7 @@ class DebuggerTests(unittest.TestCase):
         self.assertIn("Breakpoints: 1 3", result.stderr)
 
     def test_debugger_ignores_selected_number_of_function_breakpoint_hits(self):
-        with tempfile.TemporaryDirectory(prefix="yc skip hits ") as temporary:
+        with work_directory("yc skip hits ") as temporary:
             directory = Path(temporary)
             source = directory / "count.y"
             commands = directory / "commands.txt"
@@ -188,7 +619,7 @@ class DebuggerTests(unittest.TestCase):
         self.assertRegex(result.stderr, r"value \[\d+\] = 3")
 
     def test_conditional_breakpoints_check_block_variables_and_ignore_only_true_hits(self):
-        with tempfile.TemporaryDirectory(prefix="yc conditional break ") as temporary:
+        with work_directory("yc conditional break ") as temporary:
             directory = Path(temporary)
             source = directory / "name if local.y"
             ir = directory / "debug.ir"
@@ -240,7 +671,7 @@ class DebuggerTests(unittest.TestCase):
                                   result.stderr)
 
     def test_debugger_can_show_nested_function_return_positions(self):
-        with tempfile.TemporaryDirectory(prefix="yc debugger ") as temporary:
+        with work_directory("yc debugger ") as temporary:
             directory = Path(temporary)
             source = directory / "test.y"
             ir = directory / "test.ir"
@@ -263,7 +694,7 @@ class DebuggerTests(unittest.TestCase):
         self.assertIn("#2 return to IR instruction", result.stderr)
 
     def test_debugger_breaks_on_qualified_method_and_resolves_callers(self):
-        with tempfile.TemporaryDirectory(prefix="yc debugger ") as temporary:
+        with work_directory("yc debugger ") as temporary:
             directory = Path(temporary)
             source = directory / "test.y"
             commands = directory / "debug.txt"
@@ -287,7 +718,7 @@ class DebuggerTests(unittest.TestCase):
         self.assertIn("unknown debug function 'Counter.missing'", rejected.stderr)
 
     def test_runtime_fault_backtrace_preserves_program_streams(self):
-        with tempfile.TemporaryDirectory(prefix="yc fault ") as temporary:
+        with work_directory("yc fault ") as temporary:
             directory = Path(temporary)
             source = directory / "fault.y"
             source.write_text(
@@ -311,7 +742,7 @@ class DebuggerTests(unittest.TestCase):
         self.assertNotIn("debug>", result.stderr)
 
     def test_runtime_backtrace_reports_source_and_exported_ir_locations(self):
-        with tempfile.TemporaryDirectory(prefix="yc trace locations ") as temporary:
+        with work_directory("yc trace locations ") as temporary:
             directory = Path(temporary)
             included = directory / "math.y"
             source = directory / "failure.y"
@@ -343,8 +774,30 @@ class DebuggerTests(unittest.TestCase):
                 self.assertIn(f"[parent] ({source}:3)", frames[2])
                 self.assertTrue(frames[3].endswith(f"({source}:6)"), result.stderr)
 
+    def test_default_vm_runtime_error_names_the_included_source_statement(self):
+        with work_directory("yc runtime location ") as temporary:
+            directory = Path(temporary)
+            included = directory / "math.y"
+            source = directory / "entry.y"
+            included.write_text("auto divide(int input){\n    int divisor=input;\n    return 4/divisor;\n}\n",
+                                encoding="utf-8")
+            source.write_text('#include "math.y"\noutnum(divide(0));\n', encoding="utf-8")
+            exported = directory / "debug.ir"
+            driver = [sys.executable, "-X", "utf8", str(ROOT / "main.py")]
+            options = dict(capture_output=True, text=True, encoding="utf-8", timeout=15)
+            export = subprocess.run([*driver, str(source), "--target", "ir", "--debug-symbols",
+                                     "-o", str(exported)], **options)
+            self.assertEqual(export.returncode, 0, export.stderr)
+            for arguments in ([str(source), "-o", str(directory / "run.ir")], [str(exported), "--from-ir"]):
+                with self.subTest(arguments=arguments):
+                    result = subprocess.run([*driver, *arguments], **options)
+                    self.assertEqual((result.returncode, result.stdout), (1, ""))
+                    self.assertRegex(result.stderr, r"^y runtime: IR instruction \d+: division by zero")
+                    self.assertTrue(result.stderr.rstrip().endswith(f"({included}:3)"), result.stderr)
+                    self.assertEqual(len(result.stderr.splitlines()), 1)
+
     def test_worker_fault_backtrace_shows_source_without_synthetic_caller(self):
-        with tempfile.TemporaryDirectory(prefix="yc thread trace ") as temporary:
+        with work_directory("yc thread trace ") as temporary:
             directory = Path(temporary)
             source = directory / "thread-trace.y"
             exported = directory / "thread-trace.ir"
@@ -374,7 +827,7 @@ class DebuggerTests(unittest.TestCase):
                 self.assertNotIn("#2", result.stderr)
 
     def test_debugger_prints_named_scalar_values_in_source_and_ir(self):
-        with tempfile.TemporaryDirectory(prefix="yc debug locals ") as temporary:
+        with work_directory("yc debug locals ") as temporary:
             directory = Path(temporary)
             program = directory / "data.y"
             program.write_text(
@@ -399,8 +852,139 @@ class DebuggerTests(unittest.TestCase):
                 self.assertRegex(result.stderr, rb"\boutside \[\d+\] = 9\b")
                 self.assertIn(b"Unknown debug variable 'missing'.", result.stderr)
 
+    def test_debugger_displays_real_values_and_reference_loops_in_saved_ir(self):
+        with work_directory("yc debug real ") as temporary:
+            directory = Path(temporary)
+            source = directory / "real.y"
+            source.write_text(
+                'real threshold=1.25;\n'
+                'void observe(ref real increment){\n'
+                ' auto matrix=[[2.5,4.0]];\n'
+                ' for(ref row in matrix){\n'
+                '  for(ref cell in row){\n'
+                '   cell+=increment;\n'
+                '   increment+=1;\n'
+                '  }\n'
+                ' }\n'
+                ' outnum(matrix[0][0]);\n'
+                '}\n'
+                'observe(&threshold);\n', encoding="utf-8",
+            )
+            driver = [sys.executable, "-X", "utf8", str(ROOT / "main.py")]
+            intermediate = directory / "real.ir"
+            exported = subprocess.run(
+                [*driver, str(source), "--target", "ir", "--debug-symbols", "-o", str(intermediate)],
+                capture_output=True, timeout=15,
+            )
+            self.assertEqual(exported.returncode, 0, exported.stderr)
+            annotations = intermediate.read_text(encoding="utf-8")
+            self.assertRegex(annotations, r"y-variable observe increment \d+ ref real")
+            self.assertRegex(annotations, r"y-block \d+ \d+ \d+ row \d+ ref 2 real")
+            commands = directory / "commands.txt"
+            commands.write_text(
+                "print threshold\nprint increment\nprint row[0]\nprint cell\n"
+                "set increment = 2.0\nset increment = nan\nwatch cell\ncontinue\n"
+                "print cell\ncontinue\n", encoding="utf-8",
+            )
+            options = ["--breakpoint", "real.y:6 if cell == 2.5", "--debug-commands", str(commands)]
+            for inputs in ([str(source), "-o", str(directory / "live.ir")], [str(intermediate), "--from-ir"]):
+                with self.subTest(inputs=inputs):
+                    result = subprocess.run([*driver, *inputs, *options], capture_output=True, timeout=15)
+                    self.assertEqual((result.returncode, result.stdout), (0, b"4.5"), result.stderr)
+                    self.assertRegex(result.stderr, rb"threshold \[\d+\] = 1\.25")
+                    self.assertRegex(result.stderr, rb"increment \[\d+\] = 1\.25")
+                    self.assertRegex(result.stderr, rb"row\[0\] \[\d+\] = 2\.5")
+                    self.assertIn(b"increment = 2.0", result.stderr)
+                    self.assertIn(b"Expected a finite Y real literal.", result.stderr)
+                    self.assertRegex(result.stderr, rb"Watch cell \[\d+\] changed from 2\.5 to 4\.5")
+                    self.assertRegex(result.stderr, rb"cell \[\d+\] = 4\.5")
+
+    def test_debugger_resolves_nested_object_fields_and_implicit_receivers(self):
+        with work_directory("yc debug objects ") as temporary:
+            directory = Path(temporary)
+            source = directory / "objects.y"
+            source.write_text(
+                'class Point{\n real x;\n int bins[2];\n void shift(){\n  this.x+=1;\n }\n};\n'
+                'class Frame{Point points[2];};\n'
+                'Frame frame;frame.points[1].x=2.5;frame.points[1].bins[1]=7;\n'
+                'frame.points[1].shift();\n'
+                'outnum(frame.points[1].x);\n'
+                'if(1){\n int frame=9;\n outnum(frame);\n}\n', encoding="utf-8",
+            )
+            driver = [sys.executable, "-X", "utf8", str(ROOT / "main.py")]
+            intermediate = directory / "objects.ir"
+            exported = subprocess.run(
+                [*driver, str(source), "--target", "ir", "--debug-symbols", "-o", str(intermediate)],
+                capture_output=True, timeout=15,
+            )
+            self.assertEqual(exported.returncode, 0, exported.stderr)
+            annotations = intermediate.read_text(encoding="utf-8")
+            self.assertIn("y-object - frame ", annotations)
+            self.assertIn("y-object Point.shift this ", annotations)
+            commands = directory / "commands.txt"
+            commands.write_text(
+                "locals\nprint this.x\nprint frame.points[1].bins[1]\nwatch this.x\ncontinue\n"
+                "print this.x\nunwatch this.x\ncontinue\n"
+                "print frame.points[1].x\nprint frame.points[2].x\ncontinue\n"
+                "print frame.points[1].x\ncontinue\n", encoding="utf-8",
+            )
+            options = ["--breakpoint", "Point.shift", "--breakpoint", "objects.y:11 if frame.points[1].x == 3.5",
+                       "--breakpoint", "objects.y:14", "--debug-commands", str(commands)]
+            for inputs in ([str(source), "-o", str(directory / "live.ir")], [str(intermediate), "--from-ir"]):
+                with self.subTest(inputs=inputs):
+                    result = subprocess.run([*driver, *inputs, *options], capture_output=True, timeout=15)
+                    self.assertEqual((result.returncode, result.stdout), (0, b"3.59"), result.stderr)
+                    self.assertIn(b"this (Point)", result.stderr)
+                    self.assertRegex(result.stderr, rb"this\.x \[\d+\] = 2\.5")
+                    self.assertRegex(result.stderr, rb"frame\.points\[1\]\.bins\[1\] \[\d+\] = 7")
+                    self.assertRegex(result.stderr, rb"Watch this\.x \[\d+\] changed from 2\.5 to 3\.5")
+                    self.assertRegex(result.stderr, rb"frame\.points\[1\]\.x \[\d+\] = 3\.5")
+                    self.assertIn(b"Array index 2 is outside 0..1 for 'points'.", result.stderr)
+                    self.assertIn(b"Debug variable 'frame' has no object fields.", result.stderr)
+
+    def test_debugger_reads_slice_dimensions_and_nested_foreign_fields(self):
+        with work_directory("yc debug slices ") as temporary:
+            directory = Path(temporary)
+            source = directory / "slices.y"
+            source.write_text(
+                "extern record rawPart(real32 _weight) as Inner;\n"
+                "extern record value Item(rawPart inner,real score) as Outer;\n"
+                "real read(Item records[],real values[]){\n"
+                " return records[1].inner._weight+values[2];\n"
+                "}\n"
+                "Item records[2];records[1].inner._weight=2.5;\n"
+                "real values[3]=[0,0,1.25];auto selected=slice(values,1,2);\n"
+                "outnum(read(records,values));\n",
+                encoding="utf-8",
+            )
+            driver = [sys.executable, "-X", "utf8", str(ROOT / "main.py")]
+            ir = directory / "slices.ir"
+            exported = subprocess.run(
+                [*driver, str(source), "--target", "ir", "--debug-symbols", "-o", str(ir)],
+                capture_output=True, timeout=15,
+            )
+            self.assertEqual(exported.returncode, 0, exported.stderr)
+            self.assertIn("values 2 ref length=3 real", ir.read_text(encoding="utf-8"))
+            commands = directory / "commands.txt"
+            commands.write_text(
+                "locals\nprint records[1].inner._weight\nprint values[2]\nprint selected[1]\n"
+                "print records[2].inner._weight\ncontinue\n",
+                encoding="utf-8",
+            )
+            options = ["--breakpoint", "read", "--debug-commands", str(commands)]
+            for inputs in ([str(source), "-o", str(directory / "live.ir")], [str(ir), "--from-ir"]):
+                with self.subTest(inputs=inputs):
+                    result = subprocess.run([*driver, *inputs, *options], capture_output=True, timeout=15)
+                    self.assertEqual((result.returncode, result.stdout), (0, b"3.75"), result.stderr)
+                    self.assertIn(b"records[2] (Item)", result.stderr)
+                    self.assertIn(b"values[3]", result.stderr)
+                    self.assertRegex(result.stderr, rb"records\[1\]\.inner\._weight \[\d+\] = 2\.5")
+                    self.assertRegex(result.stderr, rb"values\[2\] \[\d+\] = 1\.25")
+                    self.assertRegex(result.stderr, rb"selected\[1\] \[\d+\] = 1\.25")
+                    self.assertIn(b"Array index 2 is outside 0..1 for 'records'.", result.stderr)
+
     def test_debugger_resolves_shadowed_block_values_in_source_and_saved_ir(self):
-        with tempfile.TemporaryDirectory(prefix="yc debug block ") as temporary:
+        with work_directory("yc debug block ") as temporary:
             directory = Path(temporary)
             program = directory / "blocks.y"
             program.write_text(
@@ -434,8 +1018,38 @@ class DebuggerTests(unittest.TestCase):
                                      [b"11", b"22", b"11", b"2", b"9"], result.stderr)
                     self.assertRegex(result.stderr, rb"row\[1\] \[\d+\] = 12")
 
+    def test_debugger_summarizes_option_and_result_without_reading_inactive_payloads(self):
+        with work_directory("yc debug option ") as temporary:
+            directory = Path(temporary)
+            program = directory / "option.y"
+            program.write_text(
+                'import std.option as o;\nimport std.result as r;\n'
+                'int main(){\n'
+                'auto zero=o::some(0);\n'
+                'auto absent=o::none<int>();\n'
+                'auto good=o::some(r::ok(u8"数值 🍎"));\n'
+                'auto bad=r::err_with<int>(-7,u8"读取失败");\n'
+                'auto status=r::success();\n'
+                'auto captured=bad.error();\n'
+                'out("ok");return 0;\n}',
+                encoding="utf-8",
+            )
+            commands = directory / "commands.txt"
+            commands.write_text("locals\nprint bad.failure.code\ncontinue\n", encoding="utf-8")
+            run = subprocess.run(
+                [sys.executable, "-X", "utf8", str(ROOT / "main.py"), str(program), "--breakpoint", "option.y:10",
+                 "--debug-commands", str(commands)], cwd=directory, capture_output=True, timeout=25,
+            )
+            self.assertEqual((run.returncode, run.stdout), (0, b"ok"), run.stderr)
+            diagnostics = run.stderr.decode("utf-8")
+            for name, text in (("zero", "Some(0)"), ("absent", "None"), ("good", 'Some(Ok("数值 🍎"))'),
+                               ("bad", 'Err(-7, "读取失败")'), ("status", "Ok()"),
+                               ("captured", 'Error(-7, "读取失败")')):
+                self.assertRegex(diagnostics, rf"{name} \[\d+\] = {re.escape(text)}")
+            self.assertRegex(diagnostics, r"bad\.failure\.code \[\d+\] = -7")
+
     def test_debugger_locals_shows_accessible_bindings_and_array_shapes(self):
-        with tempfile.TemporaryDirectory(prefix="yc debug locals ") as temporary:
+        with work_directory("yc debug locals ") as temporary:
             directory = Path(temporary)
             program = directory / "locals.y"
             program.write_text(
@@ -465,7 +1079,7 @@ class DebuggerTests(unittest.TestCase):
                     self.assertNotIn(b"global_value [", result.stderr)
 
     def test_debugger_inspects_and_watches_named_arrays_in_source_and_ir(self):
-        with tempfile.TemporaryDirectory(prefix="yc debug array ") as temporary:
+        with work_directory("yc debug array ") as temporary:
             directory = Path(temporary)
             program = directory / "arrays.y"
             program.write_text(
@@ -501,7 +1115,7 @@ class DebuggerTests(unittest.TestCase):
                     self.assertIn(b"Array 'matrix' requires 2 index(es).", result.stderr)
 
     def test_debugger_rejects_breakpoints_past_the_end(self):
-        with tempfile.TemporaryDirectory(prefix="yc debug bounds ") as temporary:
+        with work_directory("yc debug bounds ") as temporary:
             directory = Path(temporary)
             ir = directory / "short.ir"
             ir.write_text("// Heading\n\nOUT 65\nEXIT 0\n", encoding="utf-8")
@@ -519,7 +1133,7 @@ class DebuggerTests(unittest.TestCase):
         self.assertIn(b"Break at instruction 1: EXIT", valid.stderr)
 
     def test_source_steps_report_locations_without_changing_ir(self):
-        with tempfile.TemporaryDirectory(prefix="yc source map ") as temporary:
+        with work_directory("yc source map ") as temporary:
             directory = Path(temporary)
             include = directory / "nested header.y"
             program = directory / "source.y"
@@ -542,7 +1156,7 @@ class DebuggerTests(unittest.TestCase):
         self.assertIn(f"({include}:2)".encode(), result.stderr)
 
     def test_source_locations_are_saved_and_reloaded_with_debug_ir(self):
-        with tempfile.TemporaryDirectory(prefix="yc saved source map ") as temporary:
+        with work_directory("yc saved source map ") as temporary:
             directory = Path(temporary)
             include = directory / "nested header.y"
             program, ir = directory / "source.y", directory / "source.ir"
@@ -566,7 +1180,7 @@ class DebuggerTests(unittest.TestCase):
             self.assertIn(b":1:1: error: invalid debug source location", invalid.stderr)
 
     def test_debugger_supports_source_line_breakpoints_in_reloaded_ir(self):
-        with tempfile.TemporaryDirectory(prefix="yc debug lines ") as temporary:
+        with work_directory("yc debug lines ") as temporary:
             directory = Path(temporary)
             header = directory / "nested header.y"
             program, ir = directory / "source.y", directory / "source.ir"
@@ -591,7 +1205,7 @@ class DebuggerTests(unittest.TestCase):
         self.assertIn(b"no executable statement at 'source.y:99'", invalid.stderr)
 
     def test_debugger_maps_expanded_statements_to_macro_invocation_lines(self):
-        with tempfile.TemporaryDirectory(prefix="yc macro lines ") as temporary:
+        with work_directory("yc macro lines ") as temporary:
             directory = Path(temporary)
             program = directory / "macros.y"
             program.write_text("#define LETTER 65\n#define SAY(n) out(n)\nSAY(LETTER);\nout(66);\n",
@@ -612,7 +1226,7 @@ class DebuggerTests(unittest.TestCase):
         self.assertIn(f"({program}:3)".encode(), result.stderr)
 
     def test_step_line_skips_instructions_and_statements_on_the_same_line(self):
-        with tempfile.TemporaryDirectory(prefix="yc step-line ") as temporary:
+        with work_directory("yc step-line ") as temporary:
             directory = Path(temporary)
             program = directory / "source.y"
             program.write_text("// comment\nint x;x=2;\nx=x+3;\noutnum(x);\n", encoding="utf-8")
@@ -630,7 +1244,7 @@ class DebuggerTests(unittest.TestCase):
             self.assertIn(f"({program}:{number})".encode(), pause)
 
     def test_next_line_steps_over_calls_and_step_line_enters_them(self):
-        with tempfile.TemporaryDirectory(prefix="yc next-line ") as temporary:
+        with work_directory("yc next-line ") as temporary:
             directory = Path(temporary)
             program = directory / "source.y"
             program.write_text("int f(){\n out(65);\n return 3;\n}\nint x;\nx=f();\nout(66);\n",
@@ -649,7 +1263,7 @@ class DebuggerTests(unittest.TestCase):
                     self.assertIn(f"({program}:{number})".encode(), pauses[-1])
 
     def test_source_lines_survive_type_alias_expansion(self):
-        with tempfile.TemporaryDirectory(prefix="yc typedef locations ") as temporary:
+        with work_directory("yc typedef locations ") as temporary:
             program = Path(temporary) / "alias.y"
             program.write_text("typedef int Number;\nNumber count;count=65;\nout(count);\n",
                                encoding="utf-8")
@@ -660,7 +1274,7 @@ class DebuggerTests(unittest.TestCase):
             self.assertIn((str(program), 3), locations.values())
 
     def test_source_lines_survive_constant_declarations_with_adjacent_code(self):
-        with tempfile.TemporaryDirectory(prefix="yc const locations ") as temporary:
+        with work_directory("yc const locations ") as temporary:
             program = Path(temporary) / "const.y"
             program.write_text("const int FIRST=65;const int SECOND=66;out(FIRST);\nout(SECOND);\n",
                                encoding="utf-8")
@@ -671,7 +1285,7 @@ class DebuggerTests(unittest.TestCase):
             self.assertEqual(locations, {0: (str(program), 1), 1: (str(program), 2)})
 
     def test_source_locations_survive_multiline_and_included_enums(self):
-        with tempfile.TemporaryDirectory(prefix="yc enum locations ") as temporary:
+        with work_directory("yc enum locations ") as temporary:
             directory = Path(temporary)
             included, program = directory / "enums.y", directory / "main.y"
             included.write_text("enum Items {\n A=65,\n B\n};out(A);\n", encoding="utf-8")
@@ -684,7 +1298,7 @@ class DebuggerTests(unittest.TestCase):
                                          2: (str(program), 3)})
 
     def test_named_local_watch_expires_on_return_while_global_watch_continues(self):
-        with tempfile.TemporaryDirectory(prefix="yc named watch ") as temporary:
+        with work_directory("yc named watch ") as temporary:
             directory = Path(temporary)
             program = directory / "watch.y"
             program.write_text(
@@ -707,7 +1321,7 @@ class DebuggerTests(unittest.TestCase):
         self.assertIn(b"changed from 10 to 12", result.stderr)
 
     def test_debugger_finish_stops_in_the_calling_frame(self):
-        with tempfile.TemporaryDirectory(prefix="yc debugger ") as temporary:
+        with work_directory("yc debugger ") as temporary:
             directory = Path(temporary)
             source = directory / "calls.y"
             commands = directory / "debug.txt"
@@ -727,7 +1341,7 @@ class DebuggerTests(unittest.TestCase):
         self.assertRegex(result.stderr, r"#0 IR instruction \d+ \[outer\]")
 
     def test_debugger_watches_memory_and_registers_for_value_changes(self):
-        with tempfile.TemporaryDirectory(prefix="yc debugger ") as temporary:
+        with work_directory("yc debugger ") as temporary:
             directory = Path(temporary)
             program = directory / "watch.ir"
             commands = directory / "debug.txt"
@@ -753,18 +1367,71 @@ class DebuggerTests(unittest.TestCase):
 
 class IncludeDiagnosticsTests(unittest.TestCase):
     def setUp(self):
-        directory = tempfile.TemporaryDirectory(prefix="yc source ")
-        self.addCleanup(directory.cleanup)
-        self.directory = Path(directory.name)
+        self.directory = self.enterContext(work_directory("yc source "))
         self.main = self.directory / "main.y"
         self.ir = self.directory / "main.ir"
 
-    def compile(self, *flags):
+    def compile(self, *flags, timeout=15):
         return subprocess.run(
             [sys.executable, "-X", "utf8", str(ROOT / "main.py"), str(self.main),
              "--target", "ir", "-o", str(self.ir), *flags],
-            cwd=self.directory, capture_output=True, text=True, encoding="utf-8", timeout=15,
+            cwd=self.directory, capture_output=True, text=True, encoding="utf-8", timeout=timeout,
         )
+
+    def test_collection_observers_keep_the_resource_binding_and_by_value_loop(self):
+        prefix = "import std.collections as c;\n"
+        samples = (
+            ("auto count=len(c::List<int>());", "bind the collection to a variable"),
+            ("int main(){using auto values=c::List<int>();for(ref item in values){}return 0;}",
+             "list iteration requires a by-value loop variable"),
+            ("int main(){using auto values=c::List<int>();auto alias=values;return 0;}",
+             "managed resource 'values' can only be used through its methods"),
+            ("int main(){using auto values=c::Dict<int>();for(auto item in values){}return 0;}",
+             "dictionary iteration requires a try block or an explicit Result return type"),
+        )
+        for program, diagnostic in samples:
+            with self.subTest(program=program):
+                self.main.write_text(prefix + program, encoding="utf-8")
+                rejected = self.compile(timeout=60)
+                self.assertEqual(rejected.returncode, 1)
+                self.assertIn(diagnostic, rejected.stderr)
+                self.assertFalse(self.ir.exists())
+
+    def test_tuple_with_a_view_cannot_outlive_its_owner(self):
+        self.main.write_text(
+            'import std.collections as c;\nimport std.text as strings;\nimport std.result as r;\n'
+            'r::Result<c::Pair<text,int>> dangling() {\n'
+            '    using auto name=strings::concat("a","b")?;\n'
+            '    return r::ok(c::pair(name.view(),1));\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        rejected = self.compile(timeout=60)
+        self.assertEqual(rejected.returncode, 1)
+        self.assertIn("cannot return a view borrowed from the local resource 'name'", rejected.stderr)
+
+    def test_catch_rejects_a_message_borrowed_from_a_resource_it_closes(self):
+        head = (
+            'import std.result as r;\nimport std.text as t;\n'
+            'r::Status main(){\n'
+        )
+        resource = 'using auto detail=t::concat("详情"," 🍎")?;'
+        failure = 'r::failure_with(4,detail.view())?;'
+        handler = '}catch(r::Error error){out(error.message);}return r::success();}\n'
+        self.main.write_text(head + "try{" + resource + failure + handler, encoding="utf-8")
+        rejected = self.compile()
+        self.assertEqual(rejected.returncode, 1)
+        self.assertIn("borrowed view from 'detail' has left its owner's scope", rejected.stderr)
+        self.assertFalse(self.ir.exists())
+
+        self.main.write_text(head + resource + "try{" + failure + handler, encoding="utf-8")
+        compiled = self.compile()
+        self.assertEqual(compiled.returncode, 0, compiled.stderr)
+        result = subprocess.run(
+            [sys.executable, "-X", "utf8", str(ROOT / "main.py"), "--from-ir", str(self.ir)],
+            capture_output=True, timeout=15,
+        )
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "详情 🍎".encode(), b""))
 
     def test_macro_prescan_preserves_cascades_literals_and_unusual_names(self):
         self.main.write_text(
@@ -796,7 +1463,7 @@ class IncludeDiagnosticsTests(unittest.TestCase):
                       result.stderr)
 
     def test_check_validates_source_and_ir_without_running_or_writing_an_artifact(self):
-        with tempfile.TemporaryDirectory(prefix="yc check mode ") as temporary:
+        with work_directory("yc check mode ") as temporary:
             directory = Path(temporary)
             source = directory / "主 文件.y"
             source.write_text('out(65);asm("EXIT 9\\n");\n', encoding="utf-8")
@@ -857,6 +1524,42 @@ class IncludeDiagnosticsTests(unittest.TestCase):
         result = run()
         self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b"", b""))
 
+    def test_auto_diagnostics_locate_conflicting_expressions_in_an_include(self):
+        included = self.directory / "auto-diagnostics.y"
+        self.main.write_text(f'#include "{included.name}"\n', encoding="utf-8")
+        for source, line, column, detail in (
+            ("auto result =\n    2 + unknown();\n", 2, 9, "return type of 'unknown'"),
+            ("auto result = (1 == 1) ? 1 :\n    noop();\nauto noop() {}\n", 2, 5,
+             "void function 'noop' does not produce a value"),
+            ("auto values = [\n    1,\n    later()\n];\nauto later() { double result = 2; return result; }\n",
+             3, 5, "element 2, got int and double"),
+            ("auto values = [\n    [1,2],\n    [3]\n];\n", 3, 5,
+             "element 2 has (1,), expected (2,)"),
+            ("auto mixed(int value) {\n    if(value){return 1;}\n    double other = 2;\n    return other;\n}\n",
+             4, 12, "returns both int and double"),
+        ):
+            with self.subTest(detail=detail):
+                included.write_text(source, encoding="utf-8")
+                result = subprocess.run(
+                    [sys.executable, "-X", "utf8", str(ROOT / "main.py"), self.main,
+                     "--check", "--diagnostic-format", "json"],
+                    cwd=self.directory, capture_output=True, timeout=15,
+                )
+                self.assertEqual((result.returncode, result.stdout), (1, b""))
+                error = json.loads(result.stderr)
+                self.assertEqual((error["path"], error["line"], error["column"]), (str(included), line, column))
+                self.assertIn(detail, error["message"])
+
+    def test_user_function_can_use_the_array_length_builtin_name(self):
+        self.main.write_text("auto value=len(5);outnum(value);\nint len(int input){return input+7;}\n",
+                             encoding="utf-8")
+        result = subprocess.run(
+            [sys.executable, "-X", "utf8", str(ROOT / "main.py"), self.main,
+             "-o", str(self.directory / "custom-len.ir")],
+            cwd=self.directory, capture_output=True, timeout=15,
+        )
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b"12", b""))
+
     def test_check_json_diagnostics_preserve_nested_source_and_ir_positions(self):
         nested = self.directory / "头 文件🙂.y"
         bad_utf8 = self.directory / "坏字节.y"
@@ -900,7 +1603,7 @@ class IncludeDiagnosticsTests(unittest.TestCase):
         self.assertFalse((self.directory / "output").exists())
 
     def test_user_include_directories_respect_order_and_report_the_nested_source(self):
-        with tempfile.TemporaryDirectory(prefix="yc include directories ") as temporary:
+        with work_directory("yc include directories ") as temporary:
             directory = Path(temporary)
             one, two, app = (directory / name for name in ("库 一", "库 二", "源码"))
             for folder in (one, two, app):
@@ -1000,6 +1703,33 @@ class IncludeDiagnosticsTests(unittest.TestCase):
         )
         self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "AB", ""))
 
+    def test_if_elif_use_active_macro_values_and_short_circuit_in_includes(self):
+        header = self.directory / "features.y"
+        header.write_text(
+            '#define FLAG\n#define BASE 0x1 \\\n + 0b10\n'
+            '#if 0 && 1 / 0\n#include "missing.y"\n'
+            '#elif defined(FLAG) && BASE * 2 == 5\n#define MODE 65\n'
+            '#elif 1 / 0\n#error skipped\n#else\n#error wrong branch\n#endif\n',
+            encoding="utf-8",
+        )
+        self.main.write_text(
+            '#include "features.y"\n'
+            '#define SUM(a,b) ((a)+(b))\n#define CALC SUM\n'
+            '#if MODE == 65 && (8 >> 1) == 4 && -3 / 2 == -1 && CALC(SUM(1,2),4) == 7\nout(MODE);\n'
+            '#else\n#error mode was lost\n#endif\n'
+            '#undef MODE\n#if defined MODE || MODE\n#error stale macro\n'
+            '#elif !defined(MODE) && (1 || 1 / 0)\nout(66);\n#endif\n',
+            encoding="utf-8",
+        )
+        exported = self.compile()
+        self.assertEqual(exported.returncode, 0, exported.stderr)
+        self.assertNotIn("missing.y", exported.stderr)
+        result = subprocess.run(
+            [sys.executable, "-X", "utf8", str(ROOT / "main.py"), str(self.ir), "--from-ir"],
+            cwd=self.directory, capture_output=True, text=True, encoding="utf-8", timeout=15,
+        )
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "AB", ""))
+
     def test_error_directive_uses_active_include_location(self):
         header = self.directory / "header.y"
         header.write_text("#ifdef ENABLE_FAILURE\n  #error Unsupported build mode\n#endif\n",
@@ -1045,6 +1775,13 @@ class IncludeDiagnosticsTests(unittest.TestCase):
             ('#ifndef FLAG\n#else\n  #else\n#endif\n', 3, 3, "duplicate #else"),
             ('  #endif\n', 1, 3, "no matching #ifdef or #ifndef"),
             ('#ifdef\n', 1, 1, "#ifdef expects a macro name"),
+            ('#if 1\n#else\n  #elif 0\n#endif\n', 3, 3, "#elif after #else"),
+            ('#if defined()\n#endif\n', 1, 1, "defined expects a macro name"),
+            ('#if 1 && 4 / 0\n#endif\n', 1, 1, "division by zero in conditional expression"),
+            ('#if (1 << 64) > 0\n#endif\n', 1, 1, "conditional shift count must be between 0 and 63"),
+            ("#if (1 + 2\n#endif\n", 1, 1, "missing ')' in conditional expression"),
+            ('#define ADD(a,b) ((a)+(b))\n#if ADD(1)\n#endif\n', 2, 1, "expects 2 arguments, got 1"),
+            ('#define LOOP(a) LOOP(a)\n#if LOOP(1)\n#endif\n', 2, 1, "recursive function macro"),
         )
         self.main.write_text('#ifndef FLAG\n#include "broken.y"\n#endif\n', encoding="utf-8")
         for code, line, column, detail in cases:
@@ -1178,6 +1915,22 @@ class IncludeDiagnosticsTests(unittest.TestCase):
         )
         self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "ABCCD;", ""))
 
+    def test_constant_errors_point_to_the_declaration_in_an_include(self):
+        included = self.directory / "values.y"
+        self.main.write_text('#include "values.y"\n', encoding="utf-8")
+        for text, line, name, detail in (
+            ("const int SIZE=7/0;\n", 1, "SIZE", "division by zero in constant expression"),
+            ("enum Codes{\n OK=2,\n Bad=MISSING+1\n};\n", 3, "Bad", "unknown constant 'MISSING'"),
+            ("const int LIMIT=9223372036854775807+1;\n", 1, "LIMIT", "outside the signed 64-bit range"),
+        ):
+            with self.subTest(name=name):
+                included.write_text(text, encoding="utf-8")
+                result = self.compile()
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertTrue(result.stderr.startswith(f"{included}:{line}:"), result.stderr)
+                self.assertIn(f"constant '{name}'", result.stderr)
+                self.assertIn(detail, result.stderr)
+
     def test_invalid_raw_ir_does_not_overwrite_exports(self):
         invalid = self.directory / "invalid.ir"
         invalid.write_text("OUT\n", encoding="utf-8")
@@ -1264,6 +2017,31 @@ class IncludeDiagnosticsTests(unittest.TestCase):
                          (str(header), 3, None))
         self.assertEqual(diagnostic["message"], "invalid syntax")
 
+    def test_normalization_keeps_multiline_tokens_and_columns_after_rewrites(self):
+        source = (
+            'int\tvalue=65;\n'
+            'int\nchoose(int\tinput){return\ninput;}\n'
+            'if(0){out(88);}else\n\tif(1 && 1){out(choose(value));}\n'
+        )
+        self.main.write_text(source, encoding="utf-8")
+        exported = self.compile()
+        self.assertEqual(exported.returncode, 0, exported.stderr)
+        result = subprocess.run(
+            [sys.executable, "-X", "utf8", str(ROOT / "main.py"), str(self.ir), "--from-ir"],
+            cwd=self.directory, capture_output=True, text=True, encoding="utf-8", timeout=15,
+        )
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "A", ""))
+
+        header = self.directory / "columns.y"
+        self.main.write_text('#include "columns.y"\n', encoding="utf-8")
+        literal = "9223372036854775808"
+        for line in (f"\tif(1 && 1){{outnum({literal});}}", f"out('中'); \toutnum({literal});"):
+            with self.subTest(line=line):
+                header.write_text(line + "\n", encoding="utf-8")
+                rejected = self.compile()
+                self.assertEqual(rejected.returncode, 1, rejected.stderr)
+                self.assertIn(f"{header}:1:{line.index(literal) + 1}: error: integer literal", rejected.stderr)
+
     def test_syntax_diagnostics_survive_quiet_trace_suppression(self):
         self.main.write_text("// 中文说明\nout(65);\n  out(;\n", encoding="utf-8")
         quiet = self.compile()
@@ -1334,6 +2112,479 @@ class IncludeDiagnosticsTests(unittest.TestCase):
             ("extern int host(int bytes[4]);", "extern parameters must be scalar int without initializers"),
             ("extern int host(int value=0);", "extern parameters must be scalar int without initializers"),
             ("int inner(){extern int host();return 0;}", "extern declarations must appear at file scope"),
+        )
+        for program, message in samples:
+            with self.subTest(program=program):
+                self.main.write_text(program, encoding="utf-8")
+                result = self.compile()
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(message, result.stderr)
+
+    def test_generic_type_diagnostics_preserve_the_previous_artifact(self):
+        self.ir.write_bytes(b"previous artifact")
+        samples = (
+            ("class Box<T,T>{T value;};", "distinct type identifiers"),
+            ("class Box<T:shape>{T value;};", "unknown generic constraint 'shape'"),
+            ("class Box<T>{T value;};Box<int,real> item;", "expects 1 type arguments, got 2"),
+            ("class Box<T>{T value;};Box<Missing> item;", "unknown type argument 'Missing'"),
+            ("class Item{};class Box<T:numeric>{T value;};Box<Item> item;", "must be numeric"),
+            ("class Box<T>{Box<Box<T>> child;};Box<int> item;", "expands recursively"),
+            ("namespace module{out(65);}", "may contain variables, functions, types, and nested namespaces"),
+            ("namespace data{int value=2;}namespace data{int value=3;}", "duplicate namespace variable 'data::value'"),
+            ("int method(){namespace nested{}return 1;}", "namespace declarations must appear at file scope"),
+        )
+        for program, lookup in samples:
+            with self.subTest(program=program):
+                self.main.write_text(program, encoding="utf-8")
+                result = self.compile()
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(lookup, result.stderr)
+                self.assertEqual(self.ir.read_bytes(), b"previous artifact")
+
+    def test_generic_call_diagnostics_for_missing_and_conflicting_types(self):
+        samples = (
+            ("T f<T>(T a,T b){return a;}outnum(f(1,2.5));", "inferred as both 'int' and 'real'"),
+            ("T f<T,U>(T a){return a;}outnum(f(1));", "cannot infer type arguments U"),
+            ("T f<T,U>(T a){return a;}outnum(f<int>(1));", "cannot infer type arguments U"),
+            ("T f<T,U>(){T value;return value;}real target=f();", "cannot infer type arguments U"),
+            ("T f<T>(){T value;return value;}auto item=(true)?f():f();", "cannot infer type arguments T"),
+            ("T f<T,U>(){T value;return value;}auto item=(true)?f():1;", "cannot infer type arguments U"),
+            ("T f<T>(){T value;return value;}auto items=[f(),f()];", "cannot infer type arguments T"),
+            ("T f<T>(){T value;return value;}auto items=[[1],f(),[2,3]];",
+             "array literal elements must have the same dimensions, element 3"),
+            ("class Box<T,U>{T first;U second;}; Box<int> item;", "expects 2 type arguments, got 1"),
+            ("T f<T,U>(T value,U unused){return value;}int address=&f<int>;", "expects 2 type arguments, got 1"),
+            ("int f<N:int>(){return N;}outnum(f<(4/0)>());", "division by zero in constant expression"),
+            ("int f<N:int>(){return N;}outnum(f<(9223372036854775807+1)>());", "outside the signed 64-bit range"),
+            ("T f<T>(ref T a){return a;}int value=4;int address=&value;outnum(f(address));",
+             "requires an address or explicit type arguments"),
+            ("T f<T>(T a[]){return a[0];}outnum(f(1));", "argument shape does not match"),
+            ("T f<T>(T a){return a+offset;}int value=3;outnum(f(value));int offset=10;outnum(f(5));",
+             "undefined variable 'offset'"),
+            ("T read<T>(T value){return value+offset;}int earlier(){return read(1);}"
+             "int offset=10;outnum(read<int>(2));", "undefined variable 'offset'"),
+            ("class Box<T>{T value;};auto box=Box();", "cannot infer type arguments T for 'Box'"),
+            ("class Box<T>{void init(T a,T b){}};auto box=Box(1,2.5);",
+             "type argument T was inferred as both 'int' and 'real'"),
+            ("class Box<T:numeric>{void init(T a){}};auto box=Box(true);", "must be numeric, got 'bool'"),
+            ("class Box<T>{private void init(T a){}};auto box=Box(7);", "method 'Box<int>.init' is private"),
+            ("class Box{private auto read(auto a) const {return a;}};Box box;outnum(box.read(7));",
+             "method 'Box.read<int>' is private"),
+            ("class Box{void set(auto a){} };void use(const ref Box box){box.set(1);}",
+             "method 'Box.set<int>' requires a writable receiver"),
+            ("class Box{private T read<T>(T a) const {return a;}};Box box;outnum(box.read<int>(7));",
+             "method 'Box.read<int>' is private"),
+            ("class Box{void set<T>(T a){}};void use(const ref Box box){box.set<int>(1);}",
+             "method 'Box.set<int>' requires a writable receiver"),
+            ("class Box{T read<T:numeric>(T a) const {return a;}};Box box;outnum(box.read<bool>(true));",
+             "type argument T for 'Box.read' must be numeric, got 'bool'"),
+            ("class Box{T read<T>(T a) const {return a;}};outnum(Box().read<int,int>(7));",
+             "generic method 'Box.read' expects 1 type arguments, got 2"),
+            ("class Box<T>{T read<T>(T a) const {return a;}};Box<int> box;",
+             "method template parameter shadows a class template parameter"),
+            ("class Box{int read<N:int>() const {return N+offset;}};Box box;"
+             "int earlier(){return box.read<3>();}int offset=10;outnum(box.read<3>());",
+             "undefined variable 'offset'"),
+        )
+        for program, lookup in samples:
+            with self.subTest(program=program):
+                self.main.write_text(program, encoding="utf-8")
+                result = self.compile()
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(lookup, result.stderr)
+
+    def test_overload_reports_conflicting_context_for_a_generic_argument(self):
+        self.main.write_text(
+            "T seed<T>() { T value=1; return value; }\n"
+            "int pick(int value) { return value; }\n"
+            "real pick(real value) { return value; }\n"
+            "outnum(pick(seed()));\n",
+            encoding="utf-8",
+        )
+        rejected = self.compile()
+        self.assertEqual(rejected.returncode, 1)
+        self.assertIn("ambiguous overload for 'pick'; supply explicit type arguments", rejected.stderr)
+        self.assertIn("Candidates: pick(int), pick(real)", rejected.stderr)
+        self.assertFalse(self.ir.exists())
+
+    def test_named_argument_typo_suggests_only_one_unused_candidate(self):
+        cases = (
+            ("int total(int count){return count;}outnum(total(coutn=4));", "coutn", "count"),
+            ("T total<T>(T count){return count;}outnum(total(coutn=4));", "coutn", "count"),
+            ("int total(int count){return count;}real total(real amount){return amount;}"
+             "outnum(total(amout=1.5));", "amout", "amount"),
+            ("int total(int score){return score;}real total(real scorn){return scorn;}"
+             "outnum(total(scor=1));", "scor", None),
+            ("int total(int count){return count;}outnum(total(coutn=4,count=5));", "coutn", None),
+        )
+        for program, misspelled, suggestion in cases:
+            with self.subTest(program=program):
+                self.main.write_text(program, encoding="utf-8")
+                result = self.compile()
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(f"unknown parameter {misspelled!r}", result.stderr)
+                if suggestion is None:
+                    self.assertNotIn("Did you mean", result.stderr)
+                else:
+                    self.assertIn(f"Did you mean {suggestion!r}?", result.stderr)
+
+    def test_type_alias_reports_unknown_targets_cycles_and_collisions(self):
+        for program, diagnostic in (
+            ("using Measure=Missing;", "unknown type 'Missing' in alias 'Measure'"),
+            ("using First=Second; using Second=First;", "type alias 'First' expands recursively"),
+            ("using Score=int; using Score=real;", "duplicate type alias 'Score'"),
+            ("class Score {int value;}; using Score=int;", "type alias 'Score' conflicts with a declaration"),
+            ("using First<T>=Second<T>;using Second<T>=First<T>;First<int> value;",
+             "type alias 'First<int>' expands recursively"),
+            ("class Box<T>{T value;};using Wrap<T,U>=Box<T>;auto item=Wrap<int>();",
+             "expects 2 type arguments, got 1"),
+            ("class Box<T>{T value;};using Wrap<T>=Box<T>;auto item=Wrap();",
+             "generic type alias 'Wrap' requires explicit type arguments"),
+            ("int score(){using T=int;return 1;}", "type aliases must appear at file or namespace scope"),
+        ):
+            with self.subTest(program=program):
+                self.main.write_text(program, encoding="utf-8")
+                result = self.compile()
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(diagnostic, result.stderr)
+
+    def test_destructuring_rejects_mismatched_counts_and_unknown_layouts(self):
+        for program, diagnostic in (
+            ("auto [a,b,c]=[1,2];", "destructuring needs 2 variables, got 3"),
+            ("auto [_,_,_]=[1,2];", "destructuring needs 2 variables, got 3"),
+            ("auto [a,a]=[1,2];", "destructuring requires distinct variable names"),
+            ("auto [a]=7;", "destructuring requires an array or a value with fields"),
+            ("int xs[2];auto [a,b]=slice(xs,0,2);", "destructuring requires an array with a fixed length"),
+            ("class Secret{private int key;};Secret id;auto [key]=id;", "field 'Secret.key' is private"),
+        ):
+            with self.subTest(program=program):
+                self.main.write_text(program, encoding="utf-8")
+                result = self.compile()
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(diagnostic, result.stderr)
+
+    def test_text_repetition_rejects_noninteger_operands(self):
+        for expression in ('"梨"*1.5', '1.5*"桃"', '"梨"*"桃"', '"梨"*counts'):
+            with self.subTest(expression=expression):
+                self.main.write_text(f"auto counts=[1,2];text value={expression};", encoding="utf-8")
+                result = self.compile()
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("text repetition requires one text value and one integer count", result.stderr)
+
+    def test_set_diagnostics_for_indexing_references_and_unsupported_elements(self):
+        for statement, expected in (
+            ("auto item=values[0];", "sets do not have indices or slices"),
+            ("auto items=values[:];", "sets do not have indices or slices"),
+            ("for(auto index,item in values){}", "set iteration takes one variable"),
+            ("for(ref item in values){}", "set iteration requires by-value loop variables"),
+            ("using auto invalid=set([1.25,2.5])?;", "no matching overload"),
+        ):
+            source = f"result::Status main(){{using auto values=set([1,2])?;{statement}return result::success();}}"
+            with self.subTest(statement=statement):
+                self.main.write_text(source, encoding="utf-8")
+                result = self.compile(timeout=60)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(expected, result.stderr)
+
+    def test_c_complex_layout_rejects_incorrect_cells_and_cpp_linkage(self):
+        for program, expected in (
+            ("extern record value Broken(i32 re, i32 im) as double _Complex;",
+             "double _Complex requires two real fields"),
+            ("extern record value Complex(real re, real im) as double _Complex; "
+             "extern cpp Complex transform(Complex value);", "C complex bindings require C linkage"),
+        ):
+            with self.subTest(program=program):
+                self.main.write_text(program, encoding="utf-8")
+                result = self.compile()
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(expected, result.stderr)
+
+    def test_loop_destructuring_rejects_invalid_bindings_and_escapes(self):
+        for program, diagnostic in (
+            ("for(auto [a,b,c] in [[1,2]]){}", "destructuring needs 2 variables, got 3"),
+            ("for(auto [_,_,_] in [[1,2]]){}", "destructuring needs 2 variables, got 3"),
+            ("for(auto [a,a] in [[1,2]]){}", "destructuring requires distinct variable names"),
+            ("for(auto [a] in [7]){}", "destructuring requires an array or a value with fields"),
+            ("class Secret{private int key;}; Secret items[1]; for(auto [key] in items){}",
+             "field 'Secret.key' is private"),
+            ("for(auto [hidden,_] in [[1,2]]){} outnum(hidden);", "hidden"),
+        ):
+            with self.subTest(program=program):
+                self.main.write_text(program, encoding="utf-8")
+                result = self.compile()
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(diagnostic, result.stderr)
+
+    def test_generic_default_type_diagnostics(self):
+        for program, diagnostic in (
+            ("class Block<T=real,U>{T field;};", "generic parameters with defaults must come last"),
+            ("T value<T:numeric=bool>(){T result;return result;}auto x=value();", "must be numeric"),
+            ("int value<N:int=real>(){return N;}auto x=value();", "expected a generic integer argument"),
+            ("T value<T=Unknown>(){T result;return result;}auto x=value();", "unknown type argument 'Unknown'"),
+            ("auto cycle(auto value=cycle()){return value;}auto x=cycle();",
+             "cannot infer a recursive generic default argument"),
+            ("T choose<T>(T x=1.5,int y=2){return x;}outnum(choose<int>(3));outnum(choose<int>());",
+             "use to_int or real_bits to convert a real value to an integer"),
+            ("T choose<T>(T x,int y=2){return x;}outnum(choose<int>());", "expects 1 to 2 arguments, got 0"),
+            ("class A<T,U=B<T>>{T a;};class B<T,U=A<T>>{T b;};A<real> x;",
+             "generic default for 'U' expands recursively"),
+        ):
+            with self.subTest(program=program):
+                self.main.write_text(program, encoding="utf-8")
+                result = self.compile()
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(diagnostic, result.stderr)
+
+    def test_plain_function_keeps_precedence_over_a_generic_of_the_same_name(self):
+        self.main.write_text("T f<T>(T a){return a.missing;}int f(int a){return a+1;}outnum(f(5));",
+                             encoding="utf-8")
+        result = subprocess.run([sys.executable, str(ROOT / "main.py"), str(self.main)], cwd=self.directory,
+                                capture_output=True, text=True, encoding="utf-8", timeout=15)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "6", ""))
+
+    def test_inferred_function_values_check_signatures_and_required_arguments(self):
+        declarations = "int filter(int a=2){return a;} real scale(int a){return a+0.5;}auto run=&filter;"
+        for expression, message in (
+            ("run();", "function value 'run' expects 1 arguments, got 0"),
+            ("run(1.25);", "use to_int or real_bits to convert a real value to an integer"),
+            ("run=&scale;", "assigned function does not match the function value's signature"),
+            ("run=0;", "assigned function does not match the function value's signature"),
+            ("run++;", "function values require assignment from a matching function"),
+            ("auto invoke(auto callback){return callback();}invoke(&filter);",
+             "function value 'callback' expects 1 arguments, got 0"),
+            ("auto invoke(auto callback){callback=&scale;return callback(4);}invoke(&filter);",
+             "assigned function does not match the function value's signature"),
+            ("auto maker(){return &filter;}maker()();", "function value 'filter' expects 1 arguments, got 0"),
+            ("filter(1)();", "calling a result requires a value with an inferred function signature"),
+            ("int empty(){return 0;} F select<F>(F a,F b){return a;}select(&filter,&empty);",
+             "argument requires a function value with a matching signature"),
+            ("F identity<F>(F value){return 1;}identity(run);",
+             "return requires a function value with a matching signature"),
+            ("F numeric<F:numeric>(F value){return value;}numeric(run);",
+             "must be numeric, got a function value"),
+            ("F missing<F>(F value){if(0){return value;}}missing(run);",
+             "must return a function value on every path"),
+            ("F stored<F>(F value){F storage[2];return value;}stored(run);",
+             "function value declaration requires scalar storage"),
+            ("void change(ref auto callback){callback=&scale;}change(&run);",
+             "assigned function does not match the function value's signature"),
+            ("void reset(ref int address){address=0;}reset(&run);",
+             "reference requires a function value with a matching signature"),
+        ):
+            with self.subTest(expression=expression):
+                self.main.write_text(declarations + expression, encoding="utf-8")
+                result = self.compile()
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(message, result.stderr)
+
+    def test_integer_template_parameters_report_value_and_shape_errors(self):
+        samples = (
+            ("class Block<N:int>{int data[N];};Block<real> items;", "expected a generic integer argument"),
+            ("int f<N:int>(){return N;}outnum(f<9223372036854775808>());", "outside the signed 64-bit range"),
+            ("int f<N:int>(){N=7;return N;}outnum(f<3>());", "cannot assign to an integer template parameter"),
+            ("int f<N:int>(){int N=7;return N;}outnum(f<3>());", "shadows integer template parameter"),
+            ("int f<N:int>(){return &N;}outnum(f<3>());", "cannot take the address of an integer template parameter"),
+            ("int f<N:int>(const ref int a[N],const ref int b[N]){return N;}int a[2];int b[3];outnum(f(a,b));",
+             "integer argument N was inferred as both '2' and '3'"),
+            ("int f<N:int>(const ref int a[N]){return N;}int a[2];outnum(f(slice(a,0,2)));",
+             "requires a fixed array of matching rank"),
+            ("int value=2;switch(value){case value:outnum(1);}",
+             "case label requires an integer or boolean constant"),
+        )
+        for program, detail in samples:
+            with self.subTest(program=program):
+                self.main.write_text(program, encoding="utf-8")
+                result = self.compile()
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(detail, result.stderr)
+
+    def test_readonly_slices_reject_mutable_aliases_and_writes(self):
+        samples = (
+            ("void f(const int v[]){v[0]=1;}", "cannot assign to a read-only value"),
+            ("void f(const int v[]){auto part=slice(v,1,2);part[0]++;}", "cannot assign to a read-only value"),
+            ("void f(const int v[]){ref auto item=v[0];}", "cannot make a writable reference"),
+            ("void f(const int v[]){for(ref item in v){item=1;}}", "require a by-value loop variable"),
+            ("void f(const int v[]){for(auto k,ref item in v){item=1;}}", "require a by-value loop variable"),
+            ("int v[2];for(auto k,auto item in v){k++;}", "cannot assign to a read-only value"),
+            ("int v[2];for(auto k,auto k in v){}", "array loop index and element require distinct names"),
+            ("void f(const int v[]){int address=&v[0];}", "cannot take a writable address"),
+            ("void f(const int v[]){int address=v;}", "instead of converting a read-only view to a scalar"),
+            ("void f(const int v[]){*v=1;}", "cannot write through a read-only view"),
+            ("void change(int v[]){}void f(const int v[]){change(v);}", "to a writable parameter"),
+            ("void change(int v[5]){}void f(const int v[]){change(v);}", "to a writable array parameter"),
+            ("class Item{void change(){} };void f(const Item v[]){v[0].change();}",
+             "method 'Item.change' requires a writable receiver"),
+        )
+        for program, lookup in samples:
+            with self.subTest(program=program):
+                self.main.write_text(program, encoding="utf-8")
+                result = self.compile()
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(lookup, result.stderr)
+
+    def test_const_methods_protect_the_receiver_and_its_fields(self):
+        samples = (
+            ("class Item{int n;void bad() const {n=1;}};", "cannot assign to a read-only"),
+            ("class Item{int n;void bad() const {this.n++;}};", "cannot assign to a read-only"),
+            ("class Item{int n;void bad() const {ref int alias=this.n;}};",
+             "cannot make a writable reference"),
+            ("class Item{void change(){}void bad() const {defer this.change();}};",
+             "method 'Item.change' requires a writable receiver"),
+            ("int bad() const {return 1;}", "const methods require a class receiver"),
+        )
+        for program, lookup in samples:
+            with self.subTest(program=program):
+                self.main.write_text(program, encoding="utf-8")
+                result = self.compile()
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(lookup, result.stderr)
+
+    def test_const_references_reject_writes_and_require_existing_values(self):
+        samples = (
+            ("void f(const ref int value){value++;}", "cannot assign to a read-only value"),
+            ("void f(const ref int value){ref auto alias=value;}", "cannot make a writable reference"),
+            ("void set(ref int value){}void f(const ref int v){set(&v);}",
+             "cannot pass a read-only value as a writable reference"),
+            ("void set(ref int values[2]){}void f(const ref int v[2]){set(&v);}",
+             "cannot pass a read-only view as a writable array reference"),
+            ("void f(const ref int v){}f(2+3);", "requires an existing value of type int"),
+            ("void f(const ref int v[2]){}int values[3];f(values);", "requires dimensions (2,), got (3,)"),
+            ("class Item{void update(){}};void f(const ref Item value){value.update();}",
+             "method 'Item.update' requires a writable receiver"),
+        )
+        for program, lookup in samples:
+            with self.subTest(program=program):
+                self.main.write_text(program, encoding="utf-8")
+                result = self.compile()
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(lookup, result.stderr)
+
+    def test_constructors_report_wrong_arity_and_init_result(self):
+        samples = (
+            ("class Box{int value;};auto b=Box(1);", "has no init method accepting arguments"),
+            ("class Box{void init(int n){}};auto b=Box();", "function 'Box.init' expects 1 arguments, got 0"),
+            ("class Box{int init(){return 0;}};auto b=Box();", "constructor 'Box.init' must return void"),
+        )
+        for program, lookup in samples:
+            with self.subTest(program=program):
+                self.main.write_text(program, encoding="utf-8")
+                result = self.compile()
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(lookup, result.stderr)
+
+    def test_bool_diagnostics_require_scalar_values_and_typed_references(self):
+        samples = (
+            ("bool flag=true;flag++;", "arithmetic assignment requires an int or real destination"),
+            ("bool flags[2];flags[0]+=1;", "arithmetic assignment requires an int or real destination"),
+            ("bool read(){return;}", "a bool return requires a value"),
+            ("bool read(int n){if(n){return true;}}", "must return a bool on every path"),
+            ("void update(ref bool value){}int value=0;update(&value);", "address of a value of type bool"),
+            ("void update(ref bool value){}bool value=false;int addr=&value;update(addr);",
+             "address of a value of type bool"),
+        )
+        for program, lookup in samples:
+            with self.subTest(program=program):
+                self.main.write_text(program, encoding="utf-8")
+                result = self.compile()
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(lookup, result.stderr)
+
+    def test_explicit_reference_arguments_check_type_and_shape(self):
+        samples = (
+            ("class A{int n;};class B{int n;};void f(ref A a){}B b;f(&b);", "address of a value of type A"),
+            ("int values[2];void f(ref int n){}f(&values);", "address of a value of type int"),
+            ("class A{int n;};void f(ref int n){}A a;f(&a);", "address of a value of type int"),
+            ("void f(ref real n){}double value=3;f(&value);", "address of a value of type real"),
+        )
+        for program, lookup in samples:
+            with self.subTest(program=program):
+                self.main.write_text(program, encoding="utf-8")
+                result = self.compile()
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(lookup, result.stderr)
+
+    def test_local_reference_aliases_require_storage_with_matching_type(self):
+        samples = (
+            ("int n=3;ref int alias=n;", "reference aliases must be local"),
+            ("void f(){ref auto alias=3+4;}", "reference alias needs an existing variable"),
+            ("void f(){real n=3.5;ref int alias=n;}", "reference must match the declared type"),
+            ("void f(){int n[2];ref int alias[3]=n;}", "declared dimensions (3,)"),
+            ("void f(int n[]){ref auto alias=n;}", "select an element before making a reference"),
+        )
+        for program, lookup in samples:
+            with self.subTest(program=program):
+                self.main.write_text(program, encoding="utf-8")
+                result = self.compile()
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(lookup, result.stderr)
+
+    def test_private_members_are_checked_on_fields_methods_and_result_chains(self):
+        declaration = (
+            "class Box{private int value=3;private int points[2];"
+            "private int read(){return value;}};Box box;"
+        )
+        samples = (
+            (declaration + "outnum(box.value);", "field 'Box.value' is private"),
+            (declaration + "box.points[1]=2;", "field 'Box.points' is private"),
+            (declaration + "box.read();", "method 'Box.read' is private"),
+            (declaration + "auto copy(){return box;}outnum(copy().value);", "field 'Box.value' is private"),
+            (declaration + "auto copy(){return box;}outnum(copy().read());", "method 'Box.read' is private"),
+            ("class Box{private void init(){}};auto box=Box();", "method 'Box.init' is private"),
+            ("private int value=3;", "member visibility requires a class"),
+        )
+        for program, lookup in samples:
+            with self.subTest(program=program):
+                self.main.write_text(program, encoding="utf-8")
+                result = self.compile()
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(lookup, result.stderr)
+
+    def test_typed_foreign_declarations_validate_names_signatures_and_calls(self):
+        samples = (
+            ("extern c f16 f();", "unsupported foreign return type 'f16'"),
+            ("extern c void f(void);", "unsupported foreign parameter type 'void'"),
+            ("extern c i32 f() as math::f;", "invalid c foreign symbol"),
+            ("extern cpp i32 f(i32 value,i64 value);", "duplicate foreign parameter 'value'"),
+            ("extern c i32 f(i32 value[2]);", "expected a foreign parameter type and optional name"),
+            ("int work(){extern cpp i32 f();return 0;}", "extern declarations must appear at file scope"),
+            ("outnum(f(1));extern cpp i32 f();", "function 'f' expects 0 arguments, got 1"),
+            ("extern cpp i32 make() as new vendor::Counter;", "C++ new bindings must return ptr"),
+            ("extern cpp i32 f(i32 self) as method vendor::Counter::get;",
+             "C++ method bindings need a ptr receiver as the first parameter"),
+            ("extern cpp void drop() as delete vendor::Counter;",
+             "C++ delete bindings need a single ptr parameter"),
+            ("extern c void f() as delete object;", "unsupported foreign linkage 'c.delete'"),
+            ("extern c void f() as get value;", "variable getters take no arguments and return a value"),
+            ("extern cpp i32 f(i32 value) as set demo::value;", "variable setters take one value and return void"),
+            ("extern cpp std_vector_i32 f() as get demo::value;", "variable bindings require a scalar, pointer, record"),
+            ("extern cpp unique_ptr_Missing f();", "std::unique_ptr results require a declared foreign pointer alias"),
+            ("extern pointer Handle as Item;extern c unique_ptr_Handle f();", "std::unique_ptr results require C++ linkage"),
+            ("extern cpp ptr f() as new demo::operator+;", "C++ new bindings require a class type"),
+            ("extern c i32 f(i32 a,i32 b) as operator+;", "invalid c foreign symbol 'operator+'"),
+            ("extern c std_string f();", "C++ string types require C++ linkage"),
+            ("extern optional Maybe(i32);extern c Maybe f();", "std::optional bindings require C++ linkage"),
+            ("extern optional Maybe(Unknown);", "unsupported std::optional element type 'Unknown'"),
+            ("extern tuple Values(i32 count,real score);extern c Values f();",
+             "std::tuple and std::pair bindings require C++ linkage"),
+            ("extern record value Pair(i32 only) as std::pair<int32_t,int32_t>;",
+             "std::pair requires two fields"),
+            ("extern record value Wave(real x,real32 y) as std::complex<double>;",
+             "std::complex requires two fields of the same floating-point type"),
+            ("extern record value Wave(real x,real y) as std::complex<double>;extern c Wave read();",
+             "std::complex bindings require C++ linkage"),
+            ("extern variant Values(i32 count,real score);extern c Values f();",
+             "std::variant bindings require C++ linkage"),
+            ("extern variant Values(i32 index,real score);", "duplicate foreign record field 'index'"),
+            ("extern c cstr f();outnum(f());", "function 'f' expects 2 arguments, got 0"),
+            ("extern c i32 f(...,i32 value);", "variadic bindings require one ellipsis"),
+            ("extern c i32 f(i32 value,...,i32 other,...);", "variadic bindings require one ellipsis"),
+            ("extern record point(i32 x,i16 x) as Point;", "duplicate foreign record field 'x'"),
+            ("int inner(){extern record point(i32 x) as Point;return 0;}",
+             "extern record declarations must appear at file scope"),
+            ("extern c void f(ref_i32 value);", "ref and constref foreign parameters require C++ linkage"),
+            ("extern cpp out_i32 f();", "foreign reference results require cpp linkage and ref or constref"),
+            ("extern pointer p as const Widget;extern cpp void f(p self) as method Widget::reset;",
+             "typed C++ method receiver must match the class and const qualification"),
         )
         for program, message in samples:
             with self.subTest(program=program):

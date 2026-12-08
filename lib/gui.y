@@ -11,117 +11,117 @@
 #define GUI_SAVE_FILE 1
 
 int gui_open(int title[256], int length, int width, int height){
-    asm("SYS 48\n");
+    asm("HOST gui_open\n");
     return EAX;
 }
 
 int gui_add(int window, int kind, int event_id, int text[256], int length){
-    asm("SYS 49\n");
+    asm("HOST gui_add\n");
     return EAX;
 }
 
 int gui_poll(int window){
-    asm("SYS 50\n");
+    asm("HOST gui_poll\n");
     return EAX;
 }
 
 int gui_wait(int window){
-    asm("SYS 51\n");
+    asm("HOST gui_wait\n");
     return EAX;
 }
 
 int gui_close(int window){
-    asm("SYS 52\n");
+    asm("HOST gui_close\n");
     return EAX;
 }
 
 int gui_set_text(int control, int value[256], int length){
-    asm("SYS 53\n");
+    asm("HOST gui_set_text\n");
     return EAX;
 }
 
 int gui_remove(int control){
-    asm("SYS 54\n");
+    asm("HOST gui_remove\n");
     return EAX;
 }
 
 int gui_invoke(int control){
-    asm("SYS 55\n");
+    asm("HOST gui_invoke\n");
     return EAX;
 }
 
 int gui_read_text(int control, int buffer[256], int capacity){
-    asm("SYS 56\n");
+    asm("HOST gui_read_text\n");
     return EAX;
 }
 
 int gui_get_checked(int control){
-    asm("SYS 57\n");
+    asm("HOST gui_get_checked\n");
     return EAX;
 }
 
 int gui_set_checked(int control, int selected){
-    asm("SYS 58\n");
+    asm("HOST gui_set_checked\n");
     return EAX;
 }
 
 int gui_list_append(int control, int text[1024], int length){
-    asm("SYS 59\n");
+    asm("HOST gui_list_append\n");
     return EAX;
 }
 
 int gui_list_clear(int control){
-    asm("SYS 60\n");
+    asm("HOST gui_list_clear\n");
     return EAX;
 }
 
 int gui_list_selected(int control){
-    asm("SYS 61\n");
+    asm("HOST gui_list_selected\n");
     return EAX;
 }
 
 int gui_list_select(int control, int index){
-    asm("SYS 62\n");
+    asm("HOST gui_list_select\n");
     return EAX;
 }
 
 int gui_list_read(int control, int index, int buffer[1024], int capacity){
-    asm("SYS 63\n");
+    asm("HOST gui_list_read\n");
     return EAX;
 }
 
 int gui_list_on_activate(int control,int event){
-    asm("SYS 123\n");
+    asm("HOST gui_list_on_activate\n");
     return EAX;
 }
 
 int gui_set_progress(int control, int value, int maximum){
-    asm("SYS 101\n");
+    asm("HOST gui_set_progress\n");
     return EAX;
 }
 
 int gui_wait_for(int window, int milliseconds){
-    asm("SYS 106\n");
+    asm("HOST gui_wait_for\n");
     return EAX;
 }
 
 int gui_focus(int control){
-    asm("SYS 110\n");
+    asm("HOST gui_focus\n");
     return EAX;
 }
 
 int gui_set_enabled(int control, int enabled){
-    asm("SYS 108\n");
+    asm("HOST gui_set_enabled\n");
     return EAX;
 }
 
 int gui_pick_file(int window,int mode,int suggested[256],int length,int output[1024],int capacity){
-    asm("SYS 113\n");
+    asm("HOST gui_pick_file\n");
     return EAX;
 }
 
 int gui_load_image(int control,int path[1024],int length){
-    asm("SYS 114\n");
+    asm("HOST gui_load_image\n");
     return EAX;
 }
 

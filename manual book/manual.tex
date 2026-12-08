@@ -55,6 +55,7 @@
 \makeatletter
 \renewcommand{\@pnumwidth}{2.4em}
 \renewcommand{\@tocrmarg}{3.2em}
+\renewcommand*\l@section{\@dottedtocline{1}{1.5em}{2.8em}}
 \let\ypendingpart\@empty
 \let\y@chapter\@chapter
 \def\@chapter[#1]#2{%
@@ -145,6 +146,8 @@
 \manualpart{语言与标准库实验}
 \input{chapters/09-control}
 \input{chapters/10-arrays}
+\input{chapters/61-collections}
+\input{chapters/62-usability}
 \input{chapters/11-objects}
 \input{chapters/12-generics}
 \input{chapters/13-ownership}

@@ -1,0 +1,7 @@
+
+// Build the answer, print it, and terminate the program.
+MOV EAX 40
+ADD EAX 2
+OUTNUM EAX
+OUT 10
+EXIT 0

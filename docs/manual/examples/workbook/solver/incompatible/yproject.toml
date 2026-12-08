@@ -1,0 +1,7 @@
+
+[library]
+name = "incompatible"
+version = "1.0.0"
+
+[dependencies]
+core = { path = "../core", version = "2.0.0" }

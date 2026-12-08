@@ -1,0 +1,5 @@
+  "host": "x86_64-windows",
+  "nativeVariant": "x86_64-windows",
+    "c": "ok",
+    "cpp": "ok"
+  "nativeCheckMode": "compile-link-run"

@@ -32,12 +32,12 @@
 #define DESKTOP_MAX_IMAGE 921600
 
 int desktop_call(int operation,int offset,int data[2048],int count){
-    asm("SYS 117\n");
+    asm("HOST desktop_call\n");
     return EAX;
 }
 
 int desktop_buffer_call(int operation,int offset,int handle,int count){
-    asm("SYS 117\n");
+    asm("HOST desktop_call\n");
     return EAX;
 }
 

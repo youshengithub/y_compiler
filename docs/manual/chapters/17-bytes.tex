@@ -1,0 +1,57 @@
+\chapter{字节缓冲区、文件与校验}\label{ch:bytes-lab}
+
+文本接口关心内容与编码。字节缓冲区保存任意 0 至 255 的值。二进制编解码、压缩库和文件校验应在字节层处理。其中部分视图是只读的，写入或接受原生外部数据前先核对方向和容量。
+
+\section{从 UTF-8 字节构造文本}
+
+\cmd{Buffer} 拥有字节资源，\cmd{Span} 描述一段借用范围。下面写入“猫”的三个 UTF-8 字节，用同一个缓冲区检查非法值，再用 \cmd{std.text.from_utf8} 验证编码并转成有拥有者的文本。
+
+\noindent\cmd{byte_text.y}
+
+\source{examples/workbook/byte_text.y}
+
+\begin{terminal}
+yc run --vm byte_text.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/byte-text.txt}
+
+写入无效字节值失败，旧的第一个字节依旧为十进制 231。随后 UTF-8 解码成功。遇到任意输入文件时，应先知道文件声明的编码，再作相应校验或转换。二进制文件可以保留为 \cmd{Span}，无需把它解释为文本。
+
+\section{借用子段与二进制文件往返}
+
+把 \cmd{b"..."} 创建的只读字节数据复制进可写缓冲区，再选择一个子段并把它作为二进制资源写出。\cmd{std.fs.read_bytes} 的拥有者保存实际读到的字节，切片结果包含精确的子段长度。
+
+\noindent\cmd{binary_slice.y}
+
+\source{examples/workbook/binary_slice.y}
+
+\begin{terminal}
+yc run --vm binary_slice.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/binary-slice.txt}
+
+第二个字节为零，读写仍保留它。C 兼容字符串和二进制缓冲区有不同的接口约定。若头文件使用 \cmd{const char *} 与长度配对，绑定需保留这个长度。\cmd{cstr} 适用于以零终止的文本语义。
+
+\section{CRC32 用作传输或文件一致性检查}
+
+使用 \cmd{Span.crc32()} 对固定的字节串计算 CRC32。演示同时计算整个字节段与部分段。对本地文件可用相同 CRC 接口做回归测试，配合文件长度让意外变化更容易发现。
+
+\noindent\cmd{byte_crc.y}
+
+\source{examples/workbook/byte_crc.y}
+
+\begin{terminal}
+yc run --vm byte_crc.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/byte-crc.txt}
+
+九字节样本的结果常写为十六进制 \cmd{0xCBF43926}。库这里返回整数，直接用十进制记录也便于核对。CRC32 适合检查意外传输错误。发行物版本与内容的一致性校验使用锁文件中的 SHA-256。
