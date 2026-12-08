@@ -54,6 +54,10 @@ _BINARY_OPERATORS = {
     "+": ("ADD", 4), "-": ("SUB", 4),
     "*": ("MUL", 5), "/": ("DIV", 5), "%": ("MOD", 5),
 }
+_TEXT_SELECTOR_PATTERNS = {
+    "TEXT_INDEX": "receiver[index]", "TEXT_SECTION": "receiver[lower:upper]",
+    "TEXT_STRIDE": "receiver[lower:upper:step]",
+}
 _FOREIGN_REAL_TYPE = r"real(?:32)?|long_double"
 _POSSIBLE_TYPED_SCALAR = re.compile(
     rf"\b(?:{_FOREIGN_REAL_TYPE}|bool|text|true|false|const|optional|tuple|pair|variant|expected|to_real|to_int|real_bits|real_from_bits)\b|"
@@ -267,11 +271,13 @@ def _rule_parts(rule):
 
 
 class _ParseState:
-    def __init__(self, source, components, cancelled=None, *, module_syntax=False, qualify_reference=None):
+    def __init__(self, source, components, cancelled=None, *, module_syntax=False, qualify_reference=None,
+                 track_parse_matches=False):
         self.source = source
         self.components = components
         self.cancelled = cancelled
         self.qualify_reference = qualify_reference
+        self.track_parse_matches = track_parse_matches
         self.memo = {}
         self.expressions = {}
         # A rule requiring a missing spelling cannot match the built-in grammar.
@@ -284,6 +290,11 @@ class _ParseState:
         self.fail_rule = ""
         self.fail_name = ""
 
+    def syntax_match(self, kind, rule):
+        return SyntaxMatch(kind, rule) if self.track_parse_matches else None
+
+    def _implicit_selector_value(self, value, offset, reason):
+        return ASTNode("CONST", "", [value], [], value, offset, syntax_match=self.syntax_match("implicit", reason))
 
     def expression(self, start, minimum=1):
         """Consume infix operators by precedence, with left associativity."""
@@ -327,6 +338,8 @@ class _ParseState:
             left = [ASTNode(
                 name=opcode, rule=f"${left[0].name}${operator}${right[0].name}$",
                 oplist=operands, children=[left, right], source=source[start:right_end], offset=start,
+                syntax_match=SyntaxMatch("expression", f"{operator} · precedence {precedence} · left associative")
+                if self.track_parse_matches else None,
             )]
             end = right_end
         result = True, end, left, operands
@@ -343,16 +356,18 @@ class _ParseState:
             upper_found, upper_end, upper, _ = self.expression(colon + 1)
             end = upper_end if upper_found else colon + 1
             name = "TEXT_SECTION"
-            indices = [lower[0] if matched else ASTNode("CONST", "", ["0"], [], "0", start),
-                       upper[0] if upper_found else ASTNode("CONST", "", [str(I64_MAX)], [], str(I64_MAX), colon)]
+            indices = [lower[0] if matched else self._implicit_selector_value("0", start, "Omitted lower bound"),
+                       upper[0] if upper_found else self._implicit_selector_value(str(I64_MAX), colon,
+                                                                                  "Omitted upper bound")]
             if source.startswith(":", end):
                 separator = end
                 stride_found, stride_end, stride, _ = self.expression(separator + 1)
                 end = stride_end if stride_found else separator + 1
                 name = "TEXT_STRIDE"
                 omitted = str(int(not matched) | (int(not upper_found) << 1))
-                indices.extend([stride[0] if stride_found else ASTNode("CONST", "", ["1"], [], "1", separator),
-                                ASTNode("CONST", "", [omitted], [], omitted, separator)])
+                indices.extend([stride[0] if stride_found else self._implicit_selector_value("1", separator,
+                                                                                               "Omitted step"),
+                                self._implicit_selector_value(omitted, separator, "Slice omission flags")])
             if not source.startswith("]", end):
                 return None
         else:
@@ -360,14 +375,16 @@ class _ParseState:
         end += 1
         parts = [receiver, *indices]
         node = ASTNode(name, "", [operand for part in parts for operand in part.oplist],
-                       [[part] for part in parts], source[receiver.offset:end], receiver.offset)
+                       [[part] for part in parts], source[receiver.offset:end], receiver.offset,
+                       syntax_match=self.syntax_match("selector", _TEXT_SELECTOR_PATTERNS[name]))
         return node, end
 
 
 class Compoment:
     def __init__(self, name_, config_, repeat_, no_start, is_keywords, components=None,
-                 *, expression=False, match_at_cursor=False):
+                 *, expression=False, match_at_cursor=False, rule_matches=None):
         self.configs = config_
+        self.rule_matches = rule_matches
         self._rules = {
             rule: tuple((kind, _regex_matcher(part, True) if kind == "@" and match_at_cursor else part, remaining)
                         for kind, part, remaining in _rule_parts(rule))
@@ -470,6 +487,7 @@ class Compoment:
             node = ASTNode(
                 name=self.name, rule=f"${children[0].name}$", oplist=operands,
                 children=[children], source=state.source[cursor:end], offset=cursor,
+                syntax_match=state.syntax_match("expression", "Delegated to the precedence parser"),
             )
             return True, end, [node], operands
         success = False
@@ -506,10 +524,11 @@ class Compoment:
                 return success, cursor, result, operands
             end, operands, children, rule = best
             success = True
+            syntax_match = self.rule_matches[rule] if self.rule_matches is not None else None
             if self.name == "CALL" and rule == "$SCOPED_TOKEN$.$CALL$":
                 rule = "$TOKEN$.$CALL$"
             node = ASTNode(name=self.name, rule=rule, oplist=operands,
-                           children=children, source=state.source[cursor:end], offset=cursor)
+                           children=children, source=state.source[cursor:end], offset=cursor, syntax_match=syntax_match)
             result.append(node)
             if not self.repeat or cursor == end:
                 return success, end, result, operands
@@ -549,10 +568,10 @@ def _index_literal_starts(components):
 
 
 @lru_cache(maxsize=8)
-def _grammar_components(contents, built_in):
+def _grammar_components(contents, built_in, track_parse_matches=False):
     components = {}
     shared = MappingProxyType(components)
-    for line in contents.splitlines(keepends=True):
+    for line_number, line in enumerate(contents.splitlines(keepends=True), 1):
         line = line.replace(" ", "")
         if not line.strip():
             continue
@@ -563,10 +582,17 @@ def _grammar_components(contents, built_in):
         rules = alternatives.split("#")
         if not rules[-1]:
             rules.pop()
-        configs = tuple(chain.from_iterable(Compiler.revise_config(rule) for rule in rules))
+        alternatives = [Compiler.revise_config(rule) for rule in rules]
+        configs = tuple(chain.from_iterable(alternatives))
+        matches = None
+        if track_parse_matches:
+            matches = {}
+            for alternative, expansions in enumerate(alternatives, 1):
+                for expansion, rule in enumerate(expansions, 1):
+                    matches.setdefault(rule, SyntaxMatch("grammar", rule, name, line_number, alternative, expansion))
         components[name] = Compoment(name, configs, "REPEAT" in attributes, "NO_START" in attributes,
                                     "IS_KEYWORDS" in attributes, shared, expression="EXPRESSION" in attributes,
-                                    match_at_cursor=built_in)
+                                    match_at_cursor=built_in, rule_matches=matches)
     if built_in:
         _index_literal_starts(components)
     return shared
@@ -574,11 +600,12 @@ def _grammar_components(contents, built_in):
 
 class Compiler:
     def __init__(self, *, trace=True, track_statements=False, track_blocks=False, track_declarations=False,
-                 track_overloads=False,
+                 track_overloads=False, track_parse_matches=False,
                  cancelled=None, entry=None, entry_source=None, track_unsafe=False):
         self._track_statements = track_statements
         self._track_blocks = track_blocks
         self._track_unsafe = track_unsafe
+        self.track_parse_matches = track_parse_matches
         self._source_register_uses = 0
         self._blocks = {}
         self.inferred_declarations = {} if track_declarations else None
@@ -630,7 +657,7 @@ class Compiler:
         if module_syntax and qualify_reference is None:
             qualify_reference = _mark_module_reference
         state = _ParseState(text, self.components, self.cancelled, module_syntax=module_syntax,
-                            qualify_reference=qualify_reference)
+                            qualify_reference=qualify_reference, track_parse_matches=self.track_parse_matches)
         self.syntax_diagnostic = ""
         self.syntax_position = None
         length = len(text)
@@ -689,7 +716,7 @@ class Compiler:
         built_in = path == Path(__file__).with_name("grammar.txt").resolve()
         grammar = path.read_text(encoding="utf-8-sig")
         self.grammar_identity = built_in, sha256(grammar.encode("utf-8")).digest()
-        self.components = _grammar_components(grammar, built_in)
+        self.components = _grammar_components(grammar, built_in, self.track_parse_matches)
         if self.trace is not None:
             for name, component in self.components.items():
                 self._trace(name, list(component.configs))

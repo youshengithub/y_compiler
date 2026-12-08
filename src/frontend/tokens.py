@@ -8,6 +8,18 @@ SCALAR_TYPES = NUMERIC_TYPES | {"bool", "text"}
 REFERENCE_RULES = ("$REF_TYPE$", "$CONST_REF_TYPE$")
 
 # ============ AST 节点 dataclass ============
+@dataclass(frozen=True, slots=True)
+class SyntaxMatch:
+    """How the recognizer produced a node during a parse report."""
+
+    kind: str
+    rule: str
+    component: str | None = None
+    line: int | None = None
+    alternative: int | None = None
+    expansion: int | None = None
+
+
 @dataclass(slots=True)
 class ASTNode:
     """语法树节点，替代原始 tuple 以提高可读性和类型安全"""
@@ -18,6 +30,7 @@ class ASTNode:
     source: str         # 源文本片段
     offset: int | None = None
     packed_variadic: bool = False
+    syntax_match: SyntaxMatch | None = field(default=None, repr=False, compare=False)
 
     def __getitem__(self, index):
         """兼容旧 tuple 访问方式 node[0]..node[4]"""

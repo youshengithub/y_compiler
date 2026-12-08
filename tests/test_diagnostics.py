@@ -23,6 +23,101 @@ from src.vm.runner import Runner
 ROOT = Path(__file__).resolve().parents[1]
 
 
+class ParseTreeCommandTests(unittest.TestCase):
+    def parse_tree(self, directory, *arguments):
+        return subprocess.run([sys.executable, "-X", "utf8", str(ROOT / "main.py"), "parse-tree", *map(str, arguments)],
+                              cwd=directory, capture_output=True, text=True, encoding="utf-8", timeout=30)
+
+    def report(self, path):
+        html = path.read_text(encoding="utf-8")
+        script = re.search(r'<script id="report-data" type="application/json">(.*?)</script>', html, re.S)
+        self.assertIsNotNone(script)
+        return html, json.loads(script[1])
+
+    def test_raw_matches_expression_nodes_and_content_escaping(self):
+        with work_directory("yc-parse-tree-") as directory:
+            source = directory / "程序 树.y"
+            included = directory / "辅助.y"
+            included.write_text("int helper(int input){return input+1;}\n", encoding="utf-8")
+            literal = "中文🍐</script><img/src=x/onerror=alert(1)>"
+            source.write_text('#include "辅助.y"\nint result = 1 + 2 * 3;\ndemo::obj.compute();\n'
+                              f'out("{literal}");\nauto cut = ("abcd")[::2];\n', encoding="utf-8-sig")
+            result = self.parse_tree(directory, source)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            output = directory / "output" / "程序 树.parse.html"
+            self.assertEqual(result.stdout.rstrip(), str(output))
+            html, report = self.report(output)
+            self.assertNotIn(literal, html)
+            self.assertEqual(html.count("</script>"), 2)
+            nodes = report["nodes"]
+            matches = report["matches"]
+            dim = next(node for node in nodes if node["name"] == "DIM" and node["start"][1:] == [2, 1])
+            branch = matches[dim["match"]]
+            grammar = (ROOT / "src" / "frontend" / "grammar.txt").read_text(encoding="utf-8").splitlines()
+            self.assertTrue(grammar[branch["line"] - 1].startswith("DIM:"))
+            self.assertEqual(branch["rule"], "$TYPE$$EMPTY$$TOKEN$=$VALUE$")
+            self.assertEqual(branch["alternative"], 7)
+            self.assertEqual([nodes[group[0]]["name"] for group in dim["groups"]], ["TYPE", "EMPTY", "TOKEN", "VALUE"])
+            add = next(node for node in nodes if node["name"] == "ADD" and node["start"][1:] == [2, 14])
+            multiply = nodes[add["groups"][1][0]]
+            self.assertEqual(multiply["name"], "MUL")
+            self.assertEqual(matches[multiply["match"]]["kind"], "expression")
+            self.assertIn("precedence 5", matches[multiply["match"]]["rule"])
+            call = next(node for node in nodes if "normalizedRule" in node)
+            self.assertEqual(matches[call["match"]]["rule"], "$SCOPED_TOKEN$.$CALL$")
+            self.assertEqual(call["normalizedRule"], "$TOKEN$.$CALL$")
+            self.assertIn(literal, [node["captures"][0] for node in nodes if node["name"] == "STRING"])
+            unit = report["units"][0]
+            self.assertEqual(unit["astral"], [unit["text"].index("🍐")])
+            stride = next(node for node in nodes if node["name"] == "TEXT_STRIDE")
+            self.assertEqual(matches[stride["match"]]["kind"], "selector")
+            implicit = [node for node in nodes if matches[node["match"]]["kind"] == "implicit"]
+            self.assertEqual(len(implicit), 3)
+            self.assertTrue(all("span" not in node and "start" not in node for node in implicit))
+            self.assertIn(str(included), report["files"])
+            self.assertIsNone(report["diagnostic"])
+
+    def test_partial_report_and_input_protection(self):
+        with work_directory("yc-parse-tree-error-") as directory:
+            source = directory / "main.y"
+            code = "int completed = 42;\nint broken = ;\n"
+            source.write_text(code, encoding="utf-8")
+            output = directory / "tree.html"
+            result = self.parse_tree(directory, source, "-o", output)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn(f"{source}:2:", result.stderr)
+            html, report = self.report(output)
+            self.assertIn("Incomplete parse", html)
+            unit = report["units"][0]
+            accepted = [unit["text"][slice(*report["nodes"][node]["span"])] for node in unit["roots"]]
+            self.assertEqual(accepted, ["int completed=42;", "int broken"])
+            self.assertIn("invalid syntax", report["diagnostic"])
+            blocked = directory / "input-alias.html"
+            os.link(source, blocked)
+            result = self.parse_tree(directory, source, "-o", blocked)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn("overwrite the input", result.stderr)
+            self.assertEqual(source.read_text(encoding="utf-8"), code)
+
+    def test_project_imports_keep_unlowered_rule_metadata(self):
+        with work_directory("yc-parse-tree-project-") as directory:
+            (directory / "yproject.toml").write_text(
+                '[project]\nsource="main.y"\n[modules]\nprovider="provider.y"\n', encoding="utf-8")
+            (directory / "provider.y").write_text("export int value(){return 42;}", encoding="utf-8")
+            (directory / "main.y").write_text("import provider as p;\noutnum(p::value());", encoding="utf-8")
+            output = directory / "project.html"
+            result = self.parse_tree(directory, "--project", ".", "--with-imports", "-o", output)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            _, report = self.report(output)
+            self.assertEqual([unit["name"] for unit in report["units"]], ["main.y", "provider"])
+            nodes = report["nodes"]
+            imported = next(node for node in nodes if node["name"] == "MODULE_IMPORT")
+            exported = next(node for node in nodes if node["name"] == "MODULE_EXPORT")
+            self.assertEqual(imported["unit"], 0)
+            self.assertEqual(exported["unit"], 1)
+            self.assertEqual(report["matches"][exported["match"]]["component"], "MODULE_EXPORT")
+
+
 class ParseIsolationTests(unittest.TestCase):
     def test_assertion_uses_the_normalized_condition_when_message_is_omitted(self):
         from src.source_format import format_source

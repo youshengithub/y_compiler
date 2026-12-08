@@ -109,7 +109,7 @@ _MODULE_SYNTAX = _ModuleSyntaxCache()
 def _parse_module(compiler, text):
     check_cancelled(compiler.cancelled)
     key = compiler.grammar_identity, text
-    cacheable = compiler.trace is None and compiler.grammar_identity is not None
+    cacheable = compiler.trace is None and compiler.grammar_identity is not None and not compiler.track_parse_matches
     if cacheable and (statements := _MODULE_SYNTAX.get(key)) is not None:
         compiler.syntax_position = None
         compiler.syntax_diagnostic = ""
