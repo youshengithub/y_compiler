@@ -1,0 +1,52 @@
+\chapter{本地并发、汇总与等待}\label{ch:concurrency-lab}
+
+当不同的本地任务可以独立处理，应用可把每个任务的结果交回主线程汇总。与直接共享可写变量相比，独立输入与明确结果边界更便于测试。Y 的线程库提供了工作组、等待和信号量等基本入口。
+
+\section{用工作组对独立计算求和}
+
+每个任务接收一个整数并返回平方。主线程一次启动四个任务，在所有任务结束后按创建位置读回结果。以固定求和结果检查真实行为，无需假设任务结束顺序。
+
+\noindent\cmd{local_work_group.y}
+
+\source{examples/workbook/local_work_group.y}
+
+\begin{terminal}
+yc run --vm local_work_group.y
+yc run --native local_work_group.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/thread-group-work.txt}
+
+四个值分别是 1、4、9、16。主线程先等待再读取结果，所以最后固定输出 30。启动失败时先收尾之前已启动的任务，防止把工作线程留在不再被管理的状态。此案例的等待预算以毫秒为单位。
+
+\section{使用信号量观察等待超时和继续运行}
+
+主线程先建立零计数信号量，工作线程需要取得许可才能完成。第一次按短预算等待会观察到超时状态。主线程释放许可后，再次等待就能取得计算结果。这里候选状态由逻辑同步决定，减少了依赖延时碰巧正确的问题。
+
+\noindent\cmd{local_worker_signal.y}
+
+\source{examples/workbook/local_worker_signal.y}
+
+\begin{terminal}
+yc run --vm local_worker_signal.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/thread-signal.txt}
+
+\cmd{join_for} 的超时是本次等待的状态，线程依旧可以继续。超时策略可按应用选择重试、取消任务或报告错误。释放共享信号前应确保线程已经完成，避免工作线程继续使用已关闭的对象。
+
+\section{如何测试并发的真实合同}
+
+建议先测试不依赖调度顺序的可核对结果，再针对失败路径增加明确同步标志。例如用信号量管理开始和允许完成，把测试等待上限设为能应对普通负载的值。下列命令用实际程序作为两种运行方式的对照。
+
+\begin{terminal}
+yc check local_work_group.y
+yc run --vm local_work_group.y
+yc run --native local_work_group.y
+\end{terminal}
+
+主线程输出稳定信息有助于上游调用者比较，也降低并发日志交错的问题。带时间预算的工具应报告实际超时阶段，不能仅靠总耗时判断所有任务都已结束。调试并发程序时可以在 IDE 检查每个已知线程的栈和局部变量。

@@ -1,0 +1,4 @@
+yc check --from-ir arith.ir
+[退出状态 0]
+yc run --vm --from-ir arith.ir
+42

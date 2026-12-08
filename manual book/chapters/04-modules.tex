@@ -1,0 +1,101 @@
+\chapter{模块、库与项目清单}\label{ch:modules}
+
+\section{从一个文件拆成模块}
+模块的公开接口由 \cmd{export} 指定。应用依赖库时可调用这些接口。模块的内部函数、C/C++ 声明和兼容头文件可以留在库内。
+
+标准库的 \cmd{println} 和 \cmd{range} 可直接调用，也可按 \cmd{io::}、\cmd{math::} 或 \cmd{collections::} 等短名访问。编译器根据用到的名字载入标准库。显式的 \cmd{import} 可以给标准库指定别名，也用于导入项目自己的模块和第三方库。
+
+下面是一个两文件项目。在 \cmd{yproject.toml} 中登记模块路径，路径相对清单目录。应用项目也可以登记自己内部的模块。
+
+\begin{terminal}
+[project]
+name = "report"
+source = "src/main.y"
+target = "vm"
+strict_includes = true
+
+[modules]
+numbers = "lib/numbers.y"
+
+[tests.smoke]
+source = "src/main.y"
+stdout = "42\n"
+\end{terminal}
+
+\begin{terminal}
+export int twice(int value) {
+    return value * 2;
+}
+\end{terminal}
+
+将上段保存为 \cmd{lib/numbers.y}，下段保存为 \cmd{src/main.y}。
+
+\begin{terminal}
+import numbers as nums;
+import std.io as io;
+
+int main() {
+    io::println(nums::twice(21));
+    return 0;
+}
+\end{terminal}
+
+\begin{terminal}
+yc check
+yc run
+yc test
+\end{terminal}
+
+\expect{运行输出 42，冒烟用例通过。}
+
+\Verb|#include <stdio.y>| 和 \Verb|#include "local.y"| 用于包含已有 Y 源码。用 \cmd{include_dirs} 或 \cmd{-I} 设置 Y 文件搜索路径。模块通过 \cmd{export} 公开接口，内部可以继续使用文本包含。两个依赖公开了同名模块时，可用 \cmd{import "package-name"::numbers as nums;} 指明来源。
+
+\section{把代码发布为本地 Y 库}
+在应用目录执行下列命令，在旁边生成带公开模块和冒烟用例的库。
+
+\begin{terminal}
+yc init ../measure --library
+yc lib add ../measure
+yc lib tree
+yc lib why measure
+yc lib lock
+yc check --locked
+\end{terminal}
+
+\cmd{[dependencies]} 保存直接依赖，Y 在构建时读取传递依赖。将库打成 \cmd{.ylib} 后即可按包添加。包可携带模块源码、本地依赖及原生资料。
+
+\begin{terminal}
+yc lib pack --project ../measure -o measure.ylib
+yc lib add measure.ylib --update
+yc lib lock
+yc lib check
+\end{terminal}
+
+提交清单和 \cmd{y.lock.json}，接收方用 \cmd{yc lib sync --bundle measure.ylib} 恢复。来自本机路径的依赖也需要随项目提供。
+
+\section{版本选择和冲突}
+用 \cmd{1.2.0} 指定精确版本，或用 \cmd{^1.2.0} 和 \cmd{~1.2.0} 指定范围，分别允许同一主版本和 1.2 系列的兼容发布。逗号连接的条件都须满足。范围默认使用稳定版，显式写下 \cmd{>=1.2.0-rc.2, <1.2.0} 才会纳入对应 1.2.0 的预发行版。
+
+Y 一起求解同名库的直接和传递要求，选择能共存的版本并优先沿用满足条件的锁。用 \cmd{yc lib tree} 查看依赖，用 \cmd{yc lib why 库名} 查看引入路径。升级后用 \cmd{yc lib lock} 记录精确版本与内容摘要。
+
+\begin{terminal}
+[registry]
+index = "https://packages.example.org/y"
+
+[dependencies]
+measure = { version = "~1.2.0" }
+\end{terminal}
+
+将上面的地址换成团队镜像。\cmd{yc lib index} 可为已有包生成静态目录。\cmd{yc lib outdated} 列出直接依赖的更新候选，\cmd{yc lib lock --update} 重新选择允许的版本。
+
+\section{用一次重构理解三个不同的边界}
+假设统计工具原来把求和、打印和入口写在同一个文件。第一次重构只把求和函数移到另一个模块。此时要想清楚两件事。调用文件通过项目清单找到模块，而 \cmd{export} 决定模块外能看到哪些标识符。可以只导出稳定的函数，把临时辅助函数留在模块内部。调用者看见的一行导入声明，只有和该模块的公开声明连起来，才形成一个完整接口。
+
+第二次重构让另一项目也能用这个模块。此时要发布一个库，或把这个库的本地路径写进消费者的依赖表。模块名仍用于组织代码中的符号；库名、版本和来源负责在构建时取得对应实现。这两层常有相似的名字，但排查问题时应当分开看。缺少库时，先核对依赖、来源与锁文件。库已恢复且模块可导入，但某个公开函数用不了时，才检查模块名、导出声明和签名。一个库还可以提供多个模块，与消费者约定哪些公开入口适合长期使用。
+
+第三次重构让统计函数内部使用 C/C++ 库。对 Y 调用者来说，原先的调用入口仍然可以保持简洁。依赖的库要在自身约定中说明头文件、链接配置和必要的平台资源。这时模块接口、Y 依赖恢复、原生链接三步都可能出错。对于同一个“找不到”提示，先确认它在找模块、头文件还是原生链接符号，再修改对应配置。第~\ref{ch:native}~章展示原生边界，第~\ref{ch:delivery}~章将验证步骤整理为发布顺序。
+
+\section{什么算是接口变动}
+修改内部求和算法，只要公开函数的名称、参数与可观察行为仍符合约定，消费者可以继续使用原接口。增加可省略的参数通常比删除原参数更易于兼容。选择使用命名实参的消费者还依赖参数名。结果从“空数据返回零”改为“空数据返回错误”也属于行为变动，即便参数列表完全相同。版本选择约束和锁文件能帮助团队选定实现，接口是否兼容仍应由维护者用消费者场景验证。
+
+把工程规模扩大到多个库后，每个项目各自使用自己的一组清单和锁。一个消费者完成升级后，另一个消费者可以继续使用旧锁定的组合。若两者要共享一个可移植的发布包，需要明确使用哪份消费者清单构建。记录这些选择，能在问题出现时向同事说明“这次到底运行了哪一套实现”。

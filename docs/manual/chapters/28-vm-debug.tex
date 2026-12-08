@@ -1,0 +1,58 @@
+\chapter{用调试命令验证值和生命周期}\label{ch:vm-debug-lab}
+
+调试的目标应是验证一个可描述的假设。先决定在哪一行停住，再记录需要比较的变量。虚拟机调试器能用脚本输入命令，适合技术支持和持续回归。
+
+\section{用源码断点和单步读取中间值}
+
+该练习在 \cmd{compute} 内保留了两个局部变量。附带调试命令文件会在断点打印局部变量，跨过一行后再读 \cmd{total}。调试命令用文件输入，应用仍可用自己的标准输入。
+
+\noindent\cmd{debug_calc.y}
+
+\source{examples/workbook/debug_calc.y}
+
+\noindent\cmd{debug.commands}
+
+\source{examples/workbook/debug.commands}
+
+\begin{terminal}
+yc debug_calc.y --breakpoint debug_calc.y:3 \
+  --debug-commands debug.commands
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/vm-debug-sequence.txt}
+
+在执行赋值之前，局部变量可以是初始化的默认值。继续一步后，实测显示 \cmd{total} 的新值。调用栈的第一帧是当前函数，回到调用者可验证本次函数的入口参数。
+
+\section{用 Profile 分辨程序热点与实际耗时}
+
+\cmd{--profile} 给出按指令统计的 VM 执行计数。这组数据适合找频繁执行的路径和异常循环，原生程序运行时间仍应另行测量。下例的程序输出不变，计数摘要通过标准错误生成。
+
+\begin{terminal}
+yc debug_calc.y --profile
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/vm-instructions-profile.txt}
+
+计数只有和输入及编译选项一起记录才有意义。一个变化降低了 IR 指令数，可能仍要花相同的外部 I/O 时间。固定输入与执行方式，比较几次实际运行，再分析命中路径和未命中路径。
+
+\section{报告源码上多次重复执行的行}
+
+\cmd{--profile-source} 将计数映射到 Y 源码。输出为机器可读的 JSON，可和某版源码一起保留。先用包含小循环的程序观察每个行锚点出现的位置。
+
+\noindent\cmd{hot_sum.y}
+
+\source{examples/workbook/hot_sum.y}
+
+\begin{terminal}
+yc hot_sum.y --profile-source output/hot.json
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/vm-source-profile.txt}
+
+该结果给出指令计数与可定位的行。循环体的行通常执行多次，函数进入和返回也消耗指令。若报告落在被包含库内，可从应用调用点逐步向下检查。

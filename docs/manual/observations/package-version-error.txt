@@ -1,0 +1,3 @@
+yproject.toml: error: project selects library 'multiplier' from <示例工作簿>\packages\
+    multiplier\yproject.toml. It requires version '2.0.0', found '1.2.0'.
+[退出状态 1]

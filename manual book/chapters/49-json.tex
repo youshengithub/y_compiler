@@ -1,0 +1,73 @@
+\chapter{JSON 数据的结构、边界与输出}\label{ch:json-lab}
+
+JSON 的引号、值类型和容器层级是数据协议的一部分。直接用字符串拼接产生 JSON 可能漏掉必要转义，逐项解析也需要区分对象、键、数字与数组结束。Y 标准库提供了相应的读写工具。
+
+\section{直接输出基本值与数组}
+
+用 \cmd{json::stringify} 编码文本、整数、实数、布尔值和这些类型的一维数组或切片。函数返回拥有型文本，可在保存的文本仍有效时通过 \cmd{view()} 输出。下面分别编码一个有符号的零和一组水果名称。
+
+\source{examples/workbook/json_values.y}
+% yc-doctest: examples/workbook/json_values.y => observations/json-values.txt
+
+\source{observations/json-values.txt}
+
+直接传入浮点数时，负零输出为 \cmd{-0.0}，支持有符号零的消费者可以恢复其符号。非有限的浮点数会返回错误。要写 UTF-8 文件可用 \cmd{json::write_file(path, value)?}，完整编码并写入成功后才会替换目标文件。\cmd{json::parse_file} 能读取文件开头的 UTF-8 字节顺序标记，也可以读没有标记的 UTF-8。
+
+\section{构建一段结构化输出}
+
+先开始对象，再分别写入键和值。关闭对象后把完整内容复制到缓冲区。成功标志需要由后续读写逻辑解释，输出生成程序也应检查每个新字段是否符合当前容器状态。
+
+\noindent\cmd{json_output.y}
+
+\source{examples/workbook/json_output.y}
+
+\begin{terminal}
+yc run --vm json_output.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/json-write.txt}
+
+输出中的 \cmd{42} 是整数，\cmd{true} 是布尔值，消费者可以直接按对应的 JSON 类型读取。这里用整数数组持有文本键，长度按码点数处理。更长的输出或流式写入可以使用文件模式及显式提交步骤。
+
+\section{按事件扫描数组并累加数值}
+
+读取器逐个产生开始、数字、结束等事件。只有当前 token 是一个数值时，再调用数值解析。示例刻意只接受一组顶层整数，用状态和明确的容器边界验证数据。
+
+\noindent\cmd{json_events.y}
+
+\source{examples/workbook/json_events.y}
+
+\begin{terminal}
+yc run --vm json_events.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/json-events.txt}
+
+数组终点和全文终点分别检查，可以发现多余数据。自由结构的 JSON 可用事件类型和深度形成自己的解析状态。固定模式可以先写出允许的键与类型，再实现出错路径。
+
+\section{给 malformed JSON 保留位置}
+
+用一个末尾多逗号的数组测试读取器诊断。以下代码记录事件返回值和错误位置，随后以非零状态退出。这个故障样本适合留在解析器的回归测试里。
+
+\noindent\cmd{json_reject.y}
+
+\source{examples/workbook/json_reject.y}
+
+\begin{terminal}
+yc run --vm json_reject.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/json-reject.txt}
+
+应用可以把原始偏移映射到记录或文件中的行列，再给用户提示。长配置文件可采用读取器的文件模式，避免把整个文件内容放到固定长度数组。读取失败时仍应关闭文件资源并报告实际错误。
+
+\section{把写入顺序当作输出格式的状态机}
+生成对象时，先打开对象容器，之后为每个成员依次写入键和值，最后关闭容器。写入器的返回状态表示这一步是否完成。依据每个状态再前进，能明确区分哪一步没接受输入。如果最终拷贝到调用方的数组过小，紧接的输出动作也应停止。对于工具链，这是一个有意义的测试，因为后续的管道只希望收到一份完整的 JSON，而不是一个失去闭合符号的前缀。
+
+进程的标准输出适合作为结构化数据通道，标准错误用于描述失败位置。若程序需要在正常状态返回一个对象，测试可以先把输出交给 JSON 解析器，再断言对象中键和值的类型。诊断错误则可以断言非零退出状态。匹配整行文本有助于维护固定格式；使用结构断言能容许不影响接口的缩进或字段排列变化。选哪一种，要看调用者实际依赖的是文本表示还是对象语义。

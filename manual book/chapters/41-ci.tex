@@ -1,0 +1,74 @@
+\chapter{在 CI 里验证构建与发行文件}\label{ch:ci-lab}
+
+\section{检查手册的运行输出}
+
+从仓库根目录运行 \cmd{yc doctest "manual book"}，会执行手册中标记过的示例，比较退出状态、标准输出和错误输出。Windows 可加 \cmd{--target both --cc cl}，同时验证虚拟机和 MSVC 原生程序。
+
+在 LaTeX 源码的注释中，用 \verb|% yc-doctest: examples/workbook/yield_lines.y =>| 接 \cmd{observations/yield-lines.txt} 指定源码与输出记录，标记写成一行。路径相对于手册目录，示例的工作目录也是手册目录。输出不一致会报告实际输出，并返回非零退出状态。更新示例后，从实际运行结果更新记录，再验证一次。
+
+持续集成让每次改动接受同样的验证。对有原生依赖的项目，运行器应安装对应平台的工具链并恢复锁。生成物还有独立的检查，包括测试 XML、应用清单和真正可启动的目录。
+
+\section{把本地能运行的步骤变成 CI 顺序}
+
+下面是一组与平台无关的命令。先建立状态，再验证静态检查、动态测试与可交付资源。开始之前需要有由团队维护的离线发行目录与两份锁。
+
+\begin{terminal}
+yc sync --from-directory dist --check-native
+yc env run --locked -- fmt --check .
+yc env run --locked -- check --native --locked
+yc env run --locked -- test --locked --junit output/junit.xml
+yc env run --locked -- build --locked -o output/application
+\end{terminal}
+
+{\small\color{ymuted}Linux 干净目录运行这条流程的测试摘录}
+
+\source{observations/ci-smoke-report.txt}
+
+每条命令的作用不同，失败时报告相应阶段。项目锁保证恢复来源，格式与检查保证源码通过基本质量门槛，测试保证行为，发布保证交付输入完整。应用入口应在部署所需工作目录另行运行一次。
+
+\section{读取 JUnit 作为可审查产物}
+
+保留测试原始退出状态，也可以用 Python 汇总报告。这个例子用标准库读取报告中每个套件的总数和失败数，供更上层的 CI 页面或发布登记使用。
+
+\noindent\cmd{junit_summary.py}
+
+\source{examples/workbook/junit_summary.py}
+
+\begin{terminal}
+cd projects/test-report
+yc test --junit output/results.xml
+python ../../junit_summary.py output/results.xml
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/ci-junit-summary.txt}
+
+测试用例继续使用 \cmd{yc test} 的退出状态控制流水线。XML 汇总可以显示每类用例的总数。若需要分析故障，用报告保留实际源码路径、诊断和失败原因。
+
+\section{读取应用清单并验证资源摘要}
+
+应用目录的 \cmd{application.json} 含发布内容标识。下方 Python 小工具核对中间文件 SHA-256，适合用来判断本地复制或归档之后有无意外变化。输入是刚发布的整个目录。
+
+\noindent\cmd{verify_application.py}
+
+\source{examples/workbook/verify_application.py}
+
+\begin{terminal}
+python verify_application.py output/application/<published-directory>
+\end{terminal}
+
+将命令的目录参数换成 \cmd{yc build} 报告的真实路径。摘要检查保留完整性证据。动态链接和功能成功仍由实际启动验证。发布时把脚本日志、版本锁和正式目录用同一任务编号关联，便于追踪。
+
+\section{平台矩阵完成各自的最终确认}
+
+至少在交付承诺覆盖的平台运行本机编译和应用测试。供 Windows 使用的 DLL 布局和 Linux 系统包要求不完全相同。按目标分别上传应用目录，并用适当的 Shell 命令启动。若使用交叉执行，明确测试机器与工具的架构。
+
+清理失败任务时保留测试和诊断日志。不要把新旧依赖锁混在同一个恢复目录。发布失败后从同一冻结来源重跑，或建立新的版本并更新输入摘要。
+
+\section{让失败日志说明流程停在哪一层}
+还原环境之前失败，需要保留离线目录、环境锁和平台标签。还原成功后静态检查失败，需要保留项目清单、绑定头文件和诊断文本。测试失败要说明实际输出或退出状态偏离了哪条契约。发布目录生成了但无法在目标机启动时，则应保存发布清单和运行机的错误。可以让流水线按这些界限分别命名任务，接手者先从失败的那一层开始查，前面已经通过的步骤就成为排除项。
+
+XML 汇总适合快速浏览结果，退出状态适合控制后续步骤。应用清单的摘要则用于跟踪文件。三者回答不同问题。测试报告可以证明某份输入曾被某次构建接受，摘要可以确认被复制的文件仍与发布物一致，实际启动可以验证目标机的运行条件。归档时保留这些证据之间的关联。例如记录目标平台、构建配置、源提交和库锁对应哪一个应用目录，再把对应的测试报告放在同一次发布条目下。
+
+增加平台任务时，至少有一组业务用例在每个平台上相同。平台有自己的动态库、GUI 或文件名约定时，再为这些行为补各自的用例。共享合同用于比较逻辑输出，平台专属合同用于验证真实装配。由此可以分清一次 Windows 失败是否真表示业务逻辑失败，还是 Linux 上本来就不会经过的 DLL、路径或调试器环节。

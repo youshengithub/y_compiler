@@ -1,0 +1,57 @@
+\chapter{语言服务、补全与项目自动化}\label{ch:lsp-lab}
+
+IDE 通过语言服务请求符号、诊断、类型提示和格式化。大多数日常使用只需安装 VSIX 并打开 Y 项目。维护者也可以启动 CLI 的 \cmd{lsp} 子命令，与服务握手，以确认工作区环境和编译器命令是否正确。
+
+\section{用初始化请求探测已实现的服务}
+
+以下样例发送一个最小的 JSON-RPC 初始化请求，随后读取服务声明的功能。它通过标准输入输出与本地 \cmd{yc lsp} 进程通信。脚本支持已安装的 \cmd{yc} 或源码工作区的 \cmd{main.py} 两种入口。
+
+\noindent\cmd{lsp_probe.py}
+
+\source{examples/workbook/lsp_probe.py}
+
+\begin{terminal}
+python lsp_probe.py yc
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/lsp-initialize.txt}
+
+每条消息先发送字节长度，再送 UTF-8 JSON 正文。文件中的中文导致字节数与码点数不同，所以用编码后的 \cmd{len(payload)}。这一步验证了语言服务入口和公开能力，具体补全还依赖打开的源码、项目上下文与已安装的库。
+
+\section{用代码确认参数提示的输入位置}
+
+打开下方函数，在 \cmd{compute(width=4, ...)} 的第二个参数处输入 \cmd{he}，编辑器可建议尚未填的参数名。提交版本中保留能完整编译的调用，让它作为手工与持续回归样本。
+
+\noindent\cmd{named_completion.y}
+
+\source{examples/workbook/named_completion.y}
+
+\begin{terminal}
+yc run --vm named_completion.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/lsp-case-program.txt}
+
+编辑器测试还可以覆盖已填参数不会重复建议、命名参数与构造、重载、跨行调用等组合。命令行证明示例的语言行为，具体 UI 操作需要在正在使用的编辑器配置中确认。
+
+新版语言服务对循环也能提供内联提示。例如对一个二维实数数组，\cmd{for (auto index, ref row in samples)} 会显示 \cmd{index: int} 和 \cmd{row: real[2]}。头部跨行书写时同样可以取得类型提示。引用变量对应原数组的当前行，适合核对迭代变量的关系。
+
+\section{统一 IDE 与命令行项目环境}
+
+在编辑器确认当前选中的编译器和 build profile。用秒级可复现的终端命令比较输出，不必凭高亮判断工具链状态。以下设置示意通过具体的 Python 调用安装版编译器。
+
+\begin{terminal}
+{
+  "y.compiler.command": "python",
+  "y.compiler.arguments": ["-P", "-m", "ycompiler"],
+  "y.compiler.useProjectEnvironment": true,
+  "y.compiler.buildProfile": "debug",
+  "editor.inlayHints.enabled": "on"
+}
+\end{terminal}
+
+当前项目如果尚无 \cmd{debug} 配置，可在清单中添加或临时清空这个设置。保存一个选择清楚的默认配置后，在 \cmd{yc check --build-profile debug} 复验。先保持编辑器候选功能与构建运行一致，再按团队需求增加自定义任务。

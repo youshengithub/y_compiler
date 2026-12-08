@@ -1,0 +1,52 @@
+yc hot_sum.y --profile-source output/hot.json
+30
+文件 output/hot.json
+{
+  "total_instructions": 66,
+  "instruction_counts": {
+    "MOV": 23,
+    "ADD": 10,
+    "JMP": 6,
+    "LESS": 6,
+    "JPIF": 6,
+    "MUL": 5,
+    "ALLOC": 2,
+    "NOP": 1,
+    "FRAME": 1,
+    "CALL": 1,
+    "OUTNUM": 1,
+    "TEXT": 1,
+    "TOUT": 1,
+    "RET": 1,
+    "EXIT": 1
+  },
+  "max_stack_depth": 10,
+  "source_lines": [
+    {
+      "path": "hot_sum.y",
+      "line": 5,
+      "instructions": 5
+    },
+    {
+      "path": "hot_sum.y",
+      "line": 7,
+      "instructions": 2
+    },
+    {
+      "path": "hot_sum.y",
+      "line": 3,
+      "instructions": 1
+    },
+    {
+      "path": "hot_sum.y",
+      "line": 4,
+      "instructions": 1
+    },
+    {
+      "path": "hot_sum.y",
+      "line": 8,
+      "instructions": 1
+    }
+  ],
+  "unmapped_instructions": 56
+}

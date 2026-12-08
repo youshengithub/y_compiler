@@ -1,0 +1,2 @@
+src\private_attempt.y:3:8: error: module 'numbers' does not export 'factor'
+[退出状态 1]

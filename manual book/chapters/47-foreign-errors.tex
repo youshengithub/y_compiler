@@ -1,0 +1,77 @@
+\chapter{C 与 C++ 统一错误值的案例}\label{ch:foreign-errors-lab}
+
+原生接口的失败表达方式各不相同。一个 C 函数用状态码和输出指针，另一个 C++23 函数用 \cmd{std::expected<int,int>}。本章把两者包装成 Y 的 \cmd{Result<int>}，使应用用同一个捕获类型处理。
+
+\section{准备具有明确失败约定的两份接口}
+
+C 函数只在状态为零时写入结果，拒绝不适用的负值和乘法范围。C++ 的例子则在运行时用 \cmd{unexpected(8)} 表达不可计算的除法。两个签名分别依赖 C 和 C++23 工具链。
+
+\noindent\cmd{native_result/checked.h}
+
+\source{examples/workbook/native_result/checked.h}
+
+\noindent\cmd{native_result/checked.c}
+
+\source{examples/workbook/native_result/checked.c}
+
+\noindent\cmd{native_result/measure.hpp}
+
+\source{examples/workbook/native_result/measure.hpp}
+
+在 C 接口中，调用者先判断 \cmd{native_status}，成功后才读输出值。C++ 函数只在有值时返回计算结果。接口语义明确之后，绑定可以生成外层 Y 函数，不要求下游每次都重复相同转换。
+
+从接口到应用有两处成功判定。C 先返回一个整数状态，在状态为零时才允许读输出参数。C++ 先检查 \cmd{expected} 有没有值，再读值或错误载荷。直接把某个整数定义为“失败返回值”会让正常结果与错误混在同一个范围。包装层保留原本的两条分支，同时让应用能通过统一的 \cmd{Result<int>} 读取它们。原始接口、转换规则和业务判断在示例中各有放置位置。
+
+\section{分别生成外层模块和保持类型契约}
+
+状态生成命令告知参数 2 是输出指针，并由整数状态判断成功。C++ 参数使用头文件公开的 \cmd{expected}，生成器按选中的原生函数创建 Y 返回记录和模块函数。下方源码包随附已生成文件，便于在有 C++23 支持但尚未配置 libclang 的主机上先构建。
+
+\noindent\cmd{native_result/c_bindings.y}
+
+\source{examples/workbook/native_result/c_bindings.y}
+
+\noindent\cmd{native_result/cpp_bindings.y}
+
+\source{examples/workbook/native_result/cpp_bindings.y}
+
+\begin{terminal}
+yc bind-header checked.h --symbol checked_double \
+  --pointer-arg checked_double:2=out --status-result checked_double \
+  --export checked_double=twice -o c_bindings.y
+yc bind-header measure.hpp --cpp-standard 23 --symbol measure::divide \
+  --export measure::divide=share -o cpp_bindings.y
+\end{terminal}
+
+C 失败码和 C++ 错误类型的内容都转成 \cmd{std.result.Error}。如果错误码属于两个不同领域，外层应用可再提供自己的业务错误类型或在日志中保存接口来源。这里保留不同整数编号，便于从示例输出辨认路径。
+
+对 C 代码，\cmd{--pointer-arg checked_double:2=out} 告诉生成器第 2 个参数的写入方向。\cmd{--status-result} 则让 Y 包装函数在读输出槽位前验证状态。C++ 接口用 \cmd{present} 判断桥接值的当前分支。比较两份生成文件时，可以分别追踪失败路径上是否读取了成功结果，以及原始错误码是否原样到达调用者。
+
+\section{通过同一个捕获分支验证三条路径}
+
+项目清单启用 C++23，同时把 C 文件交给原生工具链编译。用单个主程序先计算一次成功值，再分别触发 C 和 C++ 的失败。三次调用都在最近的 \cmd{catch} 范围内。
+
+\noindent\cmd{native_result/yproject.toml}
+
+\source{examples/workbook/native_result/yproject.toml}
+
+\noindent\cmd{native_result/main.y}
+
+\source{examples/workbook/native_result/main.y}
+
+\begin{terminal}
+cd native_result
+yc check --native
+yc run --native
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/cross-language-catch.txt}
+
+运行结束返回成功，表示三条预期路径都已处理。如发生未预料的错误，可在 \cmd{catch} 中检查编号并返回非零状态。C++ 语言异常转换成原生日志的方式与 \cmd{std::expected} 的错误值不同。这里处理的是包装成 \cmd{Result} 的可预期失败。
+
+实测第一行 \cmd{21} 对应 21 先加倍再除以 2。第二轮传给 C 的是负值，\cmd{twice(value)?} 已发生失败，所以这一轮尚未执行 \cmd{share}。第三轮先成功加倍，随后 C++ 看到除数为零，返回错误 8。两条错误最终进到同一个捕获块，但在不同调用点发生。用这一顺序可以从三行输出反推控制流。真实应用若碰到两个来源都返回同一数字，应另外保存错误来源或在适当边界转换成领域错误。
+
+Windows/MSVC 与 Linux/GCC 的实际运行输出一致。Linux 的绑定生成使用 libclang 19，检查和链接都按工程选用的 C++23 工具链完成。
+
+如果迁移这个案例时找不到 \cmd{std::expected}，先分别确认绑定解析和项目构建所采用的 C++ 标准，以及标准库头文件是否包含这个类型。生成声明需要能解析原生接口，构建应用还要让实际 C++ 编译器实例化接口，因而两处可能在不同时间暴露问题。应用中的 \cmd{catch} 处理已进入运行流程的业务错误，头文件缺失和编译用的标准版本错误要根据构建诊断解决。

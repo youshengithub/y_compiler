@@ -1,0 +1,10 @@
+
+[library]
+name = "right"
+version = "1.1.0"
+
+[modules]
+right = "lib/module.y"
+
+[dependencies]
+core = { path = "../core", version = "~1.4.0" }

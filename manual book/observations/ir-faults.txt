@@ -1,0 +1,8 @@
+yc check --from-ir invalid_ir.ir
+invalid_ir.ir:3:8: error: ADD expects 2 operand(s), got 1
+[退出状态 1]
+yc check --from-ir trap_ir.ir
+[退出状态 0]
+yc run --vm --from-ir trap_ir.ir
+y runtime: IR instruction 1: division by zero
+[退出状态 1]

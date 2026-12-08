@@ -1,0 +1,4 @@
+yc run --vm local_work_group.y
+30
+yc run --native local_work_group.y
+30

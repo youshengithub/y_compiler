@@ -24,9 +24,13 @@ class UrlComponentCodec{
     int points[4096];
 
     // Encode an individual component as UTF-8 bytes with reserved bytes escaped.
-    int encode(int input[1024], int count, int output[12289], int capacity){
-        if(count<0 || count>1024 || capacity<0){return URL_CODEC_INVALID;}
-        int size;size=utf8_encode(input,count,bytes,4096);
+    int encode(const int input[], int count, int output[], int capacity){
+        if(count<0 || count>1024 || count>len(input) || capacity<0 || capacity>len(output)){
+            return URL_CODEC_INVALID;
+        }
+        int source[1024];
+        if(count>0 && array_move_view(source,input[:count])!=count){return URL_CODEC_INVALID;}
+        int size;size=utf8_encode(source,count,bytes,4096);
         if(size<0){return URL_CODEC_INVALID;}
         int required;required=0;
         int i;
@@ -51,8 +55,10 @@ class UrlComponentCodec{
     }
 
     // Decode percent-escaped bytes and keep bare ASCII, including a plus sign.
-    int decode(int input[12288], int count, int output[4097], int capacity){
-        if(count<0 || count>12288 || capacity<0){return URL_CODEC_INVALID;}
+    int decode(const int input[], int count, int output[], int capacity){
+        if(count<0 || count>12288 || count>len(input) || capacity<0 || capacity>len(output)){
+            return URL_CODEC_INVALID;
+        }
         int i;int end;int byte;int hi;int lo;
         i=0;end=0;
         while(i<count){

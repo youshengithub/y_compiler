@@ -1,0 +1,84 @@
+\chapter{从本地库源码到可传递的包}\label{ch:package-lab}
+
+一个包把模块源文件和声明的包内资料聚合起来。下游可以依赖本机路径进行联合开发，也可以使用打包后的 \cmd{.ylib} 发布固定版本。这里完成库自身测试、打包、项目安装、锁定和离线检查。
+
+\section{给上游模块一个明确的公开入口}
+
+示例库 \cmd{multiplier} 位于 \cmd{packages/multiplier}，以模块形式公开整数缩放。包版本采用 1.2.0，应用在另一个目录声明该库。清单的作用是给依赖管理器一个可核对的名字和版本，并带着它定位模块源码。
+
+\noindent\cmd{packages/multiplier/yproject.toml}
+
+\source{examples/workbook/packages/multiplier/yproject.toml}
+
+\noindent\cmd{packages/multiplier/lib/module.y}
+
+\source{examples/workbook/packages/multiplier/lib/module.y}
+
+\noindent\cmd{packages/multiplier/tests/smoke.y}
+
+\source{examples/workbook/packages/multiplier/tests/smoke.y}
+
+\begin{terminal}
+cd packages/multiplier
+yc test
+yc lib pack -o ../multiplier.ylib
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/package-producer.txt}
+
+用公开模块本身做冒烟测试比直接调用库内部函数更接近下游的使用方式。升级实现时应复跑这条测试。\cmd{.ylib} 文件保存包的资料和摘要，安装动作会校验内容并将路径登记进应用清单。
+
+联合开发时，路径依赖让上游工作树的变化可以立即进入下游。它适合修改库和应用的同一次实验，也会带来一个变量，目录中的文件可能在清单版本号保持原样时已经改变。打包把选中的资料冻结为一个可传递文件。给别人复现旧问题时，应提供当时的包，或说明怎样取得同样的源码及发布资料。
+
+\cmd{yc test} 在上游项目运行，检查上游清单声明的行为。\cmd{lib pack} 随后组织可供下游使用的资料。若库自己的测试通过，下游安装后仍找不到模块，先对照打包内容与库清单中的模块路径和名称，再检查应用的导入。上游测试所在的工作树通常比正式包包含更多文件。
+
+\section{下游从包安装、锁定并执行}
+
+下面的应用调用上游库，启动前从应用目录安装前一节产生的 \cmd{multiplier.ylib}。已有路径依赖时可按所用安装形式更新。演示记录根据每条命令退出状态获取输出。
+
+\noindent\cmd{packages/consumer/yproject.toml}
+
+\source{examples/workbook/packages/consumer/yproject.toml}
+
+\noindent\cmd{packages/consumer/main.y}
+
+\source{examples/workbook/packages/consumer/main.y}
+
+\begin{terminal}
+cd packages/consumer
+yc lib pack --project ../multiplier -o ../multiplier.ylib
+yc lib add ../multiplier.ylib
+yc lib lock
+yc lib tree
+yc lib why multiplier
+yc run --locked
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/package-consumer.txt}
+
+这两个命令解释的是不同问题。\cmd{tree} 展示整体依赖关系。\cmd{why} 展示某个名字通过哪些直接依赖进入应用。把包和锁都放进交接目录后，接收方可在干净应用源码目录用 \cmd{yc sync --bundle 路径} 复原依赖。
+
+输出中安装时出现的 \cmd{multiplier 1.2.0} 证明应用找到了一个可登记的包。\cmd{lib lock} 把当前选择写成后续可核对的记录。\cmd{run --locked} 最后核对已经取得的依赖并运行应用，得到 \cmd{42}。拿着这个单独的数字只能确认当前例子执行正确。把它和安装、锁定记录一起保存，接收者才知道执行的是哪个库。
+
+\section{拒绝错误版本的已有路径依赖}
+
+下面的测试项目声明需要 2.0.0，但是旁边的实际库清单仍是 1.2.0。即使接口刚好相同，清单仍需满足明确写出的版本约束。这使应用升级行为保持可解释。
+
+\noindent\cmd{packages/badconsumer/yproject.toml}
+
+\source{examples/workbook/packages/badconsumer/yproject.toml}
+
+\begin{terminal}
+cd packages/badconsumer
+yc check
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/package-version-error.txt}
+
+修复时可选与当前路径实际版本相符的范围，或安装确实提供 2.0.0 的包。版本范围体现调用者需要的兼容承诺，不能靠改清单来掩盖行为差异。对升级后的库先运行自己的用例，再运行下游的测试。

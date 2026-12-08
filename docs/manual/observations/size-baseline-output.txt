@@ -1,0 +1,4 @@
+yc run --vm size_subject.y
+结果 42
+yc run --native size_subject.y
+结果 42

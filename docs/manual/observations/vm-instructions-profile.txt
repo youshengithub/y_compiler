@@ -1,0 +1,4 @@
+42
+{"total_instructions": 25, "instruction_counts": {"MOV": 5, "NOP": 3, "JMP": 2, "FRAME
+    ": 2, "CALL": 2, "ALLOC": 2, "RET": 2, "PUSH": 1, "MUL": 1, "ADD": 1, "OUTNUM": 1,
+     "TEXT": 1, "TOUT": 1, "EXIT": 1}, "max_stack_depth": 18}

@@ -1,0 +1,6 @@
+yc test
+PASS valid
+PASS invalid
+yc test --target both
+PASS valid
+PASS invalid

@@ -1,0 +1,102 @@
+\chapter{泛型、默认参数与类型推导}\label{ch:generic-lab}
+
+先辨认类型来自哪里。实参的静态类型、显式泛型实参、默认表达式，以及赋值或返回值的目标类型分别提供信息。接口重用时可写出具名泛型来描述相互关联的参数。纯粹局部的重复可以交给 \cmd{auto}。
+
+\section{构造参数推导泛型类}
+
+\cmd{Box(5)} 与 \cmd{Box(1.25)} 根据构造参数分别产生整数与实数版本。用一个简单的方法返回被保存的值，可观察两个实例各自保有的静态类型。函数的具名泛型也可以从参数本身得到类型。
+
+\noindent\cmd{generic_box.y}
+
+\source{examples/workbook/generic_box.y}
+
+\begin{terminal}
+yc run --vm generic_box.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/generic-box.txt}
+
+实参能清楚提供推导信息时，省略类型实参能让调用保持短小。需要影响转换时，把类型写在调用处。例如此处的 \cmd{twice<real>(4)} 明确请求实数运算。显示结果仍可能打印为 \cmd{8}，可在 VS Code 查看 \cmd{auto} 的内联类型提示。
+
+\section{默认表达式与命名参数求值}
+
+用具体的函数调用观察参数求值顺序。调用方按书写顺序求值实参，之后按声明的参数位置传值。默认表达式可以引用前面的参数，只在该参数省略时参与。
+
+\noindent\cmd{named_defaults.y}
+
+\source{examples/workbook/named_defaults.y}
+
+\begin{terminal}
+yc run --vm named_defaults.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/named-defaults.txt}
+
+\cmd{trace} 保存书写顺序 3、1，编码得到的位次则按函数定义排列。默认的中间参数取 \cmd{first + 1}。当不同参数含义相似，命名参数能增加可读性。重载有相近形状时，参数名和标量类型一起决定可用匹配。
+
+泛型或 \cmd{auto} 参数也遵循同一套求值规则。下面的量程校正有整数和实数两种重载。省略 \cmd{reading} 时，编译器根据实参或默认的 \cmd{input} 推导类型，再选择校正函数。直接给出 \cmd{reading} 时，该位置使用调用方给的值。
+
+\source{examples/workbook/auto_defaults.y}
+% yc-doctest: examples/workbook/auto_defaults.y => observations/auto-defaults.txt
+
+\source{observations/auto-defaults.txt}
+
+\section{同名的普通方法和泛型方法}
+
+固定参数的方法可以同时提供一种常用类型的普通实现和一份泛型实现。编译器先在可访问的普通候选中查找匹配。普通候选都不适用时，再从实参推导同名泛型。下面整数调用得到 \cmd{12}，实数调用保留小数并得到 \cmd{1.75}。
+
+\source{examples/workbook/method_fallback.y}
+% yc-doctest: examples/workbook/method_fallback.y => observations/method-fallback.txt
+
+\source{observations/method-fallback.txt}
+
+同样的选择规则适用于参数写成 \cmd{input=1.5} 和来自后面声明的函数返回值。需要显式选择泛型实现时，可在方法名后写出类型参数。
+
+在泛型类的固定方法中，如果默认表达式包含显式泛型用法，省略该实参时才展开相应表达式。已经给出的实参直接使用调用方传入的值。编辑器中的签名提示、悬停和跳转会指向最终选中的声明。实参尚未写完时，编辑器会用已知的形参名和类型缩小候选范围。
+
+\section{目标类型传给嵌套调用}
+
+结果类型仅在返回位置出现时，可以通过接收者补足。将无参泛型嵌入只接受同一类型的 \cmd{echo}，再在调用处写具体目标类型，检查推导如何跨过一层调用。
+
+\noindent\cmd{target_types.y}
+
+\source{examples/workbook/target_types.y}
+
+\begin{terminal}
+yc run --vm target_types.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/target-types.txt}
+
+赋值左侧的 \cmd{real} 提供了补足泛型的上下文。显式写 \cmd{initial<int>()} 后，整数运算的规则自然保留。排查推导错误时，从最深的调用写出显式类型最便于定位，也能帮助区分推导与数值转换。
+
+\section{缺少类型信息时的可操作诊断}
+
+删除左侧显式接收类型，并让泛型函数仍只有返回类型含有 \cmd{T}。这是最小的失败用例，适合自动检查源码诊断。
+
+\noindent\cmd{missing_type.y}
+
+\source{examples/workbook/missing_type.y}
+
+\begin{terminal}
+yc check missing_type.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/missing-type.txt}
+
+从声明可以看到初值函数没有携带实参。改成 \cmd{int selected = initial();} 或 \cmd{auto selected = initial<int>();} 后，类型来源明确。选择对团队读代码更直接的版本。
+
+\section{把一次推导写成约束关系}
+\cmd{initial<T>()} 没有实参，单独看调用时缺少关于 \cmd{T} 的输入。示例的外层 \cmd{echo} 要求自己的参数类型与返回类型相同。第一行的目标是计算实数结果，编译器据此补足嵌套调用所需信息，最终走实数除法，得到四点五。第二行明确指定 \cmd{initial<int>()}，九和二作为整数参加除法，得到四。两次命令共享函数定义，变化来自调用现场提供的类型信息。实际排查时，在推导链的某个位置写出显式类型，再观察错误是否转移到下一层调用。
+
+命名实参的例子可以从两个角度计算。按书写顺序，先运行 \cmd{mark(3)}，再运行 \cmd{mark(1)}，日志数值因此是三十一。按函数的形参位置，第一项取一，第二项由已确定的第一项计算成二，第三项取三，得到一百二十三。随后 \cmd{encode(7)} 省略两个位置，使用八与零，得到七百八十。这解释了为什么调用顺序、形参顺序与缺省计算应分别维护。若要新增一个默认值，厘清它依赖前面哪个形参，再为省略和显式传入各保留一条测试。
+
+公开函数签名能向使用者传递约束。两个参数都写成同一个 \cmd{T}，读者会预期它们在接口中保持同一类型关系。分别使用两个类型参数时，可以在函数体里决定如何组合或转换它们。给中间变量全部写上 \cmd{auto} 仍然可读，前提是调用处已有足够明确的契约。若错误提示同时指向转换与推导，可以先在调用处明确类型，再单独检查转换是否受接口允许。

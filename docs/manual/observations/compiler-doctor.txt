@@ -1,0 +1,8 @@
+yc --version
+y_compiler 0.1.309
+yc doctor --check-native --json
+  "host": "x86_64-windows",
+  "target": "x86_64-windows",
+    "c": "ok",
+    "cpp": "ok"
+  "nativeCheckMode": "compile-link-run"

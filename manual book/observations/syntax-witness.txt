@@ -1,0 +1,4 @@
+yc check syntax_witness.y
+[退出状态 0]
+yc run --vm syntax_witness.y
+10

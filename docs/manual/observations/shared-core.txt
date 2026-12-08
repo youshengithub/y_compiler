@@ -1,0 +1,12 @@
+yc lib tree
+left 1.0.0
+  core 1.4.2
+right 1.1.0
+  core 1.4.2 (shared)
+yc lib why core
+left 1.0.0 -> core 1.4.2
+right 1.1.0 -> core 1.4.2
+yc lib lock
+y.lock.json
+yc run --locked
+30

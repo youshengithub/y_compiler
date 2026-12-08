@@ -1,0 +1,7 @@
+
+[library]
+name = "core"
+version = "1.4.2"
+
+[modules]
+core = "lib/module.y"

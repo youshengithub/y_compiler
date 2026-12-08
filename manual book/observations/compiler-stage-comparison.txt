@@ -1,0 +1,8 @@
+yc tiny_ir.y --target ir -o output/tiny.ir
+IR: output\tiny.ir
+yc run --vm --from-ir output/tiny.ir
+42
+yc tiny_ir.y --target c -o output/tiny.c
+C: output\tiny.c
+yc check --native tiny_ir.y
+[退出状态 0]

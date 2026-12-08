@@ -1,0 +1,3 @@
+{"severity": "error", "path": ".\\numbers.y", "line": 3, "column": 12, "message": "und
+    efined variable 'missing'"}
+[退出状态 1]

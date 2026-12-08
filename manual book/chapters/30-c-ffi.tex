@@ -1,0 +1,72 @@
+\chapter{C 原生接口、整数宽度和边界错误}\label{ch:c-ffi-lab}
+
+C 头文件描述原生函数的真实签名。Y 的 \cmd{extern c} 声明为调用者建立类型约束，运行时可针对固定宽度整数进行范围检查。这个实验用标准库与一个自有小函数一起展示接口检查和构建。
+
+\section{从标准头文件调用 abs}
+
+标准 C 函数 \cmd{abs} 接受 \cmd{int}。这个实验选择 32 位 \cmd{i32} 签名，并用已在主流 Windows 和 Linux 上匹配的工具链验证。Y 中公开的名称可与外部符号相同，也可用 \cmd{as} 为应用提供更清楚的调用名。
+
+\noindent\cmd{c_abs.y}
+
+\source{examples/workbook/c_abs.y}
+
+\begin{terminal}
+yc check --native c_abs.y
+yc run --native c_abs.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/c-abs.txt}
+
+小整数可以在调用时准确转换。跨库界面优先检查头文件中的有符号性和宽度。遇到平台相关类型时，可让 \cmd{bind-header} 针对当前目标选择正确的映射，再用目标工具链核对。
+
+阅读声明时先区分 Y 函数名、原生符号与它的参数类型。Y 模块可以在 \cmd{as} 前把名字改成更适合调用者的形式，原生端仍要提供 \cmd{as} 后面对应的定义。即使链接找到了同名的 C 符号，还需要头文件能让实际编译器核对签名。整数宽度、有符号性和调用约定都属于这段契约。
+
+\section{在原生调用前捕获无法表示的大整数}
+
+这次传入比 \cmd{i32} 最大值大 1 的数。Y 源码里的 \cmd{int} 能容纳它，原生签名里的 \cmd{i32} 不能。\cmd{yc check} 可看到声明有效，实际执行则会给出参数边界诊断。
+
+\noindent\cmd{c_abs_too_large.y}
+
+\source{examples/workbook/c_abs_too_large.y}
+
+\begin{terminal}
+yc check c_abs_too_large.y
+yc run --native c_abs_too_large.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/c-i32-overflow.txt}
+
+若输入确实需要 64 位，应调用头文件中与该宽度匹配的函数并申明相应签名。对可能超出整数范围的业务参数，可在进入 C 之前给用户更具体的错误。标准 C 的 \cmd{abs} 自身还对最小负数存在无法表示的结果，应用接口可对这种值单独分支。
+
+输出里的 \cmd{foreign argument 1 out of range for i32} 说明失败发生在进入 \cmd{abs} 以前。首部的 IR 指令号定位运行时检查，随后两行把问题追到 Y 调用点及其调用者。\cmd{yc check} 返回 0 是因为声明和表达式在 Y 类型层面成立。只有实际传值时，后端才按外部签名约束这个数。生产模块可先检查应用级输入，再将可预期的问题表达为适合调用方处理的错误值。
+
+\section{把团队自有 C 源码与 Y 一起编译}
+
+自有 C 实现和头文件可放在应用目录旁，通过 \cmd{--native-source} 或清单配置加入构建。此函数计算半值，用于验证有符号数经过 C 的返回路径后回到 Y。源码可独立编译，库作者能用自己的 C 工具检查它。
+
+\noindent\cmd{native_c/measure.h}
+
+\source{examples/workbook/native_c/measure.h}
+
+\noindent\cmd{native_c/measure.c}
+
+\source{examples/workbook/native_c/measure.c}
+
+\noindent\cmd{native_c/main.y}
+
+\source{examples/workbook/native_c/main.y}
+
+\begin{terminal}
+cd native_c
+yc run --native --native-source measure.c main.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/c-source-link.txt}
+
+最后一个结果来自 C 实现的向零截断规则。把算法迁移到 Y 时应核对负数运算语义。对于只负责绑定的模块，则应以原生实现的契约编写下游用例，并在 Windows 与 Linux 都测试。

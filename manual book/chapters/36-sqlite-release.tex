@@ -1,0 +1,58 @@
+\chapter{笔记应用的下游验证与发布}\label{ch:sqlite-delivery}
+
+下游只接入两个已经打好的 Y 包。提示语、查询语句和应用对输入资源的要求留在应用中。本章给出清单、主程序、实际输出和缺少数据文件的失败路径。
+
+\section{应用目录与 Unicode 资产名称}
+
+发布清单把 SQLite 样本的数据文件映射到应用运行时的名字。示例源使用八位十六进制 Unicode 转义表达文件名中一个补充平面的码点。Y 源字面量和 TOML 映射经解码指向同一个文件名。
+
+\noindent\cmd{capstone/notes/yproject.toml}
+
+\source{examples/workbook/capstone/notes/yproject.toml}
+
+\noindent\cmd{capstone/notes/main.y}
+
+\source{examples/workbook/capstone/notes/main.y}
+
+先查询文件是为了确认配置给出一个已有数据库。SQLite 某些打开方式会创建新文件，应用需要根据需求选择正确的打开参数或先检查路径。这里应用在进入库调用前报告缺少资源，因此失败测试还应验证没有意外新建文件。
+
+\section{安装两个包并在两台机器复跑}
+
+要重现，先取得上一章对应的 SQLite 与 fmt 库包，把它们放在应用父目录。接着生成样本数据库并登记依赖。构建前的 \cmd{check --native --locked} 验证锁、新的 Y 源和 C/C++ 适配。发布程序从输出目录运行。
+
+\begin{terminal}
+python make_fixture.py
+yc lib add ../sqlite.ylib
+yc lib add ../fmt.ylib
+yc lib lock
+yc sync --bundle ../sqlite.ylib --bundle ../fmt.ylib
+yc check --native --locked
+yc build --locked
+\end{terminal}
+
+{\small\color{ymuted}Windows/MSVC 与 Linux/GCC 独立发布目录实测输出}
+
+\source{observations/notes-release.txt}
+
+在成功发布后，Windows 产物由应用目录中的 \cmd{notes.exe} 启动。Linux 由 \cmd{./notes} 启动。两者都读取同一结构的样本数据库。Windows 交付目录附带 SQLite DLL，Linux 使用为目标环境声明的系统库。检查清单里记录的 ABI 与本机一致。
+
+\section{没有资源时报告准确的失败}
+
+在新建的测试目录只复制可执行文件和必要动态库，保留缺少数据库的状态，再从该目录运行。这个步骤用的是独立临时副本，避免改变原始发行目录。
+
+{\small\color{ymuted}缺少数据库时的实测诊断}
+
+\source{observations/notes-missing.txt}
+
+错误字段里保存的应用代码是 2。通过错误结果结束入口时，Y 报告进程失败状态 1。测试应按这个接口约定分别核对错误消息与进程状态。检查新目录时也应确认无空数据库出现。发布步骤只看文件是否存在并不足够，至少应跑通一次正常业务与一次有预期的故障。
+
+\section{拆分可测试的查询和格式化接口}
+
+先把 SQL 文本放入一个具名函数返回 \cmd{text}，测试该函数代表的查询目的。随后将查询结果与格式化拆成两个接口。可以在 VM 测纯 Y 的标题、参数校验和文件路径选择。使用 SQLite 的原生测试再核验实际数据和资源清理。
+
+对数据库演进，记录建库迁移的最低版本并在打包时校对测试库。真正部署到用户数据上的程序应备份或采用迁移事务。这里发行的是只用于随手册验证的合成数据，三条记录和故障样例适合留在回归测试。
+
+\section{从 SQL 结果到可交给用户的应用输出}
+统计查询把许多底层工作收敛成一个结果。程序先按启动约定定位数据库，再通过 SQLite 的接口准备并执行查询，随后读取结果列并格式化给用户。末尾得到的“记录 3 条”同时依赖路径、数据库内容、原生库和格式化逻辑。要单独验证 SQL 结果，可以固定一份只有三条记录的合成数据库。要验证交付物，则在只包含发布目录所列文件的环境启动应用，让它读同一份数据。这样的检查可把装配错误和查询错误分开。
+
+需要为错误测试设计更小的对照组。把数据库资源从一个发布副本拿走，保留应用与它依赖的原生库，然后执行相同启动命令。程序若明确报告找不到数据库，说明它走到了应用的检查路径。进程连入口都到不了时，先核对系统加载器是否找到了原生依赖。目录里的文件名使用 Unicode 时，还应从生成地复制到真实部署路径再启动一次，把压缩、传输或解压的行为也纳入观察。

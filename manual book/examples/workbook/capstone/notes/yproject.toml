@@ -1,0 +1,15 @@
+
+[project]
+name = "notes"
+source = "main.y"
+target = "native"
+strict_includes = true
+
+[native]
+cache_dir = ".y/cache"
+
+[native.targets.x86_64-windows]
+compiler = "cl"
+
+[assets]
+"笔记 \U0001F34E.db" = "fixtures/notes.db"

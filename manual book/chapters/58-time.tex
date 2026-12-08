@@ -1,0 +1,68 @@
+\chapter{时间戳、UTC 和可移植的业务输入}\label{ch:time-lab}
+
+持久化时间需求应说明时间尺度、单位和时区。Y 的 UTC 工具可以在 Unix 毫秒与 UTC 日历表示间转换。用固定时刻做跨平台测试，可以避开本机时区设定和当前系统时钟。
+
+\section{把明确格式的 UTC 文本复现成同一输出}
+
+输入使用包含三位毫秒的 UTC 时间。读取后打印字段，再格式化回标准文本，则可同时检查语法、日历有效性和序列化。这个采样使用闰年的 2 月 29 日。
+
+\noindent\cmd{utc_roundtrip.y}
+
+\source{examples/workbook/utc_roundtrip.y}
+
+\begin{terminal}
+yc run --vm utc_roundtrip.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/utc-roundtrip.txt}
+
+三位毫秒的前导零由格式化恢复。给第三方 API 发时间时，应核对它需要秒还是毫秒，是否允许显式时区偏移。这个解析接口定位固定格式的 UTC 文本，不应假设它能理解任意本地时间字符串。
+
+\section{观察 Unix 纪元与无效日历日期}
+
+从零毫秒得到 Unix 纪元的 UTC 表示，再尝试解析一个普通年份的 2 月 29 日。拒绝不满足日历规则的值是转换层的重要契约。
+
+\noindent\cmd{utc_validation.y}
+
+\source{examples/workbook/utc_validation.y}
+
+\begin{terminal}
+yc run --vm utc_validation.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/utc-epoch-invalid.txt}
+
+Epoch 示例把时间单位和原点变成可复查的测试。日期解析器报告失败时，调用者可以返回带字段名和行号的错误。若应用接受不同格式，可以先按输入约定归一化，再用同一时间转换接口。
+
+\section{带固定时区偏移的时间}
+
+\cmd{time::parse_iso} 可以读取带 \cmd{Z} 或分钟偏移的时间文本，返回统一的 Unix 毫秒数。示例的时间比 Unix 纪元早 10 毫秒。格式化成 UTC 和东五区半的时间后，会显示两个不同的日期。它们表示同一个时刻。
+
+\source{examples/workbook/time_offsets.y}
+% yc-doctest: examples/workbook/time_offsets.y => observations/time-offsets.txt
+
+\source{observations/time-offsets.txt}
+
+\cmd{time::format_iso} 的偏移量以分钟表示，允许的范围是负 1439 到正 1439。零使用 \cmd{Z}，小数部分固定为三位。解析整秒或一至三位小数。超出毫秒精度、缺少时区或无效日历日期会返回错误。业务需要按地区处理夏令时时，可使用 \cmd{std.zoneinfo} 查询给定时刻；固定偏移本身没有地区规则。
+
+\section{实际运行耗时使用单调时间}
+
+日历时间用于展示日志和记录时间戳。测量一次调用耗时时，可以使用系统的单调毫秒读数做差，避免日历时钟被调整时造成误判。这个用例测试两个相邻读数之间的可观察关系。
+
+\noindent\cmd{monotonic_probe.y}
+
+\source{examples/workbook/monotonic_probe.y}
+
+\begin{terminal}
+yc run --vm monotonic_probe.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/monotonic-check.txt}
+
+相邻调用的差值可为零，因为计量单位是毫秒。较快的代码应把多次操作组合进测量窗口，并记录输入规模。定时轮询时用明确的等待预算，系统墙钟通常用于报告任务发生的时刻。

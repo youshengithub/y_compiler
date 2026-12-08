@@ -1,0 +1,56 @@
+\chapter{安装与第一个程序}\label{ch:start}
+
+\section{选择需要的工具}
+Y 的编译器运行在 Python 3.11 或更新版本上。安装本地 wheel 或在源码根目录安装项目后，可直接调用 \cmd{yc}。只运行 Y 虚拟机（VM）时，标准库示例只需要 Python。构建原生程序时，再准备目标平台的 C/C++ 工具链。
+
+\begin{terminal}
+python --version
+python -m pip install .
+yc --version
+\end{terminal}
+
+离线安装时把 \cmd{.} 换成本地发行目录中的 \cmd{.whl} 文件。源码检出中也可以用 \cmd{python main.py --version} 检查版本，并把后续命令的 \cmd{yc} 替换为 \cmd{python /path/to/main.py}。Windows 若使用 \cmd{py -3}，安装与执行应指向同一个 Python 环境。终端说找不到 \cmd{yc} 时，先用 \cmd{python -m ycompiler --version} 验证 Python 已安装该包，再检查该环境的脚本目录是否在 \cmd{PATH}。
+
+\section{运行一个文件}
+把下面的代码用 UTF-8 保存为 \cmd{hello.y}。本手册源码的 \cmd{examples/hello.y} 里也有同一份程序。
+
+\source{examples/hello.y}
+
+\begin{terminal}
+yc check hello.y
+yc run --vm hello.y
+\end{terminal}
+
+\expect{终端输出“你好，Y！”，程序以状态 0 退出。}
+
+\cmd{import} 选择标准库模块，\cmd{as io} 设置局部模块名。\cmd{io::println} 是公开函数。\cmd{u8"..."} 产生 UTF-8 \cmd{text}。只有声明的源文件可把 \cmd{main} 作为入口。若文件同时有顶层执行语句，默认按脚本运行。这两种写法适合不同场景，应用示例使用显式 \cmd{main}。
+
+向程序传参时，用 \cmd{--} 标记编译器参数的结束，例如 \cmd{yc run hello.y -- apple}。读取参数的完整例子见第~\ref{ch:data}~章。
+
+书中带行尾反斜线的命令采用 Bash 续行形式。在 PowerShell 中可以把这些行合成一条命令，保留中间的参数和空格。明确写有 \cmd{.exe} 的示例面向 Windows。
+
+书内的“实测记录”默认取自 Windows 的命令行验证。Linux、跨平台和 VS Code 记录会注明环境。仅用于解释配置或操作顺序的示意命令按正文说明准备依赖，实测记录里的路径可能随机器变化。
+
+\section{创建应用目录}
+一个项目把入口、目标、包含路径和测试的预期结果放进 \cmd{yproject.toml}。从空目录建立一个 VM 项目，再在其中检查、运行和测试。
+
+\begin{terminal}
+yc init hello-y
+cd hello-y
+yc check
+yc run
+yc test
+\end{terminal}
+
+要生成原生应用模板，改用 \cmd{yc init hello-native --native --vscode}。\cmd{--vscode} 同时创建 \cmd{.vscode/launch.json}。原生模板的冒烟用例需要本机 C 工具链，可先执行 \cmd{yc doctor --check-native} 确认环境。
+
+\section{选对检查与运行命令}
+\begin{description}
+  \item[\cmd{yc check}] 检查 Y 源码。它不会执行应用，也不会生成应用产物。对没有项目的单文件加文件名。
+  \item[\cmd{yc check --native}] 还会编译和链接临时原生程序，用于核对 C/C++ 绑定与链接依赖。
+  \item[\cmd{yc run --vm}] 在 VM 中运行。适合快速试写语言和标准库代码。
+  \item[\cmd{yc run --native}] 编译并运行本机程序。调用原生 C/C++ 库的示例走这条路径。
+  \item[\cmd{yc build hello.y}] 输出一个原生可执行文件。省略文件名时，会从项目清单发布含资源的应用目录。
+\end{description}
+
+\cmd{yc doctor --check-native} 面向工具链，分别编译、链接并在目标为本机时运行 C、C++ 小程序。\cmd{yc check --native} 面向实际项目，能定位该项目特有的头文件或链接问题。

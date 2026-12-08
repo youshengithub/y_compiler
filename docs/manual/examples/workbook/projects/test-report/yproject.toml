@@ -1,0 +1,16 @@
+
+[project]
+name = "report-test"
+source = "main.y"
+target = "vm"
+
+[tests.valid]
+source = "main.y"
+args = ["21"]
+stdout = "42\n"
+
+[tests.invalid]
+source = "main.y"
+args = ["word"]
+status = 7
+stdout = ""

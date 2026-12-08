@@ -1,0 +1,15 @@
+yc test --target vm
+PASS valid
+PASS invalid
+PASS upper_limit
+PASS lower_limit
+PASS overflow
+PASS underflow
+
+yc test --target both
+PASS valid
+PASS invalid
+PASS upper_limit
+PASS lower_limit
+PASS overflow
+PASS underflow

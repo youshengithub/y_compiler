@@ -1,0 +1,6 @@
+yc run --vm -- fixtures/good.txt
+items=3; total=42
+yc run --vm -- fixtures/bad.txt
+invalid line 2
+Y error 3: 金额不是有效整数
+[退出状态 1]

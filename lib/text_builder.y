@@ -2,6 +2,8 @@
 #define __TEXT_BUILDER_Y__
 
 #include <string.y>
+#include <memory.y>
+#include <utf8.y>
 
 class StringBuilder{
     int cells[1024];
@@ -22,22 +24,31 @@ class StringBuilder{
     }
 
     // The count includes any zero scalars in the input span.
-    int append(int points[1024], int count){
-        if(count<0){return -1;}
+    int append(const int points[], int count){
+        if(count<0 || count>len(points)){return -1;}
         if(count>1023-used){return -2;}
-        int i;int point;
-        for(i=0;i<count;i++){
-            point=points[i];
-            if(point<0 || point>1114111 || (point>=55296 && point<=57343)){return -1;}
+        for(int i=0;i<count;i++){
+            if(utf8_width(points[i])<0){return -1;}
         }
-        for(i=0;i<count;i++){cells[used+i]=points[i];}
+        if(count>0 && array_move_view(&cells[used],points[:count])!=count){return -1;}
+        used+=count;
+        return count;
+    }
+
+    int append(text value){
+        int count=len(value);
+        if(count>1023-used){return -2;}
+        for(auto index,auto point in value){cells[used+index]=point;}
         used+=count;
         return count;
     }
 
     int append_char(int point){
-        int single[1];single[0]=point;
-        return this.append(single,1);
+        if(used>=1023){return -2;}
+        if(utf8_width(point)<0){return -1;}
+        cells[used]=point;
+        used++;
+        return 1;
     }
 
     int append_int(int value){
@@ -47,11 +58,10 @@ class StringBuilder{
     }
 
     // Copy the full span and a trailing zero, returning the scalar count.
-    int copy_to(int output[1024], int capacity){
+    int copy_to(int output[], int capacity){
         if(capacity<0){return -1;}
-        if(capacity<=used){return -2;}
-        int i;
-        for(i=0;i<used;i++){output[i]=cells[i];}
+        if(capacity<=used || len(output)<=used){return -2;}
+        if(used>0 && array_move(&output[0],&cells[0],used)!=used){return -1;}
         output[used]=0;
         return used;
     }

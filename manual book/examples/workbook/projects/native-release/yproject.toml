@@ -1,0 +1,19 @@
+
+[project]
+name = "quick-report"
+source = "main.y"
+target = "native"
+
+[native]
+cache_dir = ".y/cache"
+
+[profiles.release.native]
+optimization = "s"
+
+[assets]
+"report.txt" = "fixtures/source.txt"
+
+[tests.smoke]
+source = "smoke.y"
+target = "native"
+stdout = "42\n"

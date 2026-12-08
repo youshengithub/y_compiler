@@ -1,0 +1,7 @@
+yc build -o output/application
+output\application\quick-report-x86_64-windows-5a9778af94620ec2
+文件 output/application/quick-report-x86_64-windows.json
+{
+  "directory": "quick-report-x86_64-windows-5a9778af94620ec2",
+  "program": "quick-report.exe"
+}

@@ -1,0 +1,80 @@
+\chapter{格式化、位置与语义诊断}\label{ch:fmt-lab}
+
+格式检查适合放在编译之前，但两者各自回答不同的问题。格式化器按语句块和括号关系调整缩进，编译器核对声明、类型和使用规则。一个排版正确的程序仍可能存在未声明的变量。
+
+\section{从一段混合缩进的代码得到标准排版}
+
+下面的小程序可以运行，但其中的块没有统一缩进。先运行只读检查，再对实验副本运行 \cmd{--write}，最后确认输出结果保持 42。项目目录检查会跳过若干生成目录和隐藏目录。
+
+\noindent\cmd{style_unformatted.y}
+
+\source{examples/workbook/style_unformatted.y}
+
+\begin{terminal}
+yc fmt --check style_unformatted.y
+yc fmt --write style_unformatted.y
+yc run --vm style_unformatted.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/style-format.txt}
+
+续行与语句块两种缩进可在输出文件中分别观察。对已有仓库宜先用 \cmd{--check} 查看影响范围，再在可审查的改动中运行 \cmd{--write}。编辑器格式化和 CLI 共用 Y 的格式化器。
+
+先确认原文件是否符合格式，再看写回后有哪些文本变化，最后用同样输入验证程序行为。常见工作流是在本机主动格式化并审查文本差异，在 CI 中用只读方式发现遗漏。若某次格式化意外影响宏或字符串，先保存变更前后的最小文件，再用同样的入口和参数执行两份源码。
+
+\section{将 JSON 诊断送给自动工具}
+
+发生编译错误时，文本诊断供终端阅读，JSON 诊断供工具寻找位置。这个用例使用未声明的变量。可在脚本中读取文件、行和列，连接编辑器跳转或 CI 错误标记。
+
+\noindent\cmd{unknown_count.y}
+
+\source{examples/workbook/unknown_count.y}
+
+\begin{terminal}
+yc check --diagnostic-format json unknown_count.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/structured-check.txt}
+
+工具可以处理每条 JSON 诊断，无需猜测终端文案。显示版面上的折行仅为了方便阅读。从工具采集时应直接读取未经排版的标准错误。在修复一个先发错误后，重新检查通常可以减少由它引起的后续诊断。
+
+结构化记录中的 \cmd{path}、\cmd{line} 和 \cmd{column} 可以定位到 \cmd{pending} 的使用处。编辑器若要转成自己的文本位置，还应遵循编辑器协议的行列编号和字符单位。带中文或表情的相同行号值得单独验证。终端长行折行属于显示效果，读取 JSON 时应从命令的原始输出取得完整记录。
+
+\section{给编译期配置一个可解释的失败}
+
+缺少必需的 Y 包含文件时，严格检查会指向相应的预处理位置。描述依赖时，建议写清楚路径属于当前项目、包含目录还是安装的库。下面用一个不存在的头文件练习排查。
+
+\noindent\cmd{missing_include.y}
+
+\source{examples/workbook/missing_include.y}
+
+\begin{terminal}
+yc check --strict-includes missing_include.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/strict-include-check.txt}
+
+若文件就在项目的 \cmd{include/} 目录，可通过清单中的 \cmd{include_dirs} 或临时 \cmd{-I} 添加。若它是库公开接口，优先确认相应库已经被添加和锁定。把临时搜索路径固化进项目之前，先在干净目录验证它也有效。
+
+这里出现的缺失文件是 Y 预处理要读取的源码。原生 \Verb|#include c "sample.h"| 和 C++ 对应指令则由原生工具链按另一组搜索配置解析。看到包含错误时，先确认是哪一种指令发出的诊断。修改了正确一层的配置后，用干净工作目录重试，能发现上一轮运行碰巧借用的本地路径。
+
+\section{以同一份文件验证不同的格式规则}
+
+想使用两个空格缩进时可用 \cmd{--indent 2}。在源码很短的小项目中，先试一个文件并查看差异，再在配置中把选定规范传播给编辑器。下面的实测记录只对当前案例目录中的副本写回。
+
+\begin{terminal}
+yc fmt --write --indent 2 style_unformatted.y
+yc fmt --check --indent 2 style_unformatted.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/style-width.txt}
+
+格式检查通过只说明代码符合这组缩进规则。接口可读性仍受命名、文件边界和错误处理结构影响。将格式、编译和程序用例作为三道可以独立运行的检查，问题会更容易定位。

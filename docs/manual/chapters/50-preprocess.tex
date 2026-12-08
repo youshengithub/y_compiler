@@ -1,0 +1,72 @@
+\chapter{宏、预处理和可读的源码边界}\label{ch:preprocess-lab}
+
+预处理用于兼容已有包含文件，也常用于选择构建时配置。它处理文本和条件，所以对业务常量可优先选择具名类型、模块或显式构建配置。使用宏时给它明显的作用域名称，并保留能检查每条分支的用例。
+
+\section{包含保护和一份条件配置}
+
+把可被多个文件包含的定义放进带保护的文件。再用 \cmd{#if} 校验启用功能时使用的值。这个实验两次包含同一文件，观察后续程序仍拥有一次定义。
+
+\noindent\cmd{preprocess/settings.y}
+
+\source{examples/workbook/preprocess/settings.y}
+
+\noindent\cmd{preprocess/main.y}
+
+\source{examples/workbook/preprocess/main.y}
+
+\begin{terminal}
+cd preprocess
+yc check main.y
+yc run --vm main.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/preprocess-include.txt}
+
+保护宏的用途在于文本包含。跨模块的公开边界由 \cmd{export} 和清单表达。只需要给一个模块调用时保留的业务配置，优先在函数或对象参数中传递。
+
+\section{由明确的构建消息解释缺少条件}
+
+当一份包含文件需要特定宏，使用 \Verb|#error| 给出具体原因。源码检查能指出宏检查所在的文件。下面短例用模拟功能标记代表团队工程里的构建条件。
+
+\noindent\cmd{preprocess/prerequisite.y}
+
+\source{examples/workbook/preprocess/prerequisite.y}
+
+\noindent\cmd{preprocess/fail.y}
+
+\source{examples/workbook/preprocess/fail.y}
+
+\noindent\cmd{preprocess/pass.y}
+
+\source{examples/workbook/preprocess/pass.y}
+
+\begin{terminal}
+yc check fail.y
+yc run --vm pass.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/preprocess-failure.txt}
+
+在读取错误日志时区分入口的文件和真正发现前置条件缺失的包含文件。显式列出哪一个构建 profile 或哪一个头文件定义该条件，能减少后续排查。
+
+\section{宏和 UTF-8 字符串的相互作用}
+
+可以用测试确认引号内的字面量按原文本解释。以下程序把同一个可见拼写分别写在宏展开位置和文本内部。调用处的宏参数仍应明确自身的括号规则。
+
+\noindent\cmd{preprocess/literals.y}
+
+\source{examples/workbook/preprocess/literals.y}
+
+\begin{terminal}
+yc run --vm literals.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/preprocess-literal.txt}
+
+文本中的拼写仍为 \cmd{LIMIT}，标识符被替换成数字常量。若将 SQL 或带宏符号的格式模板放进源文件，可用多行文本保存其原本排版，再用诊断表确认出错位置。

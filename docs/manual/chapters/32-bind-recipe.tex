@@ -1,0 +1,64 @@
+\chapter{把头文件绑定变成可维护的配方}\label{ch:bind-lab}
+
+生成绑定适用于接口数量增多、头文件经常更新、或多个开发机需要同一组生成参数时。选择可以公开给应用的函数，明确语言、宏、包含路径和目标平台，再记录生成入口。
+
+\section{对 C 与 C++ 生成不同的声明}
+
+前两章分别提供了 C 和 C++ 头文件。下列命令在 Linux 的 libclang 与 GCC 工具链组合上运行过。C 的 \cmd{scale.h} 公开定长 32 位函数，C++ 的 \cmd{scale.hpp} 公开同命名空间的两种数值重载。可从手册的 \cmd{examples/native_scale} 重现。
+
+\begin{terminal}
+yc bind-header scale.h --symbol scale_by_three -o scale_bind.y
+yc bind-header scale.hpp --symbol demo::measure::combine -o scale_cpp.y
+\end{terminal}
+
+{\small\color{ymuted}Linux 生成的声明摘录}
+
+\source{observations/bind-observed.txt}
+
+第一条声明使用 C 符号。后两条选择 C++ 重载。整数重载可映射到原生平台的 \cmd{c_int}。浮点重载映射为 \cmd{real}。生成器按自动编号给出不同的 Y 名称，调用方可以选其中明确需要的版本。
+
+\section{调用生成声明并链接真实实现}
+
+把下面的 \cmd{generated_binding_consumer.y} 复制到 \cmd{examples/native_scale}，与刚生成的两份 Y 绑定放在一起。项目清单已经列出两个原生源文件。构建时工具链会根据真实头文件验证声明。
+
+\noindent\cmd{generated_binding_consumer.y}
+
+\source{examples/workbook/generated_binding_consumer.y}
+
+\begin{terminal}
+yc build generated_binding_consumer.y --project . --cc gcc -o generated-use
+./generated-use
+\end{terminal}
+
+{\small\color{ymuted}Linux 原生运行输出}
+
+\source{observations/bind-linked.txt}
+
+变更头文件和源码目录后，重新运行绑定生成和原生检查。代码中的 Python 手工编辑、列类型改名和绑定生成是不同工作。对公开模块可给生成标识起一个稳定的外层名字，避免调用者依赖重载编号。
+
+\section{把共同生成参数放进项目清单}
+
+项目可在清单中为绑定生成命名配方。示意配置登记一份 C++ 头文件、需要处理的函数和输出路径。把实际的路径改成当前项目所用文件，从项目根目录启动。
+
+\begin{terminal}
+[bindings.scale]
+language = "cpp"
+header = "include/measure.hpp"
+symbols = ["manual::measure::combine"]
+prefix = "metrics"
+output = "lib/generated_metrics.y"
+\end{terminal}
+
+随后可运行 \cmd{yc bind-header --binding scale}，在应用模块里选择是否公开生成接口。已有 CMake 或其他构建工具产出的 \cmd{compile_commands.json} 可以通过 \cmd{--compile-db} 复用编译标志。按翻译单元定位编译数据库的条目，头文件读取环境要与实际编译保持一致。
+
+\section{规划主动筛选、报错和自动生成的范围}
+
+从第三方库接入时，先选几个能打通基本流程的符号，再把其它接口按值、缓冲区、对象方法和回调分类。生成过程中保留不能映射的诊断，再决定哪一层设计薄接口。下列命令应使用实际的工程路径和目标配置。
+
+\begin{terminal}
+yc bind-header include/measure.hpp --all --skip-unsupported -o all.y
+yc bind-header include/measure.hpp --symbol manual::measure::combine -o api.y
+yc check --native --project .
+\end{terminal}
+
+生成器的输出是可审查的 Y 文件。检查编译会发现签名、头文件和链接输入的变化。需要识别回调生命周期或输出参数方向时，直接从头文件一个 \cmd{void *} 无法得到足够信息，应参考 API 契约并提供绑定选项或薄适配。

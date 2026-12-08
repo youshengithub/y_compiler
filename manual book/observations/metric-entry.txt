@@ -1,0 +1,8 @@
+yc check
+[退出状态 0]
+yc run
+42
+yc run --entry alternate
+30
+yc test
+PASS smoke

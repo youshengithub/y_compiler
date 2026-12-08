@@ -1,0 +1,6 @@
+
+[project]
+source = "main.y"
+
+[dependencies]
+multiplier = { path = "../multiplier", version = "2.0.0" }

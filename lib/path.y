@@ -2,6 +2,7 @@
 #define __PATH_Y__
 
 #include <system.y>
+#include <path_rules.y>
 
 #define PATH_INVALID_COMPONENT -1
 #define PATH_SHORT_BUFFER -2
@@ -21,20 +22,14 @@ int path_append_component(int path[4096], int length, int capacity, int name[256
     if(windows==1){separator=92;}
     int extra;extra=0;
     if(length>0){
-        if(path[length-1]!=47 && (windows==0 || path[length-1]!=92)){extra=1;}
-        // "C:leaf" stays relative to the current directory on drive C.
-        if(windows==1 && length==2 && path[1]==58 &&
-           ((path[0]>=65 && path[0]<=90) || (path[0]>=97 && path[0]<=122))){extra=0;}
+        extra=path_rules::needs_separator(path[0],path[length-1],length,windows);
     }
     if(count>capacity-length-1-extra){return PATH_SHORT_BUFFER;}
 
     int i;int point;
     for(i=0;i<count;i++){
         point=name[i];
-        if(point<=0 || point>1114111 || (point>=55296 && point<=57343) || point==47){
-            return PATH_INVALID_COMPONENT;
-        }
-        if(windows==1 && (point==92 || point==58)){return PATH_INVALID_COMPONENT;}
+        if(path_rules::valid_point(point,windows)==0){return PATH_INVALID_COMPONENT;}
     }
     if(extra==1){
         path[length]=separator;

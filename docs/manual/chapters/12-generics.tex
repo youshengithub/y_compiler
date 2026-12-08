@@ -1,0 +1,75 @@
+\chapter{泛型、默认参数与类型推导}\label{ch:generic-lab}
+
+先辨认类型来自哪里。实参的静态类型、显式泛型实参、默认表达式，以及赋值或返回值的目标类型分别提供信息。接口重用时可写出具名泛型来描述相互关联的参数。纯粹局部的重复可以交给 \cmd{auto}。
+
+\section{构造参数推导泛型类}
+
+\cmd{Box(5)} 与 \cmd{Box(1.25)} 根据构造参数分别产生整数与实数版本。用一个简单的方法返回被保存的值，可观察两个实例各自保有的静态类型。函数的具名泛型也可以从参数本身得到类型。
+
+\noindent\cmd{generic_box.y}
+
+\source{examples/workbook/generic_box.y}
+
+\begin{terminal}
+yc run --vm generic_box.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/generic-box.txt}
+
+实参能清楚提供推导信息时，省略类型实参能让调用保持短小。需要影响转换时，把类型写在调用处。例如此处的 \cmd{twice<real>(4)} 明确请求实数运算。显示结果仍可能打印为 \cmd{8}，可在 VS Code 查看 \cmd{auto} 的内联类型提示。
+
+\section{默认表达式与命名参数求值}
+
+用具体的函数调用观察参数求值顺序。调用方按书写顺序求值实参，之后按声明的参数位置传值。默认表达式可以引用前面的参数，只在该参数省略时参与。
+
+\noindent\cmd{named_defaults.y}
+
+\source{examples/workbook/named_defaults.y}
+
+\begin{terminal}
+yc run --vm named_defaults.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/named-defaults.txt}
+
+\cmd{trace} 保存书写顺序 3、1，编码得到的位次则按函数定义排列。默认的中间参数取 \cmd{first + 1}。当不同参数含义相似，命名参数能增加可读性。重载有相近形状时，参数名和标量类型一起决定可用匹配。
+
+\section{目标类型传给嵌套调用}
+
+结果类型仅在返回位置出现时，可以通过接收者补足。将无参泛型嵌入只接受同一类型的 \cmd{echo}，再在调用处写具体目标类型，检查推导如何跨过一层调用。
+
+\noindent\cmd{target_types.y}
+
+\source{examples/workbook/target_types.y}
+
+\begin{terminal}
+yc run --vm target_types.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/target-types.txt}
+
+赋值左侧的 \cmd{real} 提供了补足泛型的上下文。显式写 \cmd{initial<int>()} 后，整数运算的规则自然保留。排查推导错误时，从最深的调用写出显式类型最便于定位，也能帮助区分推导与数值转换。
+
+\section{缺少类型信息时的可操作诊断}
+
+删除左侧显式接收类型，并让泛型函数仍只有返回类型含有 \cmd{T}。这是最小的失败用例，适合自动检查源码诊断。
+
+\noindent\cmd{missing_type.y}
+
+\source{examples/workbook/missing_type.y}
+
+\begin{terminal}
+yc check missing_type.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/missing-type.txt}
+
+从声明可以看到初值函数没有携带实参。改成 \cmd{int selected = initial();} 或 \cmd{auto selected = initial<int>();} 后，类型来源明确。选择对团队读代码更直接的版本。

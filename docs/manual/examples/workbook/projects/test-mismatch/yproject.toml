@@ -1,0 +1,4 @@
+
+[tests.format]
+source = "main.y"
+stdout = "43\n"

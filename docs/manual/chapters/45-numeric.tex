@@ -1,0 +1,57 @@
+\chapter{整数范围、检查运算与实数转换}\label{ch:numeric-lab}
+
+算式是否成功并不只是编译问题。整数运算可能超出范围，实数永远受有效数字限制，整数循环终点也需要按范围约定处理。下面用可手工核对的边界值作练习。
+
+\section{带检查的整数算术保留原值}
+
+\cmd{checked_math.y} 提供通过返回状态报告算术结果的函数。它们通过可写引用接收结果位置。失败时让原结果保留，便于调用者决定替代值。下面同时观察成功乘法和溢出的加法。
+
+\noindent\cmd{checked_numbers.y}
+
+\source{examples/workbook/checked_numbers.y}
+
+\begin{terminal}
+yc run --vm checked_numbers.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/checked-numeric-ops.txt}
+
+当结果可能成为用户输入错误时，用 \cmd{Result} 将返回状态转为业务错误。普通整数算术的运行时溢出保留独立诊断，不适合拿来当正常控制流。
+
+\section{范围长度与反向迭代}
+
+\cmd{iter::range} 不会先把所有整数存入数组。本例重复遍历一个方向为负的范围，然后查询其长度。分别测试空范围、步长跨过终点和接近有符号数上界的情况。
+
+\noindent\cmd{range_upper.y}
+
+\source{examples/workbook/range_upper.y}
+
+\begin{terminal}
+yc run --vm range_upper.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/numeric-range-ends.txt}
+
+反向范围的终点仍然不包含。当步长无法向终点方向推进时，会得到空范围。临近有符号数上界的范围只有一个元素，停止后不会因计算下一项而乱入负数。
+
+\section{将实数转换为目标整数}
+
+\cmd{to_int} 在合理范围内向零截断。将有符号实数转换为统计桶或数组索引之前，检查期望规则。以下同时显示实数运算、向零截断与整数向下取整。
+
+\noindent\cmd{numeric_conversions.y}
+
+\source{examples/workbook/numeric_conversions.y}
+
+\begin{terminal}
+yc run --vm numeric_conversions.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/real-int-rule.txt}
+
+三种结果都符合各自的运算规则。移植已有函数时，应针对输入的符号和范围写成表驱动用例，把规则写出来。浮点结果可保留足够精度或在应用层按单位明确舍入。

@@ -1,0 +1,53 @@
+\chapter{修复流程与可复制的最小报告}\label{ch:triage-lab}
+
+问题报告的目标是让另一个人复现，或判断缺少何种输入。把环境、命令、源码、错误发生阶段和变更前后的观察放进一个小包。避免把无关的个人路径和工程机的私有配置一起发送。
+
+\section{用项目入口和单文件入口做对照}
+
+遇到“单独跑正常，项目里失败”的情形，先比较入口与加载配置。下方脚本从同一 \cmd{metric} 项目分别观测带项目清单的入口和显式改变入口时的输出。记录可直接附在问题描述中。
+
+\begin{terminal}
+cd projects/metric
+yc run --project .
+yc run --project . --entry alternate
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/triage-two-entries.txt}
+
+参数顺序和配置来源也是上下文。命令行覆盖入口不会改写项目清单。重复执行默认命令应获得原来的行为。诊断涉及锁时，分别保存清单与锁的最小副本，并删除无关库。
+
+\section{把环境信息缩减为必要字段}
+
+先生成 JSON 原生探针，然后只保留与故障直接相关的信息：Y 版本、宿主目标、目标 ABI、检查模式和两项探针状态。开发者可能还需要 C++ 标准、用了哪些系统包以及扩展版本。
+
+\begin{terminal}
+yc doctor --cc cl --check-native --json
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/triage-summary-os.txt}
+
+不同环境产生的报错不能直接比较，先找出两台机器实际使用的工具不同之处。如果只是一条锁未恢复，先清理复现场地再恢复。若探针均通过而项目失败，把工程侧的头文件、库选择和具体编译命令纳入报告。
+
+\section{用五项信息组织最小复现}
+
+下方是一张可直接填写的报告提纲。命令和输出最好用纯文本块，也可分开提供最小源码和输入文件。遇到编译失败时附实际标准错误，遇到运行错误时同时记录标准输出与进程状态。
+
+\begin{terminal}
+Observed behavior
+Expected behavior
+Exact commands and working directory
+Minimal source and data
+Host, target ABI, Y version and toolchain
+\end{terminal}
+
+对编辑器问题加上具体步骤、断点文件及行号、实际类型提示或缺少的选项。对编译问题加上 \cmd{yc check} 与 \cmd{yc check --native} 各自的结果，以及出错是本机还是交叉目标。先确认最小复现仍能观察到同一问题。
+
+\section{修复验证既要通过新用例，也要通过已有行为}
+
+若对语言设计或工具链做改动，复测被影响的边界。用 VM 与本机分别验证的案例可核对它们的输出和失败信息。安装包的测试应从独立目录和新的 Python 环境开始，避免从源码目录偶然导入了本地模块。
+
+提交修复结果时，记录跑过哪些平台及用例，保留能重跑的输入。尚未具备目标调试器或系统库时，明确哪些步骤只完成了构建或静态核对。后续验证者由此能从正确的阶段接手。

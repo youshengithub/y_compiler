@@ -1,0 +1,18 @@
+yc check --help
+                [--diagnostic-format {text,json}] [-o OUTPUT] [--cc CC]
+Check a Y source file or project without running it.
+  --native              also compile and link with the host C/C++ toolchain
+  --diagnostic-format {text,json}
+yc bind-header --help
+                      [--build-profile NAME] [--compile-db COMPILE_DB]
+                      [--status-result SYMBOL[=SUCCESS_CODE]]
+                      [--pointer-arg SYMBOL:POSITION=MODE]
+  --compile-db COMPILE_DB
+  --status-result SYMBOL[=SUCCESS_CODE]
+  --pointer-arg SYMBOL:POSITION=MODE
+yc lib --help
+usage: yc lib [-h] [--project PROJECT] [-o OUTPUT] [--json] [--update]
+              [--bundle BUNDLE] [--bundle-dir BUNDLE_DIR] [--index INDEX]
+  --update              replace an added declaration or resolve registry
+  --bundle-dir BUNDLE_DIR
+  --index INDEX         HTTP(S) base URL for a library catalog or locked

@@ -1,0 +1,71 @@
+\chapter{语法、类型与对象}\label{ch:language}
+
+\section{声明、表达式与控制流}
+Y 使用 C 风格的花括号和分号。用 \cmd{//} 写行注释，用 \cmd{/* ... */} 写块注释。声明写在使用它的作用域内。下面的例子定义带默认值的函数，并按命名参数调用它。已提供的实参按书写顺序求值，默认表达式只为省略的位置求值。
+
+\begin{terminal}
+int area(int width, int height = 2) {
+    return width * height;
+}
+
+int main() {
+    int total = 0;
+    for (int i = 0; i < 3; i++) {
+        if (i == 1) {
+            continue;
+        }
+        total += area(height=2, width=i);
+    }
+    outnum(total);
+    return 0;
+}
+\end{terminal}
+
+\expect{输出整数 4。\cmd{outnum} 自身无需添加换行。}
+
+分支用 \cmd{if}、\cmd{else}，计数循环用 \cmd{for}，条件循环用 \cmd{while}，也可用 \cmd{do ... while}。逻辑 \cmd{&&} 和 \cmd{||} 按从左到右的顺序短路求值。整型表达式在条件中以零为假。布尔值 \cmd{true} 和 \cmd{false} 更便于读者辨认。用括号明确混合运算的优先级。
+
+\section{常用类型和推导}
+\begin{description}
+  \item[\cmd{int}] 有符号 64 位整数。可写十进制、十六进制、八进制和二进制字面量。普通有符号整数运算遇到溢出会报错。
+  \item[\cmd{bool}] 布尔值。用在条件、标志和布尔返回值。
+  \item[\cmd{real}] 双精度实际数类型。用 \cmd{auto threshold = 2.5;} 推导 \cmd{real}。
+  \item[\cmd{text}] 带长度的 UTF-8 文本。用 \cmd{text name = "Y";} 或 \cmd{auto name = u8"Y";} 让文本类型明确。
+  \item[\cmd{T[N]}] 定长数组，例如 \cmd{int values[3];}。\cmd{len(values)} 得到元素数。固定多维数组以行优先布局。
+  \item[\cmd{auto}] 从初始化表达式推导静态类型，常用于局部变量、函数返回值和参数。写 \cmd{auto} 不会把值变成动态类型。
+\end{description}
+
+普通未带类型上下文的双引号字面量也兼容旧式含结尾零的整数数组。需要明确 UTF-8 文本时，用 \cmd{u8} 前缀或目标类型 \cmd{text}。与 C 互操作时要另外确认长度和零字节的约定。
+
+\cmd{auto} 可以保留数组形状、对象类型和函数签名。例如 \cmd{auto apply = &twice<int>;} 保存一个已选定参数类型的可调用函数。赋予一个新的函数时，其签名需一致。给接口显式写参数或返回类型，可以让读者直接了解边界。在赋值、调用和类型明显的局部表达式里交给推导。
+
+\section{类、命名空间与数组遍历}
+以下例子可以从手册的 \cmd{examples} 目录运行 \cmd{yc run --vm language.y}。类把状态和相关操作放在一起。构造用 \cmd{Meter<int>(0)}，初始化走 \cmd{init}。方法尾部的 \cmd{const} 表示只读接收者，\cmd{private} 字段留在类内部。
+
+先读类型定义。命名空间里的类负责累计数值，泛型函数负责读取数组长度或生成默认值。
+
+\source[firstline=1,lastline=40,numbers=left]{examples/language.y}
+
+入口把这些操作组合起来。整数范围提供增量，数组的索引决定元素值。
+
+\source[firstline=42,lastline=63,firstnumber=42,numbers=left,samepage=true]{examples/language.y}
+
+\begin{terminal}
+Sum=15; width=3; area=7.5
+Some=42; default=17
+\end{terminal}
+
+\cmd{namespace stats} 提供限定名。\cmd{import} 管理跨文件公开接口，\cmd{namespace} 组织一个程序中相关的符号。构造调用的实参也可推导可确定的类型参数。
+
+\cmd{for (auto step in iter::range(1, 6))} 遍历 1 到 5，终点不包含。第三个参数可指定步长，负步长用于逆向遍历，零步长会报错。对数组，\cmd{for (auto value in values)} 每次取出一个副本。\cmd{for (auto index, ref value in values)} 保留从零开始的下标，并通过引用修改原元素。
+
+\cmd{width(&samples)} 把定长数组作为引用传入，\cmd{N:int} 从形状中推导为 3。对公开接口，\cmd{const ref int values[3]} 既保留长度，也表明只读。调用时可写 \cmd{&values}。可写 \cmd{ref} 参数要求调用处显式取地址。低层整数地址与传统的无界数组参数留给确实需要它们的接口。
+
+\section{泛型与返回类型上下文}
+写 \cmd{T twice<T: numeric>(T value)} 可以在数值类型上复用同一个定义，调用 \cmd{twice(21)} 时由实参推导 \cmd{T}。有多个参数绑定同一个 \cmd{T} 时，各处推导出的类型应一致。可显式写 \cmd{twice<real>(21)} 指定期望类型。
+
+\cmd{auto area(auto width, auto height = 2)} 的两个参数独立推导。示例传入 \cmd{2.5} 和整数 \cmd{3}，返回类型是 \cmd{real}。若使用 \cmd{area(4)}，第二个参数的默认表达式参与推导。
+
+\cmd{int answer = initial()?;} 从接收类型得到 \cmd{T = int}，因此调用返回 \cmd{Result<int>}。如果局部变量使用 \cmd{auto}，可以在右侧写出类型实参 \cmd{initial<int>()?}。
+
+当编译器报告无法推导时，先检查最内层调用是否有实参、明确的接收类型或泛型默认值。类型别名如 \cmd{using Temperature = real;} 用于表达领域含义，值仍保留原类型的操作。

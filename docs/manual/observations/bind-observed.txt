@@ -1,0 +1,6 @@
+
+extern c i32 ffi_scale_by_three(i32) as scale_by_three;
+extern cpp c_int ffi_demo_measure_combine_1(c_int, c_int)
+    as demo::measure::combine;
+extern cpp real ffi_demo_measure_combine_2(real, real)
+    as demo::measure::combine;

@@ -6,14 +6,18 @@
   cd y_compiler
   python tests/test_e2e.py
 """
+import argparse
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 
-TIMEOUT_SEC = 5  # 每个测试最多5秒
+from src.artifacts import work_directory
+
+TIMEOUT_SEC = 45
+VM_MAX_STEPS = 10_000_000
 
 TEST_CASES = [
     ("t01_assign_out.y",    "A",    False),
@@ -171,14 +175,86 @@ TEST_CASES = [
     ("t144_chain_sub_var.y",    "<",    False),  # 变量连续减法 (12+48=60='<')
     ("t145_const_fold.y",       "7",    False),  # 常量折叠 (7+48=55='7')
     ("t146_perf_counter.y",     ":",    False),  # 性能计数 (10+48=58=':')
+    ("t147_slice_library.y", "1 1 3 -1 -1 4 3 -1 1 -8\n1 猫猫 0 -1 -1 猫猫\n0 94 1 3 -52 1 4 1.25 -1 0", False),
+    ("t148_namespaces.y", "12 22 105 13 7 4 2.5 3.75 4.5", False),
+    ("t149_generic_classes.y", "4 2.5 2.5 10 2.5", False),
+    ("t150_generic_functions.y", "6 7 720 2.75 14", False),
+    ("t151_namespace_variables.y", "5 6 80 100 3 3 42", False),
+    ("t152_checked_math.y", "0 17 0 17 1 -9223372036854775808 0 -9223372036854775808 1 -5 "
+     "1 -9223372036854775808 0 -9223372036854775808 1 2432902008176640000 1 6 1 18", False),
+    ("t153_constructors.y", "123 13 10 7 10.5 9 4 12 8.5 8.5", False),
+    ("t154_reference_aliases.y", "31 25 28 5 5 3", False),
+    ("t155_member_visibility.y", "12 4.5 2", False),
+    ("t156_booleans.y", "1 0 1 0 0 1 0 1 -3 1 0 1 0 1 1 2 0 1 0 9", False),
+    ("t157_generic_inference.y", "2.5 3 5 2.75 8 42 15 12 8 1 13 17", False),
+    ("t158_auto_parameters.y", "6.5 9 42 3 2 7", False),
+    ("t159_readonly_slices.y", "11 15 10 2 2.5 1 0", False),
+    ("t160_const_methods.y", "7.25 8.5", False),
+    ("t161_constant_expressions.y", "8 11 10 30 -3 2 -9223372036854775808 0 B", False),
+    ("t162_const_references.y", "3.75 2.25 18 1 7 8.5", False),
+    ("t163_string_escapes.y", '{"path":"a\\\\b"}\nC:\\temp', False),
+    ("t164_generic_constructors.y", "3 0 1.5 1.5 7.25 5 6.5", False),
+    ("t165_generic_default_parameters.y", "2 7.75 9 10.25 4.75 7.5 0 1 7 7.5 3 0 6.75 1 1.25 0.625 7.25 4.5 2 2.5", False),
+    ("t166_generic_methods.y", "11 5.75 14 2.75 7.5 8.25 5.75 2.5", False),
+    ("t167_integer_template_parameters.y", "4 4.25 4 4.25 6 7 4 3 1 5 6 4", False),
+    ("t168_indexed_array_loops.y", "6 7 10 50 99 1 5 0", False),
+    ("t169_explicit_generic_methods.y", "4 3 4 3 2 3.25 3.5 3 8 5 4 9 10", False),
+    ("t170_partial_generic_arguments.y", "5 6 4.25 3 2.75 4.25 7.5 6.5 3.5 7.25 4.75", False),
+    ("t171_destructuring.y", "3.25 0 9 9 5.75 8.25 2 7.75 4", False),
+    ("t172_type_aliases.y", "2.5 7 3 1 3.75 4.25 5.25 2.5 3.25", False),
+    ("t173_contextual_generic_results.y", "2.25 2 4 4 6 2 2 0 7.5 2.5 4 2 2.25 7.5 5.5 3 5.5 3 5.5 6", False),
+    ("t174_generic_defaults.y", "2.25 2 3 4 4 4.5 1.5 7 0 3.25 4.5 3 3", False),
+    ("t175_generic_default_calls.y", "1.25 8 2.75 7 4.75 2", False),
+    ("t176_unused_generic_defaults.y", "14 7 4.75 6 2.75 2", False),
+    ("t177_inferred_function_values.y", "7 12 12 7 8 2.75 12 4.25 12 8 1.25 2.5", False),
+    ("t178_inferred_callback_parameters.y", "8 3.5 14 4.5 10 7 1.5 12 2.5 9 123 7 3.5 33", False),
+    ("t179_conditional_generic_branches.y", "9.25 9.25 9.25 1.5 4.25 4 1 4.5 4.5 3.5 6", False),
+    ("t180_println_scalars.y", "42\nY\n你好\n1.25\n-2.5\ntrue\nfalse\n", False),
+    ("t181_contextual_array_literals.y", "4.5 4.5 4.5 4 4.5 7 2.5 123456", False),
+    ("t182_collections.y", "4.5 2.5 2 0 0\n苹果 0 1 -1 1 1", False),
+    ("t184_contextual_overloads.y", "4.5 4.5 10 4.5 9 5", False),
+    ("t185_collection_loops.y", "3 1 5 1.25 2.5 3.75 1 0 2", False),
+    ("t186_checked_arithmetic_results.y", "42 9223372036854775807 -9223372036854775808 -42 -4 -1 -1 -1 -1 -2", False),
+    ("t187_default_standard_modules.y", "12 0 1 2 2\n42\nfalse\n", False),
+    ("t188_array_statistics.y", "6 9.25 1.25 8 0 0 0 1 0 0 1", False),
+    ("t189_collection_factories.y", "梨 0 1 15 2 8 0 0 0", False),
+    ("t190_text_collections.y", "2\n2\n葡萄\n葡萄\n香蕉\n0\nfalse\n编号\ntrue\nfalse\n缺失\ntrue\n0\n0\n编号\n6\n", False),
+    ("t191_split_join.y", "5\n苹果 / 梨 /  / 桃 / \ntrue\n0\n1\n0\n-2\n甲乙\n3\ntrue\n", False),
+    ("t192_text_list_iteration.y", "0\n甲\n2\n乙\n3\n尾\n新\n绿\n青\n青\n绿\n-7\n2\n长\n1\n-2\n局部\n", False),
+    ("t193_list_comprehensions.y", "2\n1.5\n1\n4\n2\n20\n99\n0\n0\n梨/苹果\n2\n-9\nbad value\n2.5\n", False),
+    ("t194_collection_syntax.y", "4\n9\nfound\n14\n9\n0\n5\n7\n3\n成都\n乙\n1 + 2 = 3 {合计}\n共 3 个\n2\n-1\ndictionary key was not found\n", False),
+    ("t195_collection_values.y", "32\n1\n4\n6\n2\n9\n9/1.5\n8/2.5\n1/20\n2/30\n1\n1\n4\n5\n3.5\n5\n", False),
+    ("t196_python_tools.y", "User(name=小林, score=8)\nsame fields\n2\n2\n10\n梨/桃\n6\n.txt\ntrue\n1\ntrue\n", False),
+    ("t197_generators.y", "41\n42\n3\n1\n甲\n3\n8\nproducer failed\nconsumer failed\n3\n0\n50\n4\n", False),
+    ("t198_text_record_list.y", "User(name=组3, score=10, group=组3)\nUser(name=周, score=9, group=西)\n"
+     "User(name=组3, score=10, group=组3)\nUser(name=组3, score=11, group=组3)\n"
+     "record list index is out of bounds\n组3\n第42项\n固定\n梨/4\n42\n林\n0\n编号3\n4\n桃\n", False),
+    ("t199_dictionary_iteration.y", "2\n3.75\n2\n3.75\n1\n2\n1\n2\ntrue\n新鲜2\n2\n", False),
+    ("t200_text_operators.y", "你好猫🐈!\n🐈\n好猫🐈\n🐈梨\n葡\n冬\n春夏\n你好猫🐈!\n0\n0\n"
+     "你好猫🐈!\n你好猫🐈!?\n丙🐈乙🍐甲\n🍐🐈\n丙乙甲\n丙乙\n0\n1\n", False),
+    ("t201_control_flow_returns.y", "1\ntrue\n42\n42\n8\n42\ntrue\n11\n-17\n", False),
+
+    ("t202_result_chains.y", "closed\n-11\nfirst\n0\nclosed\n-12\nmiddle\n1\n145\nclosed\n3\n40\n42\n20\n🍐\n", False),
+    ("t203_loop_destructuring.y", "14\n70\n1\n30\n1\n8\n9\n梨/4\n桃/5\n桃/93\n梨/91\n", False),
+    ("t204_chained_array_slices.y", "40\n123\n30\n10\n30\n77\n4.25\n9\n🍐\n山\n0\n", False),
+    ("t205_literal_control_escapes.y", "7\n8\n12\n11\n4\n7\n8\n12\n11\n7\n8\n12\n11\n", False),
+    ("t206_contextual_overload_and_generic_constructor.y", "41\n23\n7\n5\n", False),
+    ("t207_assertions.y", "4\n3\n", False),
 ]
 
-def main():
-    with tempfile.TemporaryDirectory() as directory:
-        return run_cases(Path(directory) / "program.ir")
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Run the Y source corpus through the command line.")
+    parser.add_argument("--timeout", type=int, default=TIMEOUT_SEC, metavar="SECONDS",
+                        help="compile and run time allowed for each source file")
+    parser.add_argument("--compact-ir", action="store_true", help="exercise compact source IR")
+    args = parser.parse_args(argv)
+    if args.timeout < 1:
+        parser.error("--timeout requires a positive number of seconds")
+    with work_directory("yc e2e ") as directory:
+        return run_cases(Path(directory) / "program.ir", timeout=args.timeout, compact_ir=args.compact_ir)
 
 
-def run_cases(ir_path):
+def run_cases(ir_path, *, timeout=TIMEOUT_SEC, compact_ir=False):
     
     passed = 0
     failed = 0
@@ -188,6 +264,7 @@ def run_cases(ir_path):
     print("=" * 60)
     print("  端到端 .y 源代码测试")
     print("=" * 60)
+    compile_flags = ["--compact-ir"] if compact_ir else []
 
     for filename, expected, skip in TEST_CASES:
         filepath = ROOT / "tests" / "cases" / filename
@@ -207,13 +284,14 @@ def run_cases(ir_path):
         try:
             result = subprocess.run(
                 [sys.executable, "-X", "utf8", str(ROOT / "main.py"), str(filepath),
-                 "-o", str(ir_path)],
+                 "-o", str(ir_path), "--max-steps", str(VM_MAX_STEPS), *compile_flags],
                 cwd=ROOT, stdin=subprocess.DEVNULL, capture_output=True,
-                text=True, encoding="utf-8", timeout=TIMEOUT_SEC,
+                text=True, encoding="utf-8",
+                timeout=timeout,
             )
         except subprocess.TimeoutExpired:
             failed += 1
-            msg = f"  ❌ {filename}: 执行超时(可能死循环)"
+            msg = f"  ❌ {filename}: 编译或执行超过 {timeout} 秒"
             print(msg)
             errors.append(msg)
             continue

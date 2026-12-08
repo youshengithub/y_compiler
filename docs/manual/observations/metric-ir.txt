@@ -1,0 +1,6 @@
+yc --build-profile ir
+IR: output\metric.ir
+yc check --from-ir output/metric.ir
+[退出状态 0]
+yc run --from-ir --vm output/metric.ir
+42

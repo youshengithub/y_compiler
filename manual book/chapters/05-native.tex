@@ -1,0 +1,90 @@
+\chapter{原生构建与 C/C++ 互操作}\label{ch:native}
+
+\section{从 Y 源码到可执行文件}
+编译器先处理包含和宏，再按 \cmd{grammar.txt} 中的语法规则解析源码、检查类型并生成文本 IR。IR 中包含操作码、操作数与相对跳转。VM 解释执行同一 IR。原生后端将它转换成 C，并为用到的外部 C++ 接口生成适配代码。目标平台的 C/C++ 编译器把生成的 C/C++ 和项目交给它的原生源文件编译为目标文件，然后链接所需的运行时和库。
+
+\begin{terminal}
+yc hello.y --target ir -o hello.ir
+yc check --from-ir hello.ir
+yc run --from-ir --vm hello.ir
+yc hello.y --target c -o hello.c
+yc build hello.y -o hello
+\end{terminal}
+
+\cmd{hello.c} 适合检视生成代码。完整原生构建由 \cmd{yc build} 负责，它会选择匹配的运行时头文件和链接输入。\cmd{--target cpp-adapter} 可查看生成的 C++ 包装层。Y 及 C/C++ 的类型、平台 ABI 与所用编译器需要匹配。支持的原生目标名为 \cmd{x86_64-windows}、\cmd{x86_64-linux} 和 \cmd{aarch64-linux}。\cmd{native} 选择本机目标。
+
+可以沿产物追踪某个函数在哪一层出错。Y 调用先按 Y 的静态类型选定声明，IR 记录这次调用的参数与返回约定。生成的 C 负责执行 Y 程序的逻辑，遇到 C++ 调用则通过配套生成的包装代码进入由 C++ 编译器看到的真正声明。最后链接器把调用方与实现连在一起。只看 C 文件时，如果发现一个外部符号却找不到定义，先到包装代码、原生源文件和链接输入中查找它。
+
+每一层提供的证据有明确范围。IR 导出证明前端已经能表示这个程序。C 导出证明可生成 C 文本。原生检查让平台工具核对头文件、编译输入和链接关系。真正启动应用，才能观察运行时装载、输入数据和资源路径。排查时记住哪一步最晚成功，下一步需要的输入通常就清楚了。
+
+\section{Windows 与 Linux}
+Windows x64 安装 Visual Studio 或 Build Tools 中的 C++ x64 工具和 Windows SDK。可以在常规终端执行以下命令，由 Y 查找本机 MSVC 工具，或在配置好的开发者终端运行。
+
+\begin{terminal}
+yc doctor --check-native --cc cl
+yc build hello.y --cc cl -o hello.exe
+.\hello.exe
+\end{terminal}
+
+Linux 原生项目可以用 GCC，也可用匹配的 Clang 工具链。包含 C++ 绑定时准备相应的 \cmd{g++} 或 \cmd{clang++}，以及项目所需的系统头文件和链接库。
+
+\begin{terminal}
+yc doctor --check-native --cc gcc
+yc build hello.y --cc gcc -o hello
+./hello
+\end{terminal}
+
+Zig 可作为另一种原生或交叉工具链。交叉构建需要目标架构的头文件、库和 ABI。使用 Zig 的 Linux 构建可选择 \cmd{--linux-libc glibc} 或 \cmd{--linux-libc musl}。要运行交叉产物，应将程序及运行依赖放到对应系统验证。交叉目标的 \cmd{doctor --check-native} 只检查编译和链接。本机应用启动时无需 Python。第三方动态库仍按目标平台的加载规则部署。
+
+Windows 上常见的组合是 MSVC 编译工具与 Windows SDK。编译器入口能启动后，SDK 的头文件和链接库仍要可用。Linux 上则留意 C 编译器、C++ 编译器和所用 C++ 标准库是否构成配套环境。纯 C 的探针通过，只说明这条 C 路径可用。项目一旦加入 C++ 包装，就还需要项目选定的 C++ 标准、头文件和链接支持。
+
+\section{完整的 C 和 C++ 混合项目}
+进入手册源码目录下的 \cmd{examples/native_scale}。项目包含 \cmd{scale.c}、\cmd{scale.cpp} 和它们各自的头文件。\cmd{scale_by_three} 来自 C，两个 \cmd{combine} 来自 C++ 命名空间。接口声明和 Y 调用如下。
+
+\source{examples/native_scale/main.y}
+
+项目把原生源码和 C++ 标准写入 \cmd{yproject.toml}。头文件与入口在同一目录，因此示例无需额外搜索路径。
+
+\source[samepage=true]{examples/native_scale/yproject.toml}
+
+\begin{terminal}
+yc check
+yc check --native
+yc run --native
+yc test --target native
+\end{terminal}
+
+\expect{程序输出 \cmd{C/C++: 42, 2}，测试报告 \cmd{PASS smoke}。}
+
+\Verb|#include c "scale.h"| 与 \Verb|#include cpp "scale.hpp"| 将真实头文件交给原生工具链。\cmd{extern c} 和 \cmd{extern cpp} 定义 Y 侧可见的类型边界。C++ 调用可以像示例那样直接写限定名，并按 Y 的参数类型区分重载。若两个 C++ 类型在 Y 侧映射成同一参数类型，可给 Y 声明起不同名字，使用 \cmd{as} 指定同一个原生符号的两个签名。
+
+单文件也可以在命令行给出 \cmd{--native-source scale.c --native-source scale.cpp}。\cmd{--native-lib} 用于链接已有库。\cmd{--native-c-header}、\cmd{--native-cpp-header} 追加原生头文件，\cmd{--native-include-dir} 追加 C/C++ 头文件搜索目录。团队项目优先把共有设置存进 \cmd{[native]}，用平台配置覆盖特定 ABI 的库路径。
+
+\section{从头文件生成声明}
+若需要多个函数，可让 \cmd{bind-header} 通过 libclang 读取当前工具链的头文件。比如在 \cmd{native_scale} 中生成 C 和 C++ 两份绑定，再按生成声明提供的 Y 函数名使用。
+
+\begin{terminal}
+yc bind-header scale.h --symbol scale_by_three -o scale_bind.y
+yc bind-header scale.hpp --symbol demo::measure::combine -o scale_cpp.y
+\end{terminal}
+
+读取头文件时使用与实际构建一致的宏和包含路径。用 \cmd{-I}、\cmd{-D} 或 \cmd{--project} 传递配置。使用 C/C++ 工程现成的编译数据库时，可以用 \cmd{--compile-db} 和 \cmd{--compile-unit}。用 \cmd{yc doctor} 查看检测到的 libclang 与资源目录，需要时由环境变量 \cmd{Y_LIBCLANG}、\cmd{Y_CLANG_RESOURCE_DIR} 指定同一安装版本的位置。
+
+\cmd{--all} 扫描支持的本地声明。\cmd{--constant} 可生成所支持的整数、枚举和 UTF-8 文本常量。生成声明时遇到无法推断的方向、容量和所有权，应明确类型约定，或给原生库写一个窄接口。编译器能处理的绑定包括部分引用、值记录、缓冲区、同步回调与 C++ 值容器。模板实例、复杂生命周期、同形重载和平台专用 ABI 仍需逐项验证。
+
+\section{接入系统库并核对 ABI}
+Linux 系统库可用 pkg-config 查找。下方的 \cmd{packages} 声明会选择 SQLite。Windows 平台配置指明匹配 MSVC ABI 的 \cmd{.lib}，以及运行需要的 \cmd{.dll}。示例路径应对应实际 SDK 或库包。
+
+\begin{terminal}
+[native.targets.x86_64-linux-gnu]
+packages = ["sqlite3"]
+
+[native.targets.x86_64-windows-msvc]
+include_dirs = ["vendor/include"]
+libraries = ["vendor/windows-x64/sqlite3.lib"]
+runtime_libraries = ["vendor/windows-x64/sqlite3.dll"]
+\end{terminal}
+
+如果 \cmd{yc check} 成功而 \cmd{yc check --native} 失败，按诊断顺序区分头文件找不到、签名不符、链接符号缺失和工具链 ABI 不匹配。C 的 \cmd{i32} 是固定宽度边界类型。C 的 \cmd{long} 随平台变化，同一个原生接口在 Linux 与 Windows 应分别按照实际头文件生成或验证。
+
+静态库与动态库还会改变交付所需的材料。静态链接使用的对象代码进入应用，仍应核对它自身引用了哪些系统库。使用动态库时，应用会保留对共享库的依赖，程序启动时要由目标系统加载。Windows 的导入库提供给链接器，实际代码位于 DLL。Linux 上 \cmd{pkg-config} 提供构建参数，运行仍需要相应共享库及其下游依赖。遇到“开发机能运行，另一台机器无法启动”，优先检查应用依赖的实际文件及其架构，再决定问题是否需要回到编译阶段。

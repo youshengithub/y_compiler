@@ -49,8 +49,7 @@ class HostPath{
     }
 
     int separator(int point,int windows){
-        if(point==47 || (point==92 && windows==1)){return 1;}
-        return 0;
+        return path_rules::separator(point,windows);
     }
 
     // Copy the final component, ignoring trailing separators.
@@ -59,8 +58,7 @@ class HostPath{
         int start;int end;int windows;
         windows=host_platform();
         start=0;end=count;
-        if(count>=2 && points[1]==58 && windows==1 &&
-           ((points[0]>=65 && points[0]<=90) || (points[0]>=97 && points[0]<=122))){
+        if(count>=2 && windows==1 && path_rules::drive(points[0],points[1])==1){
             start=2;
         }
         int limit;limit=start;

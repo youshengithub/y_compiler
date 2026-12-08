@@ -1,0 +1,60 @@
+\chapter{Linux GCC/Clang 构建和系统库}\label{ch:linux-lab}
+
+Linux 工具链一般由系统提供。GCC 或 Clang 能为宿主目标生成可执行文件，C++ 需要对应的标准库和编译器。使用系统 C 库时，\cmd{pkg-config} 可以把头文件搜索目录、链接参数和可选版本约束从工程里独立出来。
+
+\section{用项目原生探针核对环境}
+
+下方命令分别运行一组 C 与 C++ 探针，再核对同一 Y 应用的头文件。查询 SQLite 的版本用于演示如何确认系统包可供链接。输出来自 Linux 的实际验证主机，软件包版本因系统镜像而异。
+
+\begin{terminal}
+yc doctor --check-native --cc gcc
+pkg-config --modversion sqlite3
+yc check --native --locked
+\end{terminal}
+
+{\small\color{ymuted}Linux 实测 C/C++ 探针与 SQLite 版本}
+
+\source{observations/linux-system-toolchain.txt}
+
+C/C++ 探针检查最小工具链。项目检查额外验证目标库及其包含目录。若 \cmd{pkg-config} 找不到模块，检查开发头文件和包元数据是否安装，特别是使用精简容器作为构建环境时。
+
+\section{比较 Windows 与 Linux 的原生位宽}
+
+上一章提供了 \cmd{abi_width} 的完整源码。将它在 Linux 用 GCC 构建并运行。相同声明仍使用原生 \cmd{c_int} 返回值，C 内部的 \cmd{sizeof(long)} 由本机目标决定。
+
+\begin{terminal}
+cd abi_width
+yc run --native --cc gcc --native-source platform.c main.y
+\end{terminal}
+
+{\small\color{ymuted}Linux/GCC x86-64 实测输出}
+
+\source{observations/linux-long-width.txt}
+
+输出用位数明确说明 ABI 差别。若用户的 C 接口需要跨平台固定宽度，建议在头文件中持续使用 \cmd{int32_t} 等类型，为每个目标复跑相同输入。需要跟随平台类型时，保留原生 \cmd{long} 或 \cmd{size_t} 声明并检查实际使用范围。
+
+\section{系统库、运行时库与发布目录}
+
+在 Linux上把 \cmd{sqlite3} 设为系统库依赖时，\cmd{packages} 可声明所需包配置模块。将自带共享库随包交付时，通过 \cmd{runtime_libraries} 声明真实源文件，并让发布的目录保留约定路径。下面展示两个信息来源的例子。
+
+\begin{terminal}
+[native.targets.x86_64-linux-gnu]
+packages = ["sqlite3 >= 3.40"]
+
+[native]
+runtime_libraries = ["vendor/lib/libteam_math.so"]
+\end{terminal}
+
+发布时，Y 记录应该提供的系统包，并可将声明的动态库一起复制进应用的 \cmd{lib/}。构建主机能启动的程序，仍要在目标主机核对依赖和解释器路径。可用 \cmd{readelf -d 程序} 查看需要的库名称与运行路径。
+
+\section{选择交叉目标与 libc}
+
+要从本机生成 Linux ARM64 目标，可使用提供该目标的 Zig 或独立交叉 GCC。确认头文件、链接输入和目标体系结构匹配，再检查使用 glibc 或 musl。以下是命令结构，运行结果应交给实际目标设备或可用的仿真器校验。
+
+\begin{terminal}
+yc build native_small.y --target aarch64-linux --cc zig \
+  --linux-libc glibc -o output/native-small-aarch64
+yc doctor --target aarch64-linux --cc zig --check-native
+\end{terminal}
+
+跨目标的探针只编译与链接，不能从这一步推断目标运行成功。使用静态 musl 时，所有要静态链接的库都需与该目标匹配。用 \cmd{file} 或目标二进制检查工具确认产物架构，再实际运行验收。

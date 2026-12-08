@@ -1,0 +1,9 @@
+yc test --list
+valid
+invalid
+yc test --describe
+[{"name": "valid", "source": ".\\main.y", "target": "vm"}, {"name": "invalid", "source
+    ": ".\\main.y", "target": "vm"}]
+yc test --jobs 2
+PASS valid
+PASS invalid

@@ -3,20 +3,22 @@ import os
 import sys
 import io
 import contextlib
+from random import Random
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-# 确保 src 也在 path 中（兼容旧式导入）
-SRC = os.path.join(ROOT, "src")
-if SRC not in sys.path:
-    sys.path.insert(0, SRC)
+
+def seeded_random(default_seed):
+    """Keep normal tests deterministic and allow a replayable extra seed."""
+    extra = os.environ.get("Y_TEST_SEED")
+    return Random(default_seed if extra is None else default_seed ^ int(extra, 0))
 
 
 def run_ir(ir_text, capture_stdout=False):
     """跑一段 IR 文本（多行字符串），返回 Runner 实例（含 .memory 和 REGS）。"""
-    from src.runner import Runner
+    from src.vm.runner import Runner
     r = Runner()
     lines = [ln.strip() for ln in ir_text.strip().splitlines() if ln.strip()]
     if capture_stdout:
@@ -40,12 +42,12 @@ def reg(runner, name):
 
 def compile_and_run(source_code, capture_stdout=True):
     """编译源代码并运行，返回 (runner, stdout_text)。"""
-    from src.Construct_tree import Compiler
-    from src.postprocesser import Postprocesser
-    from src.preprocesser import Preprocesser
+    from src.frontend.parser import Compiler
+    from src.frontend.postprocessor import Postprocesser
+    from src.frontend.preprocessor import Preprocesser
 
     compiler = Compiler()
-    config_path = os.path.join(ROOT, "src", "Config.txt")
+    config_path = os.path.join(ROOT, "src", "frontend", "grammar.txt")
     compiler.construct_componets(config_path)
 
     preprocesser = Preprocesser()
@@ -57,7 +59,7 @@ def compile_and_run(source_code, capture_stdout=True):
     postprocesser = Postprocesser()
     code = postprocesser.process(code)
 
-    from src.runner import Runner
+    from src.vm.runner import Runner
     r = Runner()
     lines = [ln for ln in code.strip().split("\n") if ln.strip()]
 
@@ -69,3 +71,18 @@ def compile_and_run(source_code, capture_stdout=True):
     else:
         r.RUN(lines)
         return r, ""
+
+
+@contextlib.contextmanager
+def loopback_server(handler):
+    from http.server import ThreadingHTTPServer
+    from threading import Thread
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}"
+        finally:
+            server.shutdown()
+            thread.join()

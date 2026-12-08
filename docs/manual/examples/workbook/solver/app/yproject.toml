@@ -1,0 +1,7 @@
+
+[project]
+source = "main.y"
+
+[dependencies]
+left = { path = "../left", version = "^1.0.0" }
+right = { path = "../right", version = "^1.0.0" }

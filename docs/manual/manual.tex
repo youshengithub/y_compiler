@@ -1,0 +1,203 @@
+% !TeX program = xelatex
+% Compile from this directory, twice for the contents and cross-references.
+\ifdefined\XeTeXversion\else
+  \errmessage{Use XeLaTeX to build this manual}
+\fi
+
+% These names can be overridden from a local driver before \input{manual.tex}.
+\IfFileExists{C:/Windows/Fonts/msyh.ttc}{%
+  \providecommand\YBodyFont{[C:/Windows/Fonts/msyh.ttc]}%
+  \providecommand\YBoldFont{[C:/Windows/Fonts/msyhbd.ttc]}%
+  \providecommand\YCodeFont{[C:/Windows/Fonts/simsun.ttc]}%
+}{%
+  \providecommand\YBodyFont{Noto Sans CJK SC}%
+  \providecommand\YBoldFont{Noto Sans CJK SC Bold}%
+  \providecommand\YCodeFont{Noto Sans Mono CJK SC}%
+}
+\DeclareFontShape{TU}{lmr}{m}{n}{<-> "\YBodyFont"}{}
+\DeclareFontShape{TU}{lmr}{b}{n}{<-> "\YBoldFont"}{}
+\DeclareFontShape{TU}{lmr}{bx}{n}{<->ssub*lmr/b/n}{}
+\DeclareFontShape{TU}{lmtt}{m}{n}{<-> "\YCodeFont"}{}
+\DeclareFontShape{TU}{lmtt}{b}{n}{<->ssub*lmtt/m/n}{}
+\DeclareFontShape{TU}{lmtt}{bx}{n}{<->ssub*lmtt/m/n}{}
+
+\documentclass[11pt,a4paper,oneside,openany]{book}
+\usepackage[margin=26mm,top=24mm,bottom=24mm,headheight=15pt]{geometry}
+\usepackage{xcolor}
+\usepackage{fancyhdr}
+\usepackage{fancyvrb}
+\usepackage{multicol}
+\usepackage[unicode]{hyperref}
+
+\definecolor{yink}{HTML}{182B3B}
+\definecolor{yaccent}{HTML}{00665F}
+\definecolor{ymuted}{HTML}{495B66}
+\definecolor{yline}{HTML}{B4C7C8}
+\hypersetup{
+  colorlinks=true, linkcolor=yaccent, urlcolor=yaccent,
+  pdftitle={Y 语言开发者手册}, pdfsubject={语法、构建、调试与交付}
+}
+\XeTeXlinebreaklocale "zh"
+\XeTeXlinebreakskip=0pt plus 0.08em
+\AtBeginDocument{\color{yink}}
+\linespread{1.16}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{0.50em}
+\setlength{\emergencystretch}{2em}
+\setcounter{tocdepth}{1}
+\renewcommand{\contentsname}{目录}
+\renewcommand{\chaptername}{第}
+\newcommand{\ymanualpart}{}
+\newcommand{\manualpart}[1]{%
+  \gdef\ypendingpart{#1}%
+  \gdef\ymanualpart{#1}%
+}
+\makeatletter
+\renewcommand{\@pnumwidth}{2.4em}
+\renewcommand{\@tocrmarg}{3.2em}
+\let\ypendingpart\@empty
+\let\y@chapter\@chapter
+\def\@chapter[#1]#2{%
+  \ifx\ypendingpart\@empty\else
+    \phantomsection
+    \addcontentsline{toc}{part}{\ypendingpart}%
+    \global\let\ypendingpart\@empty
+  \fi
+  \y@chapter[#1]{#2}%
+}
+\renewcommand{\@chapapp}{第}
+\def\@makechapterhead#1{%
+  \vspace*{19pt}%
+  {\parindent\z@\raggedright\normalfont
+    \ifnum \c@secnumdepth>\m@ne
+      \if@mainmatter
+        {\color{yaccent}\large\bfseries 第 \thechapter\ 章
+          \hfill {\normalsize\mdseries\ymanualpart}}\par\nobreak
+        \vskip 7pt
+      \fi
+    \fi
+    {\huge\bfseries #1\par\nobreak}%
+    \vskip 16pt}}
+\def\@makeschapterhead#1{%
+  \vspace*{19pt}%
+  {\parindent\z@\raggedright\normalfont\huge\bfseries
+   #1\par\nobreak\vskip 16pt}}
+\makeatother
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small\color{ymuted}Y 语言开发者手册}
+\fancyhead[R]{\small\color{ymuted}\nouppercase{\rightmark}}
+\fancyfoot[R]{\small\color{ymuted}\thepage}
+\renewcommand{\headrulewidth}{0.25pt}
+\renewcommand{\chaptermark}[1]{\markright{#1}}
+\renewcommand{\sectionmark}[1]{}
+\fancypagestyle{plain}{
+  \fancyhf{}
+  \fancyfoot[R]{\small\color{ymuted}\thepage}
+  \renewcommand{\headrulewidth}{0pt}
+}
+\newcommand{\cmd}[1]{\texttt{\detokenize{#1}}}
+\DefineVerbatimEnvironment{terminal}{Verbatim}{
+  fontsize=\small, frame=leftline, rulecolor=\color{yline}, framesep=7pt, samepage=true
+}
+\newcommand{\source}[2][]{%
+  \VerbatimInput[fontsize=\small,frame=leftline,rulecolor=\color{yline},framesep=7pt,tabsize=4,#1]{#2}}
+\newcommand{\expect}[1]{\par{\color{ymuted}\small 预期结果\quad #1}\par}
+
+\begin{document}
+\hypersetup{pageanchor=false}
+\begin{titlepage}
+\thispagestyle{empty}
+\vspace*{22mm}
+{\color{yaccent}\bfseries\large 使用手册\par}
+\vspace{9mm}
+{\Huge\bfseries Y 语言开发者手册\par}
+\vspace{4mm}
+{\Large\color{ymuted}从第一个程序到原生应用交付\par}
+\vspace{10mm}
+{\color{yaccent}\rule{\linewidth}{1pt}\par}
+\vspace{8mm}
+用 Y 编写带类型的应用，在虚拟机中快速验证，再用同一份源码构建本机程序。
+手册随附可运行的语言、工具链和原生项目练习，以及对应的实测输出和失败记录。
+
+\begin{description}
+  \item[第一次用 Y] 从第~\ref{ch:start}~章开始，运行第一个程序。
+  \item[正在写应用] 查第~\ref{ch:language}--\ref{ch:modules}~章，选择声明、资源和模块写法。
+  \item[正在接库或发布] 查第~\ref{ch:native}--\ref{ch:delivery}~章，复现构建、调试与交付。
+\end{description}
+\vfill
+{\small\color{ymuted}适用于 Y 0.1.309 预览版工作区\par}
+\end{titlepage}
+
+\frontmatter
+\hypersetup{pageanchor=true}
+{\small\setlength{\parskip}{0pt}\linespread{1.03}\selectfont\tableofcontents}
+\mainmatter
+\manualpart{入门指南}
+\input{chapters/01-start}
+\input{chapters/02-language}
+\input{chapters/03-data}
+\input{chapters/04-modules}
+\input{chapters/05-native}
+\input{chapters/06-debug}
+\input{chapters/07-delivery}
+\manualpart{语言与标准库实验}
+\input{chapters/09-control}
+\input{chapters/10-arrays}
+\input{chapters/11-objects}
+\input{chapters/12-generics}
+\input{chapters/13-ownership}
+\input{chapters/14-text}
+\input{chapters/15-cli-io}
+\input{chapters/16-fs}
+\input{chapters/17-bytes}
+\input{chapters/18-csv}
+\input{chapters/19-errors}
+\manualpart{项目、依赖与测试}
+\input{chapters/20-project}
+\input{chapters/21-package}
+\input{chapters/22-solver}
+\input{chapters/23-environment}
+\input{chapters/24-restore}
+\input{chapters/25-testing}
+\input{chapters/26-format-tool}
+\manualpart{原生互操作与平台构建}
+\input{chapters/27-ir}
+\input{chapters/28-vm-debug}
+\input{chapters/29-native-build}
+\input{chapters/30-c-ffi}
+\input{chapters/31-cpp}
+\input{chapters/32-bind-recipe}
+\input{chapters/33-cpp-values}
+\input{chapters/34-native-config}
+\input{chapters/35-sqlite-upstream}
+\input{chapters/36-sqlite-release}
+\input{chapters/37-windows}
+\input{chapters/38-linux}
+\manualpart{工程实验和完整案例}
+\input{chapters/39-vscode}
+\input{chapters/40-lsp}
+\input{chapters/41-ci}
+\input{chapters/42-measurement}
+\input{chapters/43-spans}
+\input{chapters/44-callbacks}
+\input{chapters/45-numeric}
+\input{chapters/46-registry}
+\input{chapters/47-foreign-errors}
+\input{chapters/48-bill}
+\input{chapters/49-json}
+\input{chapters/50-preprocess}
+\input{chapters/51-triage}
+\input{chapters/57-concurrency}
+\input{chapters/58-time}
+\input{chapters/59-compiler}
+\input{chapters/60-toolchain-release}
+\manualpart{参考、练习和索引}
+\input{chapters/62-usability}
+\input{chapters/52-stdlib-reference}
+\input{chapters/53-syntax-ref}
+\input{chapters/54-cli-ref}
+\input{chapters/55-solutions}
+\input{chapters/56-index}
+\end{document}

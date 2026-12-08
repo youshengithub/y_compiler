@@ -1,0 +1,3 @@
+FAIL format
+  stdout expected '43\n', got '42\n'
+[退出状态 1]

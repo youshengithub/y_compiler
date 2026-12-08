@@ -1,0 +1,152 @@
+\chapter{文件、目录与可恢复的读取}\label{ch:fs-lab}
+
+\section{路径对象和逐行生成器}
+
+\cmd{path("examples")} 构造拥有型路径。通过 \cmd{root / "config.json"} 追加单个路径组件，或用 \cmd{parent()}、\cmd{suffix()} 查询目录和扩展名。已有的 \cmd{fs::open}、\cmd{fs::read_text} 等接口也能直接接收路径变量。\cmd{glob("*.txt")} 在当前目录匹配名字，\verb|*| 匹配任意长度，\verb|?| 匹配一个 Unicode 码点。匹配到的路径保存在独立的文本列表中。
+
+需要查找各级子目录时用 \cmd{rglob("*.txt")?}。深度从起点开始算。设置 \cmd{max_depth=0} 只查看起点目录。设置 \cmd{max_depth=1} 还会查看一层子目录。模式作用在每个名字上，区分大小写，以点开头的名字也会参与匹配。目录链接的名字本身可以匹配，遍历只深入实际的子目录。批处理需要稳定顺序时，可在遍历结果前对文本列表调用 \cmd{sort()?}。
+
+\source{examples/workbook/recursive_glob.y}
+% yc-doctest: examples/workbook/recursive_glob.y => observations/recursive-glob.txt
+
+\source{observations/recursive-glob.txt}
+
+示例把结果转为路径对象再提取文件名，因此不同平台显示相同的名字。结果中的原始文本带完整的起点和相对路径，可直接交给打开文件的接口。
+
+\source{examples/workbook/yield_lines.y}
+% yc-doctest: examples/workbook/yield_lines.y => observations/yield-lines.txt
+
+\noindent\begin{minipage}{\linewidth}
+{\small\color{ymuted}运行 \cmd{yc run --vm examples/workbook/yield_lines.y} 的输出}\par
+\source{observations/yield-lines.txt}
+\end{minipage}
+
+进入循环时，先求值文件名并打开文件。调用 \cmd{yield} 时，外面的循环先处理当前行，生成器还没有开始读取下一行。示例在第二行执行 \cmd{break}，因此第三行不会读取，读文件和当前行占用的资源也会释放。
+
+生成器用 \cmd{generator} 声明，返回类型写每项的类型。无值的 \cmd{return} 表示读完。生成器调用直接写在 \cmd{for-in} 的来源位置。每轮收到的文本只在该轮有效，长期保存时可以先追加到自己的文本列表中。
+
+读取文件前可以先查询路径，也可以直接打开并处理返回值。查询操作给出瞬时元数据。要使用文件内容，仍应检查本次打开或读取的结果。这里以小型本地样本演示使用路径、缓冲区和行读取。
+
+\section{一次取得文本文件里的所有行}
+
+短文件可以用路径对象的 \cmd{read_lines()} 直接读成拥有型文本列表。默认去掉每行的行结束符，文件以换行结束时不会凭空多出一行。用 \cmd{keepends=true} 可以保留原有的换行。函数式写法是 \cmd{fs::read_lines(path)}。
+
+\source{examples/workbook/read_lines.y}
+% yc-doctest: examples/workbook/read_lines.y => observations/read-lines.txt
+
+\source{observations/read-lines.txt}
+
+已有文本数组或切片时，可以用 \cmd{fs::write_lines} 写文件。默认在每项后加一个换行，包括最后一项。可传 \cmd{ending} 指定结束符，文件将在全部行写完后一次替换。大文件仍可逐行读取以控制内存用量。
+
+\section{拆解路径与查询元数据}
+
+用文本路径分析提取显示用的名称、词干和后缀。用元数据判断对象是否存在。示例路径不存在也可以分析字符串。依赖的样本文件在随后给出，程序用实际文件查询其类型与字节数。
+
+\noindent\cmd{path_info.y}
+
+\source{examples/workbook/path_info.y}
+
+\noindent\cmd{fixtures/local-note.txt}
+
+\source{examples/workbook/fixtures/local-note.txt}
+
+\begin{terminal}
+yc run --vm path_info.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/path-info.txt}
+
+路径工具使用当前平台的分隔符规则。元数据中的文件长度按字节计算，所以多字节 UTF-8 数据不能用字数去核对。若需要跟踪修改，可读取 \cmd{modified_millis()} 并与应用保存的时间戳比较。链接与普通文件的判断可进一步用 \cmd{is_other()}。
+
+准备输出目录时，下面两种写法都可依次创建缺少的父目录和最终目录。第二行使用已有的路径对象 \cmd{directory}。
+
+\begin{terminal}
+fs::mkdir("output/reports", parents=true, exist_ok=true)?;
+directory.mkdir(parents=true, exist_ok=true)?;
+\end{terminal}
+
+省略 \cmd{parents} 时要求上一级已存在。省略 \cmd{exist_ok} 时重复创建会报告错误。目标已是文件或链接时会返回错误，先前创建成功的目录继续存在。
+
+\section{超长行失败与原位置重试}
+
+文件的 \cmd{read_line} 在本例的字节预算不够时报告失败，并恢复本次读取的位置。因此用较大的预算再读应见到同一行。标准输入不可倒退，需根据它的行读取规则分别设计测试。
+
+\noindent\cmd{retry_line.y}
+
+\source{examples/workbook/retry_line.y}
+
+\begin{terminal}
+yc run --vm retry_line.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/retry-line.txt}
+
+预算 5 字节小于两个汉字的 UTF-8 总长度。预算 6 字节满足要求。示例的换行字节从读出的文本中移除。对大输入文件避免直接把所有内容常驻内存，可逐行处理或复用数据缓冲区。
+
+\section{写入、读取和核对交付内容}
+
+下面在实验目录生成一份 UTF-8 报告，再用 \cmd{read_text} 校对内容。运行前确认目标路径是可以覆盖的样本文件，因为 \cmd{write_text} 成功时会替换已有内容。文件名与程序一同放进测试隔离目录。
+
+\noindent\cmd{publish_report.y}
+
+\source{examples/workbook/publish_report.y}
+
+\begin{terminal}
+yc run --vm publish_report.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/publish-report.txt}
+
+输出的最后一行重新检查从磁盘读取的文本和字节数。接口内部在同目录暂存写入内容，成功后替换目标。要持久化结构化数据，还须设计版本字段、错误恢复和备份策略。低层原子替换解决的是单文件发布时的可见性。
+
+\section{发布已有文件与清理路径}
+
+当新内容已写进单独的临时文件，可用 \cmd{pending.replace(target)} 发布。路径对象的方法返回新的目标路径对象。示例在同一目录写两份文件，把临时文件移动到目标位置，再读回新内容。开始时会检查示例使用的两个名字是否已被占用。
+
+\source{examples/workbook/replace_path.y}
+% yc-doctest: examples/workbook/replace_path.y => observations/replace-path.txt
+
+\source{observations/replace-path.txt}
+
+第一行是替换后读出的内容，第二行确认原临时路径已不存在。最后一行确认目标文件也被清理。\cmd{unlink()} 删除文件。设置 \cmd{missing_ok=true} 后，重复清理一个已不存在的文件仍然成功。遇到权限错误时，调用依旧返回失败。把临时文件放在目标所在目录，可由文件系统执行一次替换。
+
+\section{遍历固定目录并防止路径拼接错误}
+
+应用收到文件名时，一般先确认它是单个组件，再组合目录与名字。目录迭代顺序由系统提供。本例使用计数来验证两种对象，而不依赖列举顺序。
+
+\noindent\cmd{fixtures/listing/one.txt}
+
+\source{examples/workbook/fixtures/listing/one.txt}
+
+\noindent\cmd{fixtures/listing/inner/child.txt}
+
+\source{examples/workbook/fixtures/listing/inner/child.txt}
+
+\noindent\cmd{directory_scan.y}
+
+\source{examples/workbook/directory_scan.y}
+
+\begin{terminal}
+yc run --vm directory_scan.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/directory-scan.txt}
+
+当 \cmd{directory.next()} 推进后，已有条目名视图就失效。需要在循环外保存一个路径时，应把它复制成独立字符串或把拥有者转给外层作用域。对于报告中的文件列表，可在应用层排序，再将顺序纳入测试。
+
+\section{把路径、文件快照与读取位置分开}
+\cmd{path_parts} 给出的文件名、词干和后缀来自传入的路径文本。多点文件名 \cmd{summary.v2.txt} 中，去掉最终后缀后得到的词干仍包含 \cmd{.v2}。而 \cmd{fs::info} 查询的是当前文件系统，得到文件种类、存在性或大小等信息。两类调用分别适合准备显示名称和确认真实输入。若所在目录的文件被更换，第二次查询可能变化。在打开或写入时继续以操作本身的结果为准。
+
+超长行重试的实验用“中文”构成恰好六字节的一行。上限为五时，读取以错误结束；使用六后重新读取同一行，得到“中文”；下一次读取才得到“next”。判断某次失败是否可以重试，要看该 API 对读取位置的约定。文件中的这个例子能验证游标回到当前位置。标准输入常常来自管道或终端，无法随意回退，应针对其对应契约另写测试。
+
+目录扫描同时使用两个层次的路径。打开时给出父目录，迭代得到子项名，真正读取文件时由 \cmd{fs::child_path} 拼出可用路径。生成的子路径有自己的拥有者，可在读取操作期间保持有效。对调用者提供的任意路径，还要结合实际用途决定可接受的范围，例如只处理给定目录的文件。遍历读取结果时，应考虑项可能消失、访问权限可能变化，并把读不到的情况作为显式结果处理。
+
+在可能失败的写入过程中，应用往往希望旧结果继续可用，直到新结果完整准备好。注意区分文本或字节的一次性写入与流式创建文件。写大文件时需要决定什么时候公布最终路径，也要检查写入、结束和关闭报告的错误。若产品要求同时提交多个相关文件，要在应用层定义哪个标记代表整套内容已齐备。单个路径的替换语义只能说明该路径的可见结果。

@@ -1,0 +1,5 @@
+User(name=小林, score=8)
+2
+梨/桃
+.txt
+1

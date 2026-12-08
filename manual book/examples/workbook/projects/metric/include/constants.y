@@ -1,0 +1,5 @@
+
+#ifndef MANUAL_CONSTANTS
+#define MANUAL_CONSTANTS
+#define MULTIPLIER 6
+#endif

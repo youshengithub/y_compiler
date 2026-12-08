@@ -1,0 +1,86 @@
+\chapter{外部类型、常量和编译选项}\label{ch:native-config-lab}
+
+同一源文件可以因宏、目标平台或标准版本不同，产生不同的头文件声明。绑定生成和最终构建应看到同一组条件。把关键条件留在清单与诊断记录中，可以在问题发生时复现它们。
+
+\section{把源级宏与运行结果连接起来}
+
+本例用 C++ 头文件根据宏确定原生函数的返回值。调用方不需要重新把数值抄进 Y，只提示工具链使用指定的宏。默认构建和带宏构建都运行，并核对两种输出。
+
+\noindent\cmd{native_macros/settings.hpp}
+
+\source{examples/workbook/native_macros/settings.hpp}
+
+\noindent\cmd{native_macros/main.y}
+
+\source{examples/workbook/native_macros/main.y}
+
+\begin{terminal}
+cd native_macros
+yc run --native main.y
+yc run --native --native-define REPORT_FACTOR=6 main.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/cpp-native-define.txt}
+
+这组记录证明实际调用了不同的原生实现路径。计算平台依赖或保存生成绑定时，可把宏写入 \cmd{[native].defines}，让 CI 和编辑器读取一致配置。用 \cmd{yc check --native} 在发布新配置前检查真实签名与链接。
+
+宏影响编译器最后看到的声明或函数体。如果生成绑定时使用一组 \cmd{-D}，实际构建却走另一组条件分支，Y 的声明可能和 C++ 编译器看到的接口不同。即使函数签名没有变，宏也可能改变语义，正如本例的倍率。团队可将宏值记录到项目清单，并在升级库时用对应配置重新生成后核对。
+
+\section{原生常量快照与变更校验}
+
+如果常量在 Y 中需要作为数组上限、条件或日志值，可以使用生成器导入。整数、受支持的枚举和 UTF-8 窄字符串可作为绑定内容。以下命令示意导入同一份外部头文件的宏与函数。
+
+\begin{terminal}
+yc bind-header settings.hpp --constant REPORT_FACTOR \
+  --symbol manual::scale -o settings.y
+yc check settings.y
+\end{terminal}
+
+生成时常量取自当时的头文件、宏和工具目标。原生构建能检查所支持常量的实际值是否与绑定一致。若改变 \cmd{REPORT_FACTOR}，重新生成绑定或明确应用所期望的配置。普通 VM 执行只读已经生成的值，因此也要记录生成命令。
+
+常量快照和函数调用是两种数据流。生成的常量声明固化了一次读取头文件的值，生成完成后可以随 Y 源码进入前端和 VM。构建原生程序时，工具链把外部调用链接到相应实现。VM 调用常用的固定签名 C 函数时，可在运行命令里选择本地动态库。若常量和函数来自同一原生库，例如结构容量和写入函数，应把快照与头文件版本一起审查，避免容量仍旧而实现已升级。
+
+\section{从 VM 调用一个动态库函数}
+
+\source{examples/workbook/dynamic_numbers.c}
+
+\source{examples/workbook/call_dynamic_numbers.y}
+
+进入随书 \cmd{examples/workbook} 目录后，先把 C 文件编译成对应平台的动态库。Windows 示例使用 Zig。
+
+\begin{terminal}
+zig cc -shared dynamic_numbers.c -o dynamic_numbers.dll
+yc run --vm call_dynamic_numbers.y --vm-library ./dynamic_numbers.dll
+\end{terminal}
+
+Linux 可用系统 C 编译器生成共享库，再按同样的方式运行。
+
+\begin{terminal}
+cc -shared -fPIC dynamic_numbers.c -o libdynamic_numbers.so
+yc run --vm call_dynamic_numbers.y --vm-library ./libdynamic_numbers.so
+\end{terminal}
+
+\source{observations/vm-dynamic-numbers.txt}
+
+\cmd{extern c} 的参数和返回类型要与导出函数的 C 签名一致。\cmd{--vm-library} 可重复使用，库中同名的符号应有唯一来源。整数、布尔值、浮点数和 UTF-8 输入可以直接传入。\cmd{out_i32} 和 \cmd{inout_real} 等参数可写回标量。数值数组和切片按声明的元素类型传入，具有可写权限的字节切片能保留重叠区域的别名关系。可在 \cmd{yc test} 里同样指明本地库，为包装函数检查输出和退出状态。
+
+\section{检查 Y 源码与原生链接分别发现什么}
+
+下一段 Y 声明在类型上可以成立，但是原生头文件并未声明 \cmd{unavailable}。两个检查命令依次运行，对比 Y 类型阶段和原生工具链阶段的输出。
+
+\noindent\cmd{native_macros/missing_symbol.y}
+
+\source{examples/workbook/native_macros/missing_symbol.y}
+
+\begin{terminal}
+yc check missing_symbol.y
+yc check --native missing_symbol.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/cpp-link-phase.txt}
+
+这里的 MSVC 错误 C2039 和 C2065 指向同一个未声明的成员，发生在生成适配代码被平台编译器读取时。此时尚未走到需要查找定义的链接步骤。先核对 \cmd{manual} 命名空间、所包含的头文件和控制声明是否可见的宏。若错误实际来自链接器，再查原生实现、目标库和正确的符号版本。可在本机调试信息中保留 Y 声明位置，以便将平台问题和适配源码对照。

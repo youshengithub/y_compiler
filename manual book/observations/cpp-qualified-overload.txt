@@ -1,0 +1,5 @@
+yc check --native overload.y
+[退出状态 0]
+yc run --native overload.y
+42
+2.5

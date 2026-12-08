@@ -1,0 +1,63 @@
+\chapter{C++ 命名空间、重载与对象}\label{ch:cpp-lab}
+
+Y 端可以直接使用限制明确的 C++ 成员和命名空间。签名对齐是可用绑定的前提。用一个头文件级实现观察定长整数、双精度重载、接收者限定和释放函数如何走过适配层。
+
+\section{按函数类型选择同一限定名}
+
+头文件的 \cmd{combine} 有整数和实数两个版本。Y 可以用一个限定名调用，并由实参的静态类型选中声明。参数名和参数顺序属于调用体验的一部分。重载本身由原生适配层按头文件约束生成。
+
+\noindent\cmd{native_cpp/measure.hpp}
+
+\source{examples/workbook/native_cpp/measure.hpp}
+
+\noindent\cmd{native_cpp/overload.y}
+
+\source{examples/workbook/native_cpp/overload.y}
+
+\begin{terminal}
+cd native_cpp
+yc check --native overload.y
+yc run --native overload.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/cpp-qualified-overload.txt}
+
+整数重载返回 42，实数重载返回 2.5。这里的数学函数只是辨认重载用的标记。应用中的两个重载应提供一致的业务含义，否则可以在 Y 侧以不同的名称表达分别适用的业务。
+
+\section{两种原生宽度映射到同一种 Y 类型时}
+
+下面故意让 \cmd{i32} 和 \cmd{i64} 的原生参数映射为相同的 Y 整数类型，并共享一个名字。即使写了不同的 C 宽度，Y 能看到的调用形状也可能相同。检查阶段可以提示如何显示区分。
+
+\noindent\cmd{native_cpp/ambiguous.y}
+
+\source{examples/workbook/native_cpp/ambiguous.y}
+
+\begin{terminal}
+yc check ambiguous.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/cpp-ambiguity.txt}
+
+给两个 Y 声明分别起名 \cmd{score32} 和 \cmd{score64}。用 \cmd{as manual::measure::score} 将两者指向同一个原生名字。适配层再用各自的函数签名选择正确的 C++ 重载。
+
+\section{构造、方法、只读方法与释放}
+
+\cmd{std::string} 适合展示对象接口的四个边界。对象由 C++ 构造，返回的是不透明句柄。调用成员时将句柄作为第一个参数，使用后调用匹配的删除绑定。Y 中的 \cmd{defer} 负责离开函数作用域时清理。
+
+\noindent\cmd{native_cpp/string_object.y}
+
+\source{examples/workbook/native_cpp/string_object.y}
+
+\begin{terminal}
+yc run --native string_object.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/cpp-string-object.txt}
+
+\cmd{size} 返回的是 C++ 字符串的字节数。换成多字节 UTF-8 时，应区分字节数与 Y 的 Unicode 码点数。这个示例只通过公开原生方法访问对象，Y 本身无需知道字符串对象的原生字段布局。

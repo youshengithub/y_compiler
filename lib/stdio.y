@@ -30,7 +30,7 @@ void println(){
 
 // ── print_str: 输出字符串数组（以0结尾）──
 void write_text_stream(int text[256], int length, int stream){
-    asm("SYS 27\n");
+    asm("HOST write_text_stream\n");
 }
 
 void print_str(int s[256], int len){
@@ -61,7 +61,7 @@ int read_char(){
 
 // Return 1 for an interactive terminal, 0 for redirection, -1 for an invalid stream.
 int is_terminal(int stream){
-    asm("SYS 24\n");
+    asm("HOST is_terminal\n");
     return EAX;
 }
 
@@ -69,7 +69,7 @@ int is_terminal(int stream){
 // and -2 for invalid buffer arguments. On -2 no input or output is changed.
 // Store the copied code-point count in size on complete or truncated lines.
 int try_read_line(int buf[256], int capacity, int size[1]){
-    asm("SYS 26\n");
+    asm("HOST try_read_line\n");
     return EAX;
 }
 
@@ -112,7 +112,7 @@ int read_int(){
 // Read one whitespace-delimited signed decimal token. Return 1 on success,
 // 0 on malformed input or overflow, and -1 at EOF. Leave dest unchanged on failure.
 int try_read_int(int dest[1]){
-    asm("SYS 28\n");
+    asm("HOST try_read_int\n");
     return EAX;
 }
 

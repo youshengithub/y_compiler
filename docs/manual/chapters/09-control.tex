@@ -1,0 +1,59 @@
+\chapter{表达式和控制流实验}\label{ch:control-lab}
+
+如果程序走错分支，先把条件和已经调用过的动作分开看。这个实验先观察整数运算、布尔逻辑和求值顺序，再用有边界的循环完成分类。命令在手册的 \cmd{examples/workbook} 中运行，或对其中的单个文件给出完整路径。
+
+\section{整数运算、实数转换与显示}
+
+编写短的运算程序时，建议把需要比较的量各存到一个局部变量，再输出。这样既可观察算式结果，也可以用调试器检查它们。下面把负数整除、实数除法、位操作放在一起。负数整除按向下取整处理，使用显式 \cmd{to_real} 得到浮点运算。
+
+\noindent\cmd{arithmetic.y}
+
+\source{examples/workbook/arithmetic.y}
+
+\begin{terminal}
+yc run --vm arithmetic.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/arithmetic.txt}
+
+第一行验证 \cmd{-7 = 3 * (-3) + 2}。这个规则和部分 C/C++ 整数代码的向零截断不同，迁移分桶算法时应先确定业务要求。第二行的 \cmd{3.5} 来自转换后的除法。掩码用二进制或十六进制表达时，数字位置与位操作更容易对应。写协议字节、颜色标志和权限位时，可以先在同类小程序中校对结果。
+
+\section{短路与条件表达式只求值所需分支}
+
+给每个测试函数加一个计数，就能判断调用是否发生。逻辑与在左侧为假时跳过右侧，逻辑或在左侧为真时跳过右侧。条件表达式只选择一个结果分支。括号使布尔边界清晰，特别适合带函数调用的条件。
+
+\noindent\cmd{short_circuit.y}
+
+\source{examples/workbook/short_circuit.y}
+
+\begin{terminal}
+yc run --vm short_circuit.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/short-circuit.txt}
+
+逻辑运算产生布尔值，\cmd{outnum} 把它们显示为 0 和 1。这里第二、第三个布尔结果同为真，调用次数却有差别。这样的试验会同时覆盖真值与副作用，适合回归短路行为。返回后也可以把同一份真值测试改成 \cmd{yc test} 用例。
+
+\section{循环退出、跳过与事后核对}
+
+统计起止范围时，先约定终点是否包含。如果程序在中途遇到哨兵，可用 \cmd{break} 提前结束。只想跳过当前元素则用 \cmd{continue}。把循环初值、累加条件和结束值一起打印，可以区分边界错误。
+
+\noindent\cmd{loop_control.y}
+
+\source{examples/workbook/loop_control.y}
+
+\begin{terminal}
+yc run --vm loop_control.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/loop-control.txt}
+
+参与求和的是 1、3、5、7。\cmd{do ... while} 把条件放在循环体之后，因此至少执行一次。若需处理返回十分大的输入，用 \cmd{yc program.y --max-steps N} 在 VM 中给实验设置指令预算。循环的正常结束与预算耗尽需要分别验收。
+
+练习可以把停止值从 9 改成 0，再预测 \cmd{selected} 和 \cmd{rounds} 的区别。对需要重用的业务判断，建议提取成有名的函数，使主循环只保留控制流。

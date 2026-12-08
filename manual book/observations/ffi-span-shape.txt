@@ -1,0 +1,2 @@
+wrong_length.y:8:17: error: native std::span argument requires 3 elements
+[退出状态 1]

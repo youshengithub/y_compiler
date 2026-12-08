@@ -2,182 +2,182 @@
 #define __THREAD_Y__
 
 int thread_start(int entry, int argument){
-    asm("SYS 64\n");
+    asm("HOST thread_start\n");
     return EAX;
 }
 
 int thread_join(int handle, int result[1]){
-    asm("SYS 65\n");
+    asm("HOST thread_join\n");
     return EAX;
 }
 
 int thread_join_for(int handle, int result[1], int milliseconds){
-    asm("SYS 109\n");
+    asm("HOST thread_join_for\n");
     return EAX;
 }
 
 int mutex_new(){
-    asm("SYS 66\n");
+    asm("HOST mutex_new\n");
     return EAX;
 }
 
 int mutex_lock(int handle){
-    asm("SYS 67\n");
+    asm("HOST mutex_lock\n");
     return EAX;
 }
 
 int mutex_try_lock(int handle){
-    asm("SYS 68\n");
+    asm("HOST mutex_try_lock\n");
     return EAX;
 }
 
 int mutex_unlock(int handle){
-    asm("SYS 69\n");
+    asm("HOST mutex_unlock\n");
     return EAX;
 }
 
 int mutex_close(int handle){
-    asm("SYS 70\n");
+    asm("HOST mutex_close\n");
     return EAX;
 }
 
 int atomic_new(int value){
-    asm("SYS 71\n");
+    asm("HOST atomic_new\n");
     return EAX;
 }
 
 int atomic_load(int handle, int result[1]){
-    asm("SYS 72\n");
+    asm("HOST atomic_load\n");
     return EAX;
 }
 
 int atomic_store(int handle, int value){
-    asm("SYS 73\n");
+    asm("HOST atomic_store\n");
     return EAX;
 }
 
 int atomic_add(int handle, int delta, int result[1]){
-    asm("SYS 74\n");
+    asm("HOST atomic_add\n");
     return EAX;
 }
 
 int atomic_compare_exchange(int handle, int expected, int desired, int observed[1]){
-    asm("SYS 102\n");
+    asm("HOST atomic_compare_exchange\n");
     return EAX;
 }
 
 int atomic_close(int handle){
-    asm("SYS 75\n");
+    asm("HOST atomic_close\n");
     return EAX;
 }
 
 int semaphore_new(int count){
-    asm("SYS 76\n");
+    asm("HOST semaphore_new\n");
     return EAX;
 }
 
 int semaphore_acquire(int handle){
-    asm("SYS 77\n");
+    asm("HOST semaphore_acquire\n");
     return EAX;
 }
 
 int semaphore_try_acquire(int handle){
-    asm("SYS 78\n");
+    asm("HOST semaphore_try_acquire\n");
     return EAX;
 }
 
 int semaphore_release(int handle){
-    asm("SYS 79\n");
+    asm("HOST semaphore_release\n");
     return EAX;
 }
 
 int semaphore_close(int handle){
-    asm("SYS 80\n");
+    asm("HOST semaphore_close\n");
     return EAX;
 }
 
 int channel_new(int capacity){
-    asm("SYS 81\n");
+    asm("HOST channel_new\n");
     return EAX;
 }
 
 int channel_send(int handle, int value){
-    asm("SYS 82\n");
+    asm("HOST channel_send\n");
     return EAX;
 }
 
 int channel_try_send(int handle, int value){
-    asm("SYS 83\n");
+    asm("HOST channel_try_send\n");
     return EAX;
 }
 
 int channel_receive(int handle, int result[1]){
-    asm("SYS 84\n");
+    asm("HOST channel_receive\n");
     return EAX;
 }
 
 int channel_try_receive(int handle, int result[1]){
-    asm("SYS 85\n");
+    asm("HOST channel_try_receive\n");
     return EAX;
 }
 
 int channel_seal(int handle){
-    asm("SYS 86\n");
+    asm("HOST channel_seal\n");
     return EAX;
 }
 
 int channel_close(int handle){
-    asm("SYS 87\n");
+    asm("HOST channel_close\n");
     return EAX;
 }
 
 int mutex_lock_for(int handle, int milliseconds){
-    asm("SYS 88\n");
+    asm("HOST mutex_lock_for\n");
     return EAX;
 }
 
 int semaphore_acquire_for(int handle, int milliseconds){
-    asm("SYS 89\n");
+    asm("HOST semaphore_acquire_for\n");
     return EAX;
 }
 
 int channel_send_for(int handle, int value, int milliseconds){
-    asm("SYS 90\n");
+    asm("HOST channel_send_for\n");
     return EAX;
 }
 
 int channel_receive_for(int handle, int result[1], int milliseconds){
-    asm("SYS 91\n");
+    asm("HOST channel_receive_for\n");
     return EAX;
 }
 
 int thread_try_join(int handle, int result[1]){
-    asm("SYS 92\n");
+    asm("HOST thread_try_join\n");
     return EAX;
 }
 
 int channel_send_batch(int handle, int data[1024], int offset, int count){
-    asm("SYS 93\n");
+    asm("HOST channel_send_batch\n");
     return EAX;
 }
 
 int channel_try_receive_batch(int handle, int data[1024], int offset, int capacity){
-    asm("SYS 94\n");
+    asm("HOST channel_try_receive_batch\n");
     return EAX;
 }
 
 int channel_send_record(int handle, int record[256], int cells){
-    asm("SYS 103\n");
+    asm("HOST channel_send_record\n");
     return EAX;
 }
 
 int channel_receive_record(int handle, int data[255], int capacity, int length[1]){
-    asm("SYS 104\n");
+    asm("HOST channel_receive_record\n");
     return EAX;
 }
 
 int channel_receive_record_for(int handle, int data[255], int capacity, int length[1], int milliseconds){
-    asm("SYS 105\n");
+    asm("HOST channel_receive_record_for\n");
     return EAX;
 }
 
@@ -390,27 +390,27 @@ class IntChannel{
 };
 
 int barrier_new(int participants){
-    asm("SYS 95\n");
+    asm("HOST barrier_new\n");
     return EAX;
 }
 
 int barrier_wait(int handle, int milliseconds){
-    asm("SYS 96\n");
+    asm("HOST barrier_wait\n");
     return EAX;
 }
 
 int barrier_reset(int handle){
-    asm("SYS 97\n");
+    asm("HOST barrier_reset\n");
     return EAX;
 }
 
 int barrier_cancel(int handle){
-    asm("SYS 98\n");
+    asm("HOST barrier_cancel\n");
     return EAX;
 }
 
 int barrier_close(int handle){
-    asm("SYS 99\n");
+    asm("HOST barrier_close\n");
     return EAX;
 }
 

@@ -1,0 +1,8 @@
+
+[project]
+source = "main.y"
+target = "native"
+
+[profiles.debug.native]
+debug = true
+optimization = 0

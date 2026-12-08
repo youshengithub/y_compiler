@@ -1,0 +1,7 @@
+yc run --vm exercise_config.y
+count=3
+yc run --vm exercise_config.y -- 0
+count=0
+yc run --vm exercise_config.y -- abc
+Y error -1: text is not a valid integer
+[退出状态 1]

@@ -1,0 +1,58 @@
+\chapter{定长视图、原生缓冲和写回}\label{ch:spans-lab}
+
+缓冲区接口除了元素类型，还要表达方向、长度和允许借用的范围。C++ 的 \cmd{std::span} 提供按元素数表示的视图，Y 可将数组或切片映射到适当的原生参数。固定或动态长度由绑定声明区分。
+
+\section{读取固定长度的 C++ span}
+
+C++ 函数接收正好三个 \cmd{int32_t} 的只读视图。\cmd{sum3} 的 Y 绑定在调用边界核对数量，再在原生层转换每个元素。应用给它一个从较长数组取得的子切片。
+
+\noindent\cmd{span_bridge/samples.hpp}
+
+\source{examples/workbook/span_bridge/samples.hpp}
+
+\noindent\cmd{span_bridge/fixed.y}
+
+\source{examples/workbook/span_bridge/fixed.y}
+
+\begin{terminal}
+cd span_bridge
+yc run --native --cpp-standard 20 fixed.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/ffi-fixed-span.txt}
+
+返回 9 源于标记范围内的 2、3、4。可写实数视图把原生成功处理的结果写回原 Y 数组。\cmd{std::span} 不拥有内存，调用完成后的存续取决于应用所持有的原始数组或拥有者。
+
+\section{长度不符应该在调用前发现}
+
+给固定长度接口传两个元素的定长数组。调用方的静态类型已经包含长度，因此这类错误可以在原生调用之前发现。用短用例保留这条诊断。
+
+\noindent\cmd{span_bridge/wrong_length.y}
+
+\source{examples/workbook/span_bridge/wrong_length.y}
+
+\begin{terminal}
+yc check wrong_length.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/ffi-span-shape.txt}
+
+确定容量的接口可以利用静态形状减少运行时意外。动态切片仍要检查运行时长度，对可能从用户输入取得的范围，先在 Y 层给出友好的数据错误，再决定是否调用外部函数。
+
+\section{按数据方向选择缓冲设计}
+
+在 API 文档里写下数据进、数据出，以及是否读写同一位置。C 的长度参数可能是字节数或元素数，两者随配置变动时不能互换。对大缓冲区，可将 \cmd{std.bytes.Buffer} 作为拥有者，\cmd{Span} 作为临时参数。
+
+\begin{terminal}
+接口特征                  映射时应检查
+只读元素指针与数量         保留元素类型和实际长度
+可写元素指针与容量         写回时确认数量与方向
+原生拥有缓冲区别名         生命周期与释放入口
+同步借用子段               调用结束后是否还能使用
+\end{terminal}
+
+默认按头文件与实现的已知约定选择窄接口。使用自动生成器时，\cmd{--buffer-arg}、\cmd{--packed-arg} 等可记录人工确认的参数方向。针对可变缓冲或嵌套容器增加边界测试，覆盖零长度、容量不足与可写性。

@@ -1,0 +1,7 @@
+2
+0: 新成员
+User(name=小42, score=10, group=第2组)
+User(name=小42, score=10, group=第2组)
+User(name=小42, score=11, group=第2组)
+梨: 4
+桃: 7

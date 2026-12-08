@@ -1,0 +1,102 @@
+\chapter{语言语法速查与接口选择}\label{ch:syntax-reference}
+
+Y 的语法保留 C 风格的块、声明和表达式。下面按阅读源码时的任务列出常用形式。短模式用于查找，完整语义和错误案例请参阅前面的相应章节。每种形式只示意合法组合，宏、条件编译与语义规则会进一步限制具体使用位置。
+
+\section{值、表达式和调用}
+
+文本形参可以直接给出字符串默认值，例如 \cmd{text name="朋友"}。省略该实参时才求值，传入空字符串会保留空值。默认表达式可以读取前面已经确定的形参。由默认表达式生成的临时文本在本次调用的清理完成后释放。
+
+变量模式由一个类型和一个名字开始，\cmd{auto} 则依赖初始化表达式。形状写在变量名后，按值返回固定形状时注记写在函数返回类型里。类型推导可以从默认实参与目标类型补足。
+
+\begin{terminal}
+int count = 42;
+auto ratio = 1.25;
+bool enabled = true;
+text caption = u8"报告";
+int values[3] = [2, 3, 5];
+real[3] sample() { return [1, 2.5, 3]; }
+using Samples<T> = Matrix<T, 3>;
+auto selected = (enabled) ? values[0] : values[1];
+compute(width=4, height=10, offset=2);
+\end{terminal}
+
+\cmd{Matrix<T, 3>} 处需要项目已经声明相应泛型类型。\cmd{compute} 的参数名来自被调用函数的声明。写清实际的接收类型可在有多个潜在泛型推导来源时减少歧义。
+
+\section{引用与形状保留}
+
+代码里需要修改调用方对象时，用可写引用和调用侧取地址。只读接口的参数可接受已有值或符合形状的引用。固定数组与带长度的切片在方法体系中具有不同的长度契约。
+
+\begin{terminal}
+int read(const ref Meter value) { return value.amount(); }
+void update(ref Meter value) { value.increment(); }
+update(&meter);
+int count<N:int>(const ref int values[N]) { return N; }
+auto selected = slice(values, 1, 2);
+for (auto index, ref item in values) { item += index; }
+\end{terminal}
+
+示意里的 \cmd{Meter} 需提供可用的 \cmd{const} 方法和更新方法。变量 \cmd{selected} 借用原始数组，使用时需要让源有效。静态引用的元素与形状不应依靠调用者手工维护长度。
+
+\section{可增长的集合}
+
+下面是列表和空字典的声明形式。把这两条声明放在应用的入口或其他函数中。
+
+\begin{terminal}
+import std.collections as c;
+using auto values = c::list([1, 2])?;
+using auto counts = c::Dict<int>();
+\end{terminal}
+
+\cmd{len(values)} 查询列表或字典变量的长度。\cmd{for (auto item in values)} 按值遍历列表。完整入口、元组解构和实测输出见第~\ref{ch:collections-lab}~章。
+
+\section{作用域、入口与错误处理}
+
+顶层脚本、只含声明时的 \cmd{main} 和显式入口均是合法组织形式。拥有资源的变量尽量跟随使用范围声明。一个块内的失败可由它的 \cmd{try/catch} 处理，或沿 \cmd{Result} 返回类型传播。
+
+\begin{terminal}
+using auto input = fs::open(path)?;
+defer log_completed();
+try {
+    auto value = operation()?;
+    use(value);
+} catch (result::Error error) {
+    report(error.code, error.message);
+}
+\end{terminal}
+
+成功时跳过处理块。失败在清理已离开作用域的对象后进入最近的对应处理块。处理后的普通控制流可以继续，也可以显式返回。出错消息若取自短期视图，必须保证拥有者到使用处仍有效。
+
+\section{导入、公开和原生边界}
+
+模块名选择公开函数的来源。原生声明用 \cmd{extern c} 或 \cmd{extern cpp}，分别告诉编译器外部目标使用的接口。原生头文件的语法检查由对应工具链完成。
+
+\begin{terminal}
+import std.io as io;
+import "measure-package"::stats as stats;
+export int count(int value) { return value; }
+#include c <stdlib.h>
+extern c i32 absolute(i32 value) as abs;
+#include cpp "metrics.hpp"
+extern cpp real metrics::score(real value);
+\end{terminal}
+
+\cmd{export} 声明位于相应项目模块中，调用者通过 \cmd{import} 使用它。直接 C++ 限定名适合目标签名互相可区分的重载。使用 \cmd{as} 可给外部同名函数提供明确的 Y 名字。
+
+\section{按当前编译器验证这些形式}
+
+下面的文件采用已经在前文测试的泛型与数组形状组合。将查到的模式放进一个完整入口，再执行两条命令，能及时发现当前版本的语义限制。
+
+\noindent\cmd{syntax_witness.y}
+
+\source{examples/workbook/syntax_witness.y}
+
+\begin{terminal}
+yc check syntax_witness.y
+yc run --vm syntax_witness.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/syntax-witness.txt}
+
+在学习一个新语法时，同时编写最短的成功例和一条失败例。它们既是个人的备忘，在更新编译器时也能充当回归用例。

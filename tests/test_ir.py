@@ -2,18 +2,59 @@
 
 import unittest
 
-from src.ir import I64_MAX, I64_MIN, IRError, parse_ir
+from src.frontend.float_literals import float_literal_bits
+from src.ir import HOST_SERVICES, I64_MAX, I64_MIN, IRError, format_native_cpp_features, parse_ir, read_native_cpp_features
 from src.native import emit_c
-from src.postprocesser import Postprocesser
-from src.runner import ExecutionError, Runner
+from src.frontend.postprocessor import Postprocesser
+from src.vm.runner import ExecutionError, Runner
 
 
 class IntegerSyntaxTests(unittest.TestCase):
+    def test_cpp_requirements_survive_ir_comments_and_validate_their_values(self):
+        supported = {"std::span", "std::u8string", "char8_t", "std::expected"}
+        header = format_native_cpp_features(supported)
+        self.assertEqual(read_native_cpp_features(header), supported)
+        self.assertEqual(read_native_cpp_features(header + header), supported)
+        self.assertEqual(read_native_cpp_features("OUTNUM 3\n"), set())
+        parse_ir(header + "OUTNUM 3\n")
+        for comment in ("// y-native-cpp-feature", "// y-native-cpp-feature bogus",
+                        "// y-native-cpp-feature char8_t extra"):
+            with self.subTest(comment=comment), self.assertRaisesRegex(IRError, "invalid C\\+\\+ feature metadata"):
+                read_native_cpp_features(comment)
+
+    def test_float_bit_literals_round_once_to_the_destination_width(self):
+        cases = (
+            ("f32bits(1.000000059604644775390625)", 0x3f800000),
+            ("f32bits(1.000000059604644775390626)", 0x3f800001),
+            ("f32bits(1e-45)", 1),
+            ("f32bits(-1e-100)", 0x80000000),
+            ("f64bits(5e-324)", 1),
+            ("f64bits(-0.0)", I64_MIN),
+        )
+        for literal, bits in cases:
+            with self.subTest(literal=literal):
+                self.assertEqual(float_literal_bits(literal), bits)
+        with self.assertRaisesRegex(ValueError, "f32 bit literal overflows"):
+            float_literal_bits("f32bits(3.5e38)")
+
     def test_system_service_ids_require_known_immediates(self):
         for instruction in ("SYS 0", "SYS -1", "SYS EAX"):
             with self.subTest(instruction=instruction):
                 with self.assertRaisesRegex(IRError, "supported immediate service number"):
                     parse_ir(instruction)
+
+    def test_named_host_services_also_decode_legacy_ir(self):
+        for number, (name, _) in HOST_SERVICES.items():
+            with self.subTest(service=name):
+                instruction = [("HOST", (number,))]
+                self.assertEqual(parse_ir(f"HOST {name}"), instruction)
+                self.assertEqual(parse_ir(f"SYS {number}"), instruction)
+        self.assertEqual(Postprocesser().process("SYS +024\nEXIT EAX\n"),
+                         "HOST is_terminal\nEXIT EAX\n")
+        self.assertEqual(emit_c("HOST is_terminal\nEXIT EAX\n"),
+                         emit_c("SYS 24\nEXIT EAX\n"))
+        with self.assertRaisesRegex(IRError, "unknown host service 'missing'"):
+            parse_ir("HOST missing")
 
     def test_address_of_requires_a_cell(self):
         with self.assertRaisesRegex(IRError, "ADDR requires an address operand"):
@@ -39,6 +80,37 @@ class IntegerSyntaxTests(unittest.TestCase):
 
 
 class ControlFlowTests(unittest.TestCase):
+    def test_compact_source_ir_remaps_calls_locations_and_debug_ranges(self):
+        raw = (
+            "FRAME\nJMP @entry\n"
+            "ALLOC @dead\nJMP 3\nMOV EAX 99\nRET\n"
+            "LABEL @entry // yc-source 10\nCALL @apply // yc-source 20\nEXIT EAX\n"
+            "ALLOC @apply\nJMP 3\n"
+            "MOV EAX 42 // yc-source 30 // yc-block-start 1\nRET // yc-block-end 1\n"
+        )
+        symbols = {}
+        locations = {}
+        blocks = {}
+        parsed = []
+        compact = Postprocesser().process(raw, compact_ir=True, symbols=symbols, parsed=parsed,
+                                          source_offsets=locations, block_ranges=blocks)
+        self.assertEqual(compact, "FRAME\nJMP 1\nNOP\nCALL 2\nEXIT EAX\nMOV EAX 42\nRET\n")
+        self.assertEqual(symbols, {"apply": (5, 7)})
+        self.assertEqual(locations, {2: 10, 3: 20, 5: 30})
+        self.assertEqual(blocks, {1: (5, 7)})
+        self.assertEqual(parsed, parse_ir(compact))
+        self.assertEqual(Runner(verbose=False).RUN(compact), 42)
+
+    def test_compact_source_ir_preserves_program_counter_reads_and_dynamic_targets(self):
+        for raw in (
+            "JMP 2\nNOP\nMOV EAX EIP\nEXIT EAX\n",
+            "JMP 2\nNOP\nMOV EAX 4\nCALLI EAX\nEXIT 0\n",
+            "JMP 2\nNOP\nMOV EAX 4 // yc-unsafe\nEXIT EAX\n",
+            "JMP 2\nNOP\nMOV EAX @entry\nEXIT EAX\nLABEL @entry\nEXIT 0\n",
+        ):
+            with self.subTest(raw=raw):
+                self.assertEqual(Postprocesser().process(raw, compact_ir=True), Postprocesser().process(raw))
+
     def test_vm_instruction_budget_counts_actual_steps(self):
         runner = Runner(verbose=False, max_steps=5)
         with self.assertRaisesRegex(ExecutionError, r"IR instruction 1: instruction limit \(5\) reached"):

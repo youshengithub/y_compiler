@@ -1,0 +1,4 @@
+yc test
+PASS smoke
+yc lib pack -o ../multiplier.ylib
+..ylib

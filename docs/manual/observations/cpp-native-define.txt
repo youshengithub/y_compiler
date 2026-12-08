@@ -1,0 +1,4 @@
+yc run --native main.y
+14
+yc run --native --native-define REPORT_FACTOR=6 main.y
+42

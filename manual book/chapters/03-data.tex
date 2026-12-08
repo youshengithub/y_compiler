@@ -1,0 +1,86 @@
+\chapter{文本、文件与错误处理}\label{ch:data}
+
+\section{用 Result 表示失败，用 Option 表示缺少值}
+\cmd{std.result} 提供 \cmd{Result<T>} 和 \cmd{Status}。调用接口时有两种常见写法。希望自行恢复时，先用 \cmd{is_ok()} 检查，再读取 \cmd{value()} 或 \cmd{error()}。希望把错误交给调用者时，在一个显式返回 \cmd{Result<T>} 或 \cmd{Status} 的函数中使用 \cmd{?}。
+
+\begin{terminal}
+import std.result as result;
+
+result::Result<int> divide(int total, int count) {
+    if (count == 0) {
+        return result::err_with<int>(2, u8"除数不能是零");
+    }
+    return result::ok(total / count);
+}
+
+result::Result<int> double_share(int total, int count) {
+    auto share = divide(total, count)?;
+    return result::ok(share * 2);
+}
+\end{terminal}
+
+若 \cmd{divide} 成功，\cmd{share} 持有实际结果。若失败，\cmd{?} 清理当前作用域已获取的资源并将错误向上返回。有结果值的函数用 \cmd{result::ok(value)}。只有成功或失败的接口用 \cmd{result::success()} 或 \cmd{result::failure_with(code, message)}。当 \cmd{Status} 从程序入口返回失败时，调用命令以非零状态退出并给出错误信息。
+
+\cmd{std.option} 的 \cmd{Option<T>} 表达“有值”或“没有值”。搜索没有匹配项，通常也是有效结果。\cmd{some(0)} 包含值 0，\cmd{none<int>()} 表示缺少值。用 \cmd{value_or} 提供备用值，或用 \cmd{value_or_else} 只在缺少值时执行无参函数。
+
+\subsection{先决定调用方究竟需要区分几种情况}
+用笔记文件为例，成功读到内容、成功确认文件读完、读文件失败是三种结果。前两种都说明读取操作本身完成，可以由 \cmd{Option} 区分；遇到编码错误或读取上限时，外层 \cmd{Result} 会携带失败原因。先判断外层，再看内层，才能让读文件的循环遇到真正的末尾才正常停止。这套分层也适用于“查无记录”的接口。找不到某个可选记录可以用 \cmd{None} 表示，无法打开数据库则要返回错误，让调用者有机会区别对待。
+
+\cmd{double_share} 用 \cmd{?} 表明当前函数接受底层函数的错误契约。比如调用 \cmd{divide(12, 3)} 时，函数先得到四，再返回八。调用 \cmd{divide(12, 0)} 时，错误码二和错误消息沿返回路径交给调用者，本次 \cmd{double_share} 也在到达乘法前结束。把这些决定集中在接口边界可以让中间层非常短。需要追加当前操作的上下文时，则可以先检查错误，再决定是保留原错误、记录输入位置，还是形成更合适的上层错误。系统定位需要错误码，给操作者阅读的文字应当补充是哪次操作失败。
+
+\section{在局部处理 Result 错误}
+用 \cmd{try} 和 \cmd{catch} 在当前函数中处理一组返回 \cmd{Result} 的操作。对要捕获失败的调用，写上 \cmd{?}。成功时继续执行 \cmd{try} 中的下一条语句，失败时进入最近的对应 \cmd{catch}。捕获变量声明为 \cmd{result::Error}，可读取 \cmd{code} 和 \cmd{message}。处理结束后继续执行后面的语句，也可从处理块提前返回。
+
+\source[samepage=true]{examples/recover.y}
+
+在 \cmd{examples} 运行 \cmd{yc run --vm recover.y}，程序先输出 \cmd{12}，再输出“9 缺少配置”，最后输出“继续运行”。处理范围外的 \cmd{?} 仍按显式 \cmd{Result} 返回类型传播错误。除零、数组越界等运行时故障由运行时单独报告。
+
+\subsection{以 recover.y 为例逐步确认跳转位置}
+第一条 \cmd{read(true)?} 返回成功。此时变量 \cmd{value} 绑定到整数十二，之后的打印语句正常执行。第二次调用使用 \cmd{false}，于是 \cmd{?} 走失败分支。当前 \cmd{try} 中这条语句之后的工作会被跳过，错误对象交给紧随其后的 \cmd{catch}。这个错误由示例函数主动返回，\cmd{code} 等于九，\cmd{message} 中的文字由库与调用方用来解释具体业务状态。处理块照常结束，所以下一条打印“继续运行”的语句仍然可以执行，入口最终返回零。测试这种局部恢复，要同时断言错误前已发生的输出、处理块的输出、以及处理后的状态。
+
+读者也可以问这样一个问题。若后续工作依赖失败操作提供的数据，应当在处理块里结束函数，还是提供明确的默认值后继续。关键在于继续执行时每个业务量都要有来源。例如配置缺少时，仅在产品允许默认配置的场景补一份配置；如果配置控制实际数据写入，保留失败状态通常更容易排查。语言提供的是跳转与清理规则，采用何种恢复策略仍由接口的业务契约决定。
+
+\section{UTF-8 与借用}
+\cmd{text} 的 \cmd{len(value)} 统计 Unicode 码点，\cmd{byte_len(value)} 统计字节。例如 \cmd{u8"你好"} 的两个数分别是 2 和 6。码点与终端显示宽度或用户感知的字符数有各自的含义。可通过 \cmd{for (auto point in value)} 遍历码点。文本中的 \cmd{\0} 仍是一个字节，交给原生库之前应确认该库是否接受长度。
+
+使用 \cmd{std.text} 完成 \cmd{find}、\cmd{contains}、\cmd{slice}、\cmd{trim}、\cmd{replace} 和 \cmd{parse_int}。搜索与切片按码点工作。边界错误由有结果类型的接口返回。\cmd{replace} 处理从左到右、互不重叠的匹配，\cmd{count=0} 复制源文本，省略次数会替换所有匹配。要解析命令行整数，可以写 \cmd{int port = strings::parse_int(argument)?;}。
+
+\cmd{OwnedText} 拥有缓冲区。\cmd{view()} 产生只能在拥有者有效期间使用的 \cmd{text}。用 \cmd{using auto} 管理拥有者，最后一个使用其视图的表达式仍应位于作用域内。如果函数必须把所拥有的资源交出去，可按接口契约写 \cmd{return move(owner);}。需要检查作用域时，保持 \cmd{using} 声明靠近实际使用位置。
+
+命名格式用 \cmd{io::print_format("{name} = {value}", name=label, value=count)?;}。\cmd{{}} 读取位置参数。重复的 \cmd{{name}} 使用同一个已经求值的实参。用双花括号输出字面花括号。生成文本可用 \cmd{strings::format}，再按 \cmd{OwnedText} 的生命周期读取。
+
+\section{完整示例与逐行读取}
+在 \cmd{examples} 中运行以下程序。它使用 \cmd{std.args} 取得命令行参数、\cmd{fs::info} 查询路径、\cmd{fs::open} 打开已有文件，并在错误和提前退出时自动释放资源。
+
+\source[firstline=1,lastline=26]{examples/read_notes.y}
+
+入口选择传入的路径，或读取当前目录的 \cmd{notes.txt}。
+
+\source[firstline=28,samepage=true]{examples/read_notes.y}
+
+\begin{terminal}
+yc run --vm read_notes.y -- notes.txt
+\end{terminal}
+
+\begin{terminal}
+1: 第一条笔记
+2:
+3: 第三行包含空格 Y
+共 3 行
+\end{terminal}
+
+空行的 \cmd{is_some()} 为真，文件末尾才为假。\cmd{input.read_line()} 按 UTF-8 解码并会移除行结束符，默认行上限为 16 MiB。用于标准输入的对应接口是 \cmd{io::read_line()}。对于字节协议或二进制文件，用 \cmd{std.bytes} 的缓冲区和切片或 \cmd{fs::read_bytes()}。
+
+\subsection{按作用域为笔记读取器画出生命周期}
+入口从命令行得到一个拥有文本的参数对象，再把其视图交给 \cmd{show_notes}。前者在整个调用期间保持有效，所以后者可以先查元数据，再用同一段路径打开文件。对已有路径的检查可以改善错误提示；因为文件系统可能在检查和打开之间发生变化，\cmd{fs::open(path)?} 仍然要处理真正的打开结果。只依靠前面的 \cmd{is_file()} 无法替代这一步。
+
+进入循环后，每轮读到的文本都由该轮的 \cmd{line} 管理。业务变量 \cmd{value} 借用的是这一轮的字节。它能安全传给当轮的格式化函数。下一轮会创建新的拥有者，之前那一轮的文本已完成清理。因此，若要把某一行保存到循环后再输出，应当保存独立拥有的文本。直接把每一轮的视图赋给循环外的变量会产生生命周期问题。
+
+输出中的第二行只有编号，因为输入的第二行确实存在，内容恰好为空。循环到文件末尾时，\cmd{is_some()} 才变为假，随后跳出循环，文件对象仍由外层的 \cmd{using} 管理。最后的三行计数对应三个成功读到的逻辑行。对照这一流程写测试，可分别准备空文件、一个空行、最后一行没有结束符的文件和包含非法字节的文件。前几例决定产品要怎样定义行数，最后一例验证错误是否沿设计好的结果路径返回。
+
+\section{文件写入和作用域}
+文本用 \cmd{fs::read_text}、\cmd{fs::write_text}，二进制用 \cmd{fs::read_bytes}、\cmd{fs::write_bytes}。当前 \cmd{write_text} 和 \cmd{write_bytes} 使用同目录暂存文件并替换目标，适合写小型配置或报告。流式写大文件用 \cmd{fs::create} 返回的写入对象，按接口约定写入和关闭。
+
+\cmd{fs::path_parts} 只分析路径文本，可以得到父路径、文件名、词干和后缀。点文件如 \cmd{.env} 没有后缀。用 \cmd{fs::info} 或 \cmd{fs::exists} 查询当前文件系统，用 \cmd{fs::open_dir} 遍历目录。目录读取器返回的短期名字视图应在下一次读取前用完，或复制成自己的文本。
+
+用 \cmd{using} 让具备公开 \cmd{void close()} 的对象按作用域释放。获取多个成功的对象时，离开作用域会逆序关闭。处理 \cmd{return}、\cmd{break}、\cmd{continue} 和 \cmd{?} 的路径也会执行清理。\cmd{defer} 用于把普通调用延后至离开当前块，多个延后调用按逆序执行。

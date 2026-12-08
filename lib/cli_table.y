@@ -16,8 +16,8 @@ class TextColumns{
         return 0;
     }
 
-    int append(int value[1024],int count,int field_width,int right){
-        if(count<0 || count>1023 || field_width<0 || field_width>1023 ||
+    int append(const int value[],int count,int field_width,int right){
+        if(count<0 || count>len(value) || count>1023 || field_width<0 || field_width>1023 ||
            (right!=0 && right!=1)){return -1;}
         int padding;padding=0;
         if(count<field_width){padding=field_width-count;}
@@ -43,8 +43,16 @@ class TextColumns{
         return this.append(text,count,field_width,1);
     }
 
+    int append(text value,int field_width,bool align_right=false){
+        int count=len(value);
+        if(count>1023){return -1;}
+        int points[1023];
+        for(auto index,auto point in value){points[index]=point;}
+        return this.append(points,count,field_width,(align_right)?1:0);
+    }
+
     // Width is measured in Unicode scalars. The complete row is terminated.
-    int copy_to(int text[1024],int capacity){
+    int copy_to(int text[],int capacity){
         return line.copy_to(text,capacity);
     }
 };

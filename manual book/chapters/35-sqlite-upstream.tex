@@ -1,0 +1,81 @@
+\chapter{SQLite 与 fmt 上游集成案例}\label{ch:sqlite-upstream}
+
+这个案例在同一个 Y 应用中接入 C 的 SQLite 和 C++ 的 fmt。应用只关心“打开数据库，查询计数，产生标题”这三件事。两种原生库的签名、链接位置和资源生命周期交给各自的 Y 模块。案例在 Windows/MSVC 和 Linux/GCC 上完成了实际构建与运行。
+
+\section{应用结构与准备测试数据库}
+
+案例使用三条人工样本，不依赖外部数据库服务。将创建数据库的脚本保存在案例目录中，输出文件处于 \cmd{fixtures} 内。手册源码包包含脚本与 Y 源文件，运行仍需要平台上的 SQLite 和 fmt 依赖资料。本节显示这些依赖怎样进入上游模块。
+
+\noindent\cmd{capstone/notes/make_fixture.py}
+
+\source{examples/workbook/capstone/notes/make_fixture.py}
+
+\begin{terminal}
+cd capstone/notes
+python make_fixture.py
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/notes-fixture.txt}
+
+脚本针对实验目录的固定数据库路径，重复执行时重新填充样本。图书中的数据库位置与发布后的应用路径分开。创建样本后，应把对应 SQLite 的头文件、链接输入和运行时库加入平台清单。
+
+这份数据库是可重新建立的运行资料，SQLite 的头文件和库才是构建输入。生成三条样本可以先验证测试材料完整，但无法证明 Y 的绑定已能调用 SQLite。同样，编译成功也无法证明程序启动时会找到数据库。两个条件分别由生成脚本与后续应用运行确认。把数据库作为交付资产时，使用文件名含空格和多字节字符的样本，还能检查命令引用、文件路径及文本转换是否一致。
+
+\section{SQLite 的两个资源生命周期}
+
+连接持有已打开的数据库，语句持有已准备好的查询。一次查询结束先释放语句，应用结束再关闭连接。把关闭入口收进两个对象的方法后，Y 调用方用作用域管理它们。下方展示查询对象的简化接口结构。
+
+\begin{terminal}
+class Statement {
+    private int native;
+    void init(int value) { native = value; }
+    void close() {
+        if (native != 0) { ffi_sqlite3_finalize(native); native = 0; }
+    }
+};
+class Connection {
+    private int native;
+    void init(int value) { native = value; }
+    void close() {
+        if (native != 0) { ffi_sqlite3_close(native); native = 0; }
+    }
+};
+\end{terminal}
+
+SQLite 的 \cmd{sqlite3_prepare_v2} 通过输出参数交回本次语句句柄。声明中应标注输出方向，原生适配层将结果写回 Y。头文件的 \cmd{const char *} SQL 参数使用零结尾约定。使用 \cmd{std.result} 包装失败，可保留错误码和适合显示的稳定消息。
+
+一个语句依附于创建它的连接。即便 SQL 解析已经成功，语句仍会在读取结果时使用该连接，所以应先释放语句再关闭连接。失败路径也可能发生在连接打开之后，这时清理连接就与是否拿到查询结果无关。读这段简化类时，可以逐步标出连接如何从打开变为关闭，以及语句如何从创建走到释放。句柄清零使封装能根据自身状态略过重复关闭。此处的句柄应交回最初分配它的 SQLite 释放函数。
+
+\section{用 fmt 返回一个独立拥有者}
+
+标题通过 C++ \cmd{std::string} 返回。示例把字符串转成 Y 的 \cmd{OwnedText}，让应用可以在打印后按作用域自动释放。公开的 \cmd{count} 隐藏原生函数的命名空间和返回类型。
+
+\noindent\cmd{capstone/notes/format_notes.hpp}
+
+\source{examples/workbook/capstone/notes/format_notes.hpp}
+
+\noindent\cmd{capstone/notes/format.y}
+
+\source{examples/workbook/capstone/notes/format.y}
+
+这份头文件依赖实际的 fmt 头文件目录。Linux 和 Windows 上给出同一组源码时，仍应使用对应平台工具。C++ 字符串的释放动作属于桥接层，Y 取得的拥有者由 \cmd{using} 或对应的 \cmd{close()} 管理。
+
+C++ 完成标题格式化后，原生适配把返回的字符串交到 Y，\cmd{strings::adopt} 将所得资源交给 \cmd{OwnedText}。应用持有 \cmd{caption} 的整个作用域，足以保证 \cmd{caption.view()} 在打印时有效。该视图依附于拥有者，如果计划在拥有者关闭后继续使用标题，应保存一个独立拥有的数据值。这个所有权约定与 SQLite 查询对象相似，实际的释放入口各自属于来源模块。
+
+\section{平台清单把原生资料留在库内}
+
+同一个 SQLite Y 模块可以在 Linux 通过 \cmd{pkg-config} 选择 \cmd{sqlite3}，在 Windows 使用与 MSVC ABI 相符的导入库和 DLL。依赖这些平台资料的声明放在上游库的清单中。应用只给出 Y 库依赖。
+
+\begin{terminal}
+[native.targets.x86_64-linux-gnu]
+packages = ["sqlite3"]
+
+[native.targets.x86_64-windows-msvc]
+include_dirs = ["vendor/include"]
+libraries = ["vendor/windows-x64/sqlite3.lib"]
+runtime_libraries = ["vendor/windows-x64/sqlite3.dll"]
+\end{terminal}
+
+实际文件应出现在声明的位置，由可信的 SQLite 发行或团队构建提供。\cmd{.lib} 用于链接，\cmd{.dll} 用于运行。头文件应该与同一个版本的二进制接口相符。下一章将基于两个已经准备的 \cmd{.ylib} 包，从应用下游恢复并打包。

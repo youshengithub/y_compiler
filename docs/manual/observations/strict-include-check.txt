@@ -1,0 +1,2 @@
+missing_include.y:2:1: error: include file not found: "absent-manual-helper.y"
+[退出状态 1]

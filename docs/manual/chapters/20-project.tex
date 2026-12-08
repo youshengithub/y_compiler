@@ -1,0 +1,71 @@
+\chapter{一个项目如何解析自己的入口与模块}\label{ch:project-lab}
+
+源文件规模增长后，入口、可见符号和构建目标需要各自有明确的归属。\cmd{yproject.toml} 负责把路径和构建配置连接起来，源文件只负责程序本身。这个实验使用一个主模块、一个计算模块和一个共享包含文件。
+
+\section{目录布局和可切换的入口}
+
+练习目录 \cmd{projects/metric} 提供如下三个主要入口文件。按照清单默认执行程序时，会寻找 \cmd{launch}。改传 \cmd{--entry alternate} 时，仅此次运行选择另一个函数。这样可为旧的宿主启动流程保留函数名，同时保持测试能直接调用入口。
+
+\noindent\cmd{projects/metric/yproject.toml}
+
+\source{examples/workbook/projects/metric/yproject.toml}
+
+\noindent\cmd{projects/metric/include/constants.y}
+
+\source{examples/workbook/projects/metric/include/constants.y}
+
+\noindent\cmd{projects/metric/lib/numbers.y}
+
+\source{examples/workbook/projects/metric/lib/numbers.y}
+
+\noindent\cmd{projects/metric/src/main.y}
+
+\source{examples/workbook/projects/metric/src/main.y}
+
+\begin{terminal}
+cd projects/metric
+yc check
+yc run
+yc run --entry alternate
+yc test
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/metric-entry.txt}
+
+模块只公开 \cmd{score}，内部的 \cmd{factor} 可以重构。预处理的包含保护避免把同一宏定义重复带进一个编译单元。\cmd{strict_includes} 使漏装共享包含文件时尽早报错。入口名从清单和命令行选择，调用者看到的是入口程序的输出与退出状态。
+
+\section{同一项目导出调试用 IR}
+
+配置 \cmd{profiles.ir} 改变构建目标及输出位置。切换时不会改动默认配置，可以把导出的 IR 交给 VM 单独验证。现有清单的 Native 配置、依赖和测试仍由同一份项目记录。
+
+\begin{terminal}
+yc --build-profile ir
+yc check --from-ir output/metric.ir
+yc run --from-ir --vm output/metric.ir
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/metric-ir.txt}
+
+同时保存源码和生成时生效的配置，可以在报告编译差异时复现。IR 是运行当前编译结果的手段。发布和改动仍以 Y 源码、项目清单与锁文件为准。需要 VM 源码断点时，导出时另加 \cmd{--debug-symbols}。
+
+\section{错误路径能反映真正的模块边界}
+
+在同一目录另放一个只用于诊断的文件，尝试直接调用模块内部的 \cmd{factor}。\cmd{yc check} 应找到模块的声明，再报告该符号没有导出。这和模块路径写错是两类问题。
+
+\noindent\cmd{projects/metric/src/private_attempt.y}
+
+\source{examples/workbook/projects/metric/src/private_attempt.y}
+
+\begin{terminal}
+yc check src/private_attempt.y
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/metric-private.txt}
+
+对外使用的操作应由模块公开。调用者需要分数时，使用 \cmd{numbers::score}。发布接口前确定参数、返回值和失败语义能作为后续版本的契约。

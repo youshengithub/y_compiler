@@ -1,0 +1,92 @@
+\chapter{依赖图、版本选择与可重现的镜像}\label{ch:solver-lab}
+
+依赖求解要在整个图上找到共存的版本。只看直接依赖容易漏掉两个上游都使用的共享库。本章先用真实的本地路径依赖展示图和冲突，再以已完成的镜像回归记录解释版本范围。
+
+\section{共同依赖只记录一个可共存版本}
+
+四个清单角色分别是应用、两个上游接口和共同的 \cmd{core}。两个接口分别对输入数值加偏移，内层核心函数负责缩放。应用只导入 \cmd{left} 与 \cmd{right}。读者可以用 \cmd{tree} 观察核心依赖的共享位置。
+
+\noindent\cmd{solver/core/yproject.toml}
+
+\source{examples/workbook/solver/core/yproject.toml}
+
+\noindent\cmd{solver/core/lib/module.y}
+
+\source{examples/workbook/solver/core/lib/module.y}
+
+\noindent\cmd{solver/left/yproject.toml}
+
+\source{examples/workbook/solver/left/yproject.toml}
+
+\noindent\cmd{solver/left/lib/module.y}
+
+\source{examples/workbook/solver/left/lib/module.y}
+
+\noindent\cmd{solver/right/yproject.toml}
+
+\source{examples/workbook/solver/right/yproject.toml}
+
+\noindent\cmd{solver/right/lib/module.y}
+
+\source{examples/workbook/solver/right/lib/module.y}
+
+\noindent\cmd{solver/app/yproject.toml}
+
+\source{examples/workbook/solver/app/yproject.toml}
+
+\noindent\cmd{solver/app/main.y}
+
+\source{examples/workbook/solver/app/main.y}
+
+\begin{terminal}
+cd solver/app
+yc lib tree
+yc lib why core
+yc lib lock
+yc run --locked
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/shared-core.txt}
+
+\cmd{core} 的版本 1.4.2 同时满足 \cmd{^1.2.0} 和 \cmd{~1.4.0}。固定路径依赖检查该路径上实际存在的版本是否在范围内。镜像依赖则可在同一范围内搜索多个可下载版本。应用导入自己直接声明的模块，上游模块各自调用所依赖的核心模块。
+
+\section{展示确实没有交集的版本要求}
+
+下例故意声明一个需要 \cmd{core} 2.0.0 的依赖。根目录仍使用上面的 1.4.2 路径。版本检查报告哪一条依赖要求发生冲突，从而告诉读者应该调整哪里。
+
+\noindent\cmd{solver/incompatible/yproject.toml}
+
+\source{examples/workbook/solver/incompatible/yproject.toml}
+
+\noindent\cmd{solver/conflict/yproject.toml}
+
+\source{examples/workbook/solver/conflict/yproject.toml}
+
+\begin{terminal}
+cd solver/conflict
+yc lib tree
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/transitive-conflict.txt}
+
+换成镜像依赖时，求解器可以在多个可下载版本间选择，解决当前候选组合冲突后再继续。路径依赖只提供那一个实际清单，因此没有其它同名版本可试。团队可先升级需要新主版本的上游，再统一提升依赖范围。
+
+\section{用 JSON 自动读取依赖图}
+
+在自动化中选择 JSON 输出，分析根依赖与各节点的路径或版本。下面使用同一个项目，直接列出两个根和共享核心。人读的树适合看结构。JSON 适合稳定地筛选字段。
+
+\begin{terminal}
+cd solver/app
+yc lib tree --json
+yc lib why core --json
+\end{terminal}
+
+{\small\color{ymuted}实测记录}
+
+\source{observations/shared-core-json.txt}
+
+锁会保留选中的实际版本和摘要。普通锁定尽量沿用仍满足约束的已锁版本，明确升级时运行 \cmd{yc lib lock --update}。当 \cmd{rc.10} 与 \cmd{rc.2} 同属已纳入的预发行系列，数字组件的顺序决定候选优先级。对稳定范围，避免无意写入预发行约束。

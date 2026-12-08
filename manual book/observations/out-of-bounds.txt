@@ -1,0 +1,3 @@
+y runtime: IR instruction 6: array index out of bounds (index 3, size 3) (out_of_bound
+    s.y:5)
+[退出状态 1]

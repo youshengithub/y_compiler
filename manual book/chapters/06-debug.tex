@@ -1,0 +1,73 @@
+\chapter{编辑器、调试与诊断}\label{ch:debug}
+
+\section{安装 VS Code 扩展}
+在 Extensions 视图用 \textbf{Install from VSIX} 安装与当前 Y 构建配套的扩展。源码检出可以先运行 \cmd{python editors/vscode/package_vsix.py}，从 \cmd{output/} 中选择生成的 VSIX。安装后打开包含 \cmd{yproject.toml} 的项目目录，再打开 \cmd{.y} 文件。
+
+补全、跳转、签名帮助和错误定位由 \cmd{yc lsp} 提供。扩展默认从当前环境找到 \cmd{yc}。要用指定解释器，可把设置 \cmd{y.compiler.command} 指到对应的 Python，再将 \cmd{y.compiler.arguments} 设为 \cmd{["-P", "-m", "ycompiler"]}。源码检出可把参数列表设为 \cmd{main.py} 的绝对路径。已有 \cmd{yc env use} 选中的项目环境会参与编辑、调试和项目命令。
+
+\begin{itemize}
+  \item 写 \cmd{io::} 查看模块公开函数。对函数调用输入未填的参数名，可补全为 \cmd{name=}。
+  \item 开启 \cmd{editor.inlayHints.enabled} 后可查看 \cmd{auto} 的类型，包括数组维度和函数签名。
+  \item 用 \textbf{Go to Definition} 查看声明或包含文件，用 \textbf{Find All References} 浏览引用。
+  \item \textbf{Format Document} 与 \cmd{yc fmt} 共用格式化器。对未声明的符号可尝试 \textbf{Quick Fix} 加入适用的包含文件。
+\end{itemize}
+
+\section{在 VM 中看清程序状态}
+VS Code 的 Run and Debug 视图可以选择 \textbf{Y VM} 配置。单击行号左侧设置断点，在暂停处查看 \textbf{Variables} 和 \textbf{Watch}。VM 支持源码、函数和条件断点，也可在执行错误发生时暂停。可展开数组、对象、\cmd{Some(...)}、\cmd{None}、\cmd{Ok(...)} 和 \cmd{Err(...)} 的字段。
+
+在终端也能复现。进入 \cmd{examples}，在 \cmd{language.y} 的 \cmd{int answer = initial()?;} 语句上暂停，然后单步查看赋值结果。
+
+\begin{terminal}
+yc language.y --breakpoint "language.y:53"
+\end{terminal}
+
+暂停后输入下列调试命令。\cmd{next-line} 跨过调用并在下一处源码行暂停。\cmd{step-line} 允许进入函数。\cmd{next} 只前进一步 IR。
+
+\begin{terminal}
+locals
+next-line
+print answer
+backtrace
+continue
+\end{terminal}
+
+\expect{在赋值之后，\cmd{print answer} 可看到 42。}
+
+遇到不适合交互调试的错误，先加 \cmd{--backtrace-on-error} 获取栈，再用 \cmd{--profile-source hotspots.json} 汇总已执行的 VM 源码行。源码断点也可保留到带调试信息的 IR，便于复现。
+
+\begin{terminal}
+yc language.y --target ir --debug-symbols -o language.ir
+yc language.ir --from-ir --breakpoint "language.y:53"
+\end{terminal}
+
+\section{原生断点、单步和局部变量}
+涉及 C/C++ 绑定时，启动原生调试会话。在 Windows 安装 Microsoft C/C++ 扩展与 MSVC，在 Run and Debug 选择 \textbf{Y Native} 或 \textbf{Debug Y natively}。可在活动的 Y 文件上用命令面板运行 \textbf{Y: Debug Native with Visual Studio}。按 F5 启动，在源码断点停下后用 F10 步过、F11 进入、Shift+F11 跳出。在 \textbf{Y Locals} 中展开当前帧变量，再切到调用栈的其他帧检查参数。保存文件后选择 \textbf{Restart} 重新编译并调试最新代码。
+
+Linux 的扩展配置可以使用 LLDB。在 \cmd{PATH} 准备 \cmd{lldb-dap}，或由调试配置的 \cmd{debugger} 明确位置。终端可用 \cmd{yc debug-native} 启动已安装的调试器，以下两条分别对应 Linux GDB 和 Windows CDB。
+
+\begin{terminal}
+yc debug-native language.y --backend gdb -b language.y:53
+yc debug-native language.y --backend cdb -b language.y:53
+\end{terminal}
+
+\cmd{--y-frames} 需要支持 Python 的 GDB 或 LLDB，可启用 Y 逻辑栈帧和局部变量。Windows 的 \textbf{Y Locals} 面板使用生成的调试元数据。\cmd{--native-debug} 生成便于源码映射的调试信息，默认选用低优化级别。对断点位置敏感时，先选择 \cmd{debug} 构建配置并核实已重建相同源码版本。
+
+\section{按诊断阶段定位问题}
+\begin{description}
+  \item[Y 语法和类型] 先执行 \cmd{yc check}，再缩小到第一个报错的文件和行。给工具消费时用 \cmd{--diagnostic-format json}。
+  \item[环境] 用 \cmd{yc doctor --check-native} 检查本机 C 和 C++ 探针。\cmd{yc doctor --check-locks} 校验已锁定环境和依赖。
+  \item[原生签名和链接] 用 \cmd{yc check --native} 再现本项目的头文件、适配层或链接问题。应对照当前平台和实际使用的头文件。
+  \item[程序运行] 观察退出状态、标准输出与标准错误。包括资源的项目可用 \cmd{yc run --staged} 模拟交付目录，再比较运行行为。
+\end{description}
+
+\section{为什么断在行上还看不到赋值后的值}
+编辑器里的断点通常表示在某个源位置暂停。停在 \cmd{int answer = initial()?;} 这一行时，先前的语句可能已经完成，而对应的调用与赋值还未执行完。判断值之前，先看当前栈帧、源码行和下一步将执行的操作。在同一个栈帧用一次源码步过，等到后面的语句暂停，再读取 \cmd{answer}，此时才能用它核对成功值四十二。若这次调用走了错误分支，下一个停下的地方可能是清理动作、处理块或者调用者。调试器呈现的这条控制路径本身就是验证结果。
+
+堆栈回答的是“如何走到这里”，变量窗口回答的是“谁的值”。例如同名局部变量可能在多个函数帧中各有一份。先从最靠近暂停位置的帧读取变量，再向上一帧核对它收到或准备传递的实参。进入函数适合检查被调用者的条件分支和临时值。步过适合快速确认当前语句的整体结果。从函数跳出后，可以观察调用方如何消费返回值。调试循环时，可在变化首次出现的语句上停止，再对照前一轮和当前轮的下标与中间值。
+
+\section{从值追到它的来源}
+对一个返回 \cmd{Result} 的操作，先认清当前位置看到的是外层结果、成功载荷，还是被传播后用于处理的错误对象。变量窗口里看到 \cmd{Err} 时，应查看错误码和消息，再沿调用栈或相邻的源码找到实际产生该错误的位置。观察文件处理时也可以并列查看路径、当时的工作目录和读到的行号。这样能区分“打开了错误的文件”和“打开了正确文件，但某行数据不符合契约”。
+
+如果 VM 进入预期断点，原生调试入口却在启动前失败，先验证相同构建配置下的 \cmd{yc run --native}。能运行但断点不生效时，再确认调试信息、源码版本和实际启动的产物确实对应。VM 直接管理自己的执行状态，原生调试则要结合编译器生成的源行映射、本机调试器及应用的内存。原生程序中优化掉的变量或改变了执行顺序的代码，需要结合当前构建配置分析。应以低优化构建确认源级行为，再用发布构建验证最终结果和性能。
+
+最后把好用的观察保留下来。一次成功的定位可以写成两三条小测试，使它之后无需靠人工逐步执行来判断。把单步时找到的临界输入写入固定样本，记录哪一条语句接受它、返回值怎样改变、哪些资源依序清理。下次相同症状出现，先运行这些样本，就能快速知道错误在项目逻辑还是构建与环境。

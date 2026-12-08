@@ -1,0 +1,5 @@
+yc check fail.y
+prerequisite.y:3:1: error: manual feature flag is required
+[退出状态 1]
+yc run --vm pass.y
+42
