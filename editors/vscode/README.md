@@ -4,7 +4,13 @@ Open a `.y` file to use completion, signature help, source navigation, the Outli
 
 While the Y VM is paused, hover to inspect a variable or edit a scalar value in **Variables** or **Watch**. **Loaded Scripts** lists the Y files represented in the running program, including the included source files with executable statements.
 
-Run **Y: Open Runtime Inspector** from the Command Palette during a Y VM debug session. Select a thread and a paused stack frame to see its base slot, source location, variables, and VM storage ranges. Expand arrays and objects to inspect individual elements and fields. **Edit** changes a writable integer, boolean, or real local, and the inspector shows the previous and new values. A running thread must pause before its variables can be read. Slot numbers belong to the selected VM thread and are not native process addresses. This view requires a compiler checkout with runtime inspection support.
+Run **Y: Open Runtime Inspector** from the Command Palette during a Y VM or Windows Y Native debug session. Select a paused thread and stack frame to see its source location, variables, and Y slot ranges. Expand arrays and objects to inspect fields and elements, or select a storage block to read the raw words. The Windows native view shows the process address when the debugger can resolve it. Windows native debugging requires MSVC and the Microsoft C/C++ extension.
+
+**Edit** changes a writable integer, boolean, or real local. On Windows native sessions, the compiler must provide write permission metadata, and editing is limited to direct scalar locals. In the VM, changed values show the last observed value when the same call pauses again, and recently expanded variables stay open. Slots are relative to the selected VM thread. The thread selector shows observed waits on joins, mutexes, channels, barriers, and semaphores. When a wait has a known owner or target thread, **Follow thread** switches to it.
+
+To try the VM view from a checkout, open the source file **examples/runtime_inspector.y** and set a breakpoint at the commented return in **add_charge**. Start a **Y VM** launch with the active file as the program. Open the inspector, switch between the workers, or select **process_order** to expand **charges**. Edit the worker whose **total** is **49** to **50**, then continue. The program prints **50** and **77** after the change.
+
+Open **VM execution timeline** and choose **Start recording** to capture VM calls, returns, thread events, pauses and resumes. Filter the list by thread or event, or select an event with a source location to open that line. Recording is optional and retains the most recent 256 events. The last batch remains visible after the program exits. **Export JSON…** saves the retained events locally with their recorded source locations.
 
 Complete paths inside `#include` and use **Go to Definition** to open a resolved include file.
 

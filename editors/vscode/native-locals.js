@@ -62,6 +62,30 @@ function word(value) {
     return spelling.startsWith("-") ? -BigInt(spelling.slice(1)) : BigInt(spelling);
 }
 
+function scalarBits(kind, input) {
+    const text = input.trim();
+    if (text.length > 256) throw new Error("The Y value is too long.");
+    if (kind === "bool") {
+        if (text === "true" || text === "1") return 1n;
+        if (text === "false" || text === "0") return 0n;
+        throw new Error("Enter true, false, 1 or 0.");
+    }
+    if (kind === "real") {
+        if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(text) || !Number.isFinite(Number(text))) {
+            throw new Error("Enter a finite Y real number.");
+        }
+        const buffer = Buffer.alloc(8);
+        buffer.writeDoubleLE(Number(text));
+        return buffer.readBigUInt64LE();
+    }
+    if (kind !== "int" || !/^[+-]?(?:\d+|0[xX][0-9a-fA-F]+|0[bB][01]+|0[oO][0-7]+)$/.test(text)) {
+        throw new Error("Enter a Y integer.");
+    }
+    const value = (text.startsWith("-") ? -1n : 1n) * BigInt(text.replace(/^[+-]/, ""));
+    if (value !== BigInt.asIntN(64, value)) throw new Error("The Y integer is outside its signed 64-bit range.");
+    return BigInt.asUintN(64, value);
+}
+
 function pointer(value) {
     return "0x" + BigInt.asUintN(64, value).toString(16);
 }
@@ -269,7 +293,7 @@ class NativeLocals {
             onDidSendMessage: message => {
                 if (message.event === "stopped") {
                     entry.resume = undefined;
-                    entry.pause = {threadId: message.body?.threadId};
+                    entry.pause = {threadId: message.body?.threadId, allThreads: message.body?.allThreadsStopped === true};
                     if (entry.stepThread !== undefined) {
                         const threadId = entry.stepThread;
                         entry.stepThread = undefined;
@@ -331,6 +355,11 @@ class NativeLocals {
         const {stackFrames} = await session.customRequest("stackTrace", {threadId, startFrame: 0, levels: 64});
         const frame = selection && "frameId" in selection
             ? stackFrames.find(candidate => candidate.id === selection.frameId) : stackFrames[0];
+        return this.locateFrame(ticket, threadId, frame);
+    }
+
+    async locateFrame(ticket, threadId, frame) {
+        const {session, metadata, locations, pause} = ticket;
         const source = frame?.source?.path;
         const candidates = source && locations.get(sourceKey(source, frame.line));
         if (!candidates || this.current?.pause !== pause) {
@@ -341,6 +370,60 @@ class NativeLocals {
         const location = candidates.reduce((nearest, candidate) =>
             Math.abs(pc - candidate) < Math.abs(pc - nearest) ? candidate : nearest);
         return {threadId, frame, read, location, anchor: candidates[0], base};
+    }
+
+    hasSession(session) {
+        return this.sessions.has(session?.id);
+    }
+
+    async runtimeInspection(session, selection) {
+        const entry = this.sessions.get(session.id);
+        if (!entry) return undefined;
+        const pause = entry.pause;
+        const {threads} = await session.customRequest("threads");
+        const state = {
+            mode: "native", threadId: selection.threadId ?? pause?.threadId ?? threads[0]?.id,
+            threads: threads.map(thread => ({...thread, paused: Boolean(pause?.allThreads || thread.id === pause?.threadId)})),
+            stackFrames: [], totalFrames: 0,
+        };
+        if (!state.threads.some(thread => thread.id === state.threadId)) {
+            state.threadId = pause?.threadId ?? threads[0]?.id;
+        }
+        const snapshot = {state, rows: [], isCurrent: () => entry.pause === pause && this.sessions.get(session.id) === entry};
+        if (!pause || !state.threads.some(thread => thread.id === state.threadId && thread.paused)) return snapshot;
+        const trace = await session.customRequest("stackTrace", {threadId: state.threadId, startFrame: 0, levels: 64});
+        state.stackFrames = trace.stackFrames;
+        state.totalFrames = trace.totalFrames ?? state.stackFrames.length;
+        state.frame = state.stackFrames.find(frame => frame.id === selection.frameId) ?? state.stackFrames[0];
+        if (!state.frame || !snapshot.isCurrent()) return snapshot;
+        let position;
+        try {
+            position = await this.locateFrame(entry, state.threadId, state.frame);
+        } catch {
+            // Native and optimized frames do not always expose the generated Y runtime.
+        }
+        if (!position || !snapshot.isCurrent()) {
+            state.frameNotice = "Y variables and storage are unavailable in this native frame.";
+            return snapshot;
+        }
+        state.frame.slot = position.base;
+        const ticket = {...entry, frameId: position.frame.id, read: position.read, isCurrent: snapshot.isCurrent};
+        const stackRegister = ticket.metadata.stackRegister;
+        if (Number.isInteger(stackRegister)) {
+            try {
+                const end = integer(await ticket.read(`y_mem[${stackRegister}]`));
+                if (position.base <= end && end <= ticket.metadata.memorySize) state.frame.endSlot = end;
+            } catch {
+                // Stack size is optional when the backend cannot read the register.
+            }
+        }
+        try {
+            ticket.nativeBase = word(await ticket.read("(unsigned __int64)y_mem"));
+        } catch {
+            // Slot numbers and decoded variables can still be available.
+        }
+        snapshot.rows = await this.readVariables(ticket, this.visibleVariables(ticket, position).slice(0, 64));
+        return snapshot;
     }
 
     async stepSource(mode) {
@@ -378,28 +461,36 @@ class NativeLocals {
         if (!position || this.current !== ticket) {
             return [];
         }
-        const {location, base, read} = position;
+        ticket.read = position.read;
+        ticket.isCurrent = () => this.current === ticket;
+        return this.readVariables(ticket, this.visibleVariables(ticket, position));
+    }
+
+    visibleVariables(ticket, position) {
+        const {location, base} = position;
         const {metadata} = ticket;
         const contains = scope => scope.start <= location && location < scope.end;
         const fn = metadata.functions.find(contains);
-        const visible = new Map((fn?.variables ?? metadata.globals).map(([name, variable]) => [name, {variable, base: fn ? base : 0}]));
+        const visible = new Map((fn?.variables ?? metadata.globals).map(([name, variable]) =>
+            [name, {variable, base: fn ? base : 0, local: Boolean(fn)}]));
         for (const block of metadata.blocks.filter(contains)) {
             for (const [name, variable] of block.variables) {
-                visible.set(name, {variable, base});
+                visible.set(name, {variable, base, local: Boolean(fn)});
             }
         }
-        ticket.read = read;
-        ticket.isCurrent = () => this.current === ticket;
-        return this.readVariables(ticket, Array.from(visible, ([name, value]) => ({name, ...value})));
+        return Array.from(visible, ([name, value]) => ({name, ...value}));
     }
 
     async readVariables(ticket, inputs) {
         const rows = [];
-        for (let start = 0; start < inputs.length && this.current === ticket; start += 16) {
-            rows.push(...await Promise.all(inputs.slice(start, start + 16).map(async ({name, variable, base}) => {
+        for (let start = 0; start < inputs.length && ticket.isCurrent(); start += 16) {
+            rows.push(...await Promise.all(inputs.slice(start, start + 16).map(async ({name, variable, base, local}) => {
                 try {
-                    const {address, dimensions} = await this.locateVariable(ticket, variable, base);
-                    return await this.describe(ticket, name, variable, address, dimensions);
+                    const {slot, address, dimensions} = await this.locateVariable(ticket, variable, base);
+                    const row = await this.describe(ticket, name, variable, address, dimensions);
+                    if (local) row.local = true;
+                    if (variable.indirect) row.referenceSlot = slot;
+                    return row;
                 } catch {
                     return {ticket, name, value: "Unavailable", type: variable.kind};
                 }
@@ -422,7 +513,7 @@ class NativeLocals {
         const shape = variable.shape ?? [];
         const dimensions = variable.lengthSlot == null ? shape
             : [integer(await ticket.read(`y_mem[${this.checkAddress(ticket, base + variable.lengthSlot)}]`)), ...shape];
-        return {address, dimensions};
+        return {slot, address, dimensions};
     }
 
     async variantValue(ticket, variable, address, depth) {
@@ -488,9 +579,74 @@ class NativeLocals {
         if (variable.kind === "text") {
             const handle = BigInt.asIntN(64, word(raw));
             const value = await textHandlePreview(ticket, handle);
-            return {ticket, name, value, type};
+            return {ticket, name, value, type, variable, address, shape};
         }
-        return {ticket, name, value: raw, type};
+        return {ticket, name, value: raw, type, variable, address, shape};
+    }
+
+    runtimeRow(row) {
+        const childCount = row.shape?.length ? row.shape[0] : row.variable?.fields?.length;
+        const length = row.shape?.reduce((size, dimension) => size * dimension, row.variable.width ?? 1);
+        const memory = length ? { slot: row.address, length } : undefined;
+        if (memory && row.referenceSlot !== undefined) memory.referenceSlot = row.referenceSlot;
+        if (memory && row.ticket.nativeBase) memory.nativeAddress = pointer(row.ticket.nativeBase + 8n * BigInt(row.address));
+        const canEdit = row.local === true && row.ticket.metadata.directScalarWrites === true
+            && !row.variable.indirect && !row.variable.readonly && !row.variable.fields
+            && row.shape.length === 0 && ["int", "bool", "real"].includes(row.variable.kind);
+        return {name: row.name, value: row.value, type: row.type, memory, expandable: childCount > 0, childCount, canEdit};
+    }
+
+    async runtimeEdit(row, input) {
+        const {ticket, address, variable} = row;
+        if (!this.runtimeRow(row).canEdit || !ticket.isCurrent()) throw new Error("This native Y variable is read-only.");
+        this.checkAddress(ticket, address);
+        const bits = scalarBits(variable.kind, input);
+        const expression = `y_mem[${address}] = (__int64)0x${bits.toString(16)}ULL`;
+        const response = await ticket.session.customRequest("evaluate", {
+            frameId: ticket.frameId, expression, context: "repl",
+        });
+        if (response.presentationHint?.attributes?.includes("failedEvaluation") || !ticket.isCurrent()) {
+            throw new Error("The native debugger did not confirm the change.");
+        }
+        const observed = BigInt.asUintN(64, word(await ticket.read(`y_mem[${address}]`)));
+        if (observed !== bits || !ticket.isCurrent()) throw new Error("Could not verify the updated native slot.");
+        return (await this.describe(ticket, row.name, variable, address, [])).value;
+    }
+
+    async runtimeChildren(row, offset, count) {
+        const {ticket, variable, address, shape} = row;
+        if (!shape?.length) {
+            return this.readVariables(ticket, (variable.fields ?? []).slice(offset, offset + count).map(([name, variable]) =>
+                ({name, variable, base: address})));
+        }
+        const [length, ...rest] = shape;
+        const stride = rest.reduce((size, dimension) => size * dimension, variable.width ?? 1);
+        const rows = [];
+        for (let start = offset; start < Math.min(length, offset + count) && ticket.isCurrent(); start += 16) {
+            const end = Math.min(length, offset + count, start + 16);
+            rows.push(...await Promise.all(Array.from({length: end - start}, (_, offset) => {
+                const index = start + offset;
+                return this.describe(ticket, `[${index}]`, variable, address + index * stride, rest)
+                    .catch(() => ({ticket, name: `[${index}]`, value: "Unavailable", type: variable.kind}));
+            })));
+        }
+        return rows;
+    }
+
+    async runtimeWords(row, offset) {
+        const {ticket} = row;
+        const region = this.runtimeRow(row).memory;
+        if (!region || offset < 0 || offset >= region.length || !ticket.isCurrent()) {
+            throw new Error("The requested Y storage is no longer available.");
+        }
+        const slots = Math.min(16, region.length - offset);
+        const words = await Promise.all(Array.from({length: slots}, async (_, index) => {
+            const slot = region.slot + offset + index;
+            const bits = word(await ticket.read(`y_mem[${slot}]`));
+            return {slot, hex: BigInt.asUintN(64, bits).toString(16).padStart(16, "0"),
+                value: BigInt.asIntN(64, bits).toString()};
+        }));
+        return {region, offset, words};
     }
 
     getTreeItem(row) {

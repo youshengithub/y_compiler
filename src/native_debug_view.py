@@ -45,6 +45,8 @@ def _editor_variable(variable, type_names, byte_types):
     if isinstance(variable, int):
         return {"slot": variable, "kind": "int"}
     value = {"slot": variable.slot, "kind": display_module_names(variable.kind, type_names)}
+    if variable.readonly:
+        value["readonly"] = True
     if isinstance(variable, DebugReference):
         value["indirect"] = True
     if isinstance(variable, (DebugArray, DebugObject)):
@@ -68,7 +70,8 @@ def editor_metadata(symbols, variables, locations, blocks, instructions=(), *, t
         return [[name, _editor_variable(variable, type_names, byte_types)] for name, variable in variables.items()]
 
     return {
-        "frameRegister": REGISTERS["EBP"], "memorySize": MEMORY_SIZE,
+        "frameRegister": REGISTERS["EBP"], "stackRegister": REGISTERS["ESP"], "memorySize": MEMORY_SIZE,
+        "directScalarWrites": True,
         "locations": [[pc, *location] for pc, location in sorted(locations.items())],
         "functions": [{"start": bounds[0], "end": bounds[1],
                        "variables": editor_variables(variables.get(name, {}))}

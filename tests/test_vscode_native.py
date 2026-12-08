@@ -80,7 +80,7 @@ class VSCodeNativeTests(unittest.TestCase):
     def write_fixture(workspace, settings, profile):
         (workspace / "计数 器.y").write_text(
             "int twice(int base) {\n"
-            "    int adjustment=7;\n"
+            "    int adjustment=7; let locked=10;\n"
             "    int value=base+adjustment;\n"
             "    int samples[3]=[2,4,8];\n"
             '    text prefix="甲"; text word=prefix+"🍐";\n'

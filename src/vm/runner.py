@@ -109,6 +109,7 @@ class Runner(DebugView):
         self._threads = _threads
         self._system_handles = _system_handles
         self.debug_mode = False
+        self._frame_observer = None
         self.debug_commands = None
         self.set_debug_information()
         self._debug_text_context = None
@@ -1364,6 +1365,7 @@ class Runner(DebugView):
         start_time = time.perf_counter()
         memory = self.memory
         counts = self.perf_counter if self.profile or self.debug_mode else None
+        frame_observer = self._frame_observer
         coverage_locations = self.coverage.locations if coverage_hits is not None else None
         max_steps = self.max_steps
         instruction_count = len(instructions)
@@ -1419,6 +1421,8 @@ class Runner(DebugView):
                 memory[EBX] = destination
                 memory[EBP] = frame
                 memory[EIP] = self._checked(target)
+                if frame_observer is not None:
+                    frame_observer(frame, True, memory[EIP])
                 continue
             elif name == "RET":
                 frame = memory[EBP]
@@ -1426,6 +1430,8 @@ class Runner(DebugView):
                     self._fail("invalid return frame")
                 memory[ESP], memory[EBP], _, memory[EBX], _, memory[ETP], address = memory[frame - 7:frame]
                 memory[EIP] = memory[EFG] = address
+                if frame_observer is not None:
+                    frame_observer(frame, False, pc)
                 continue
             elif name in COMPARISONS:
                 memory[EFG] = not COMPARISONS[name](self._value(args[0]), self._value(args[1]))
@@ -1496,7 +1502,7 @@ class Runner(DebugView):
                 elif service in THREAD_SERVICES:
                     if self._threads is None:
                         from .concurrency import ThreadServices
-                        self._threads = ThreadServices()
+                        self._threads = ThreadServices(inspect=frame_observer is not None)
                     memory[REGISTERS["EAX"]] = self._threads.invoke(service, self, text, instructions)
                 else:
                     if system is None:

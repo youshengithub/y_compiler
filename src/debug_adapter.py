@@ -3,22 +3,24 @@
 from dataclasses import dataclass
 from io import StringIO
 from itertools import count
+from math import prod
 from os.path import normcase
 from pathlib import Path
 import re
 import os
 from string import Formatter
 import sys
-from threading import Condition, Lock, Thread
+from threading import Condition, Lock, Thread, current_thread
 
 from .cli import compile_source
 from .editor_protocol import MessageStream
 from .frontend.tokens import ASTNode
-from .ir import DebugArray, DebugObject, REGISTERS, debug_variable_is_real
+from .ir import DebugArray, DebugObject, DebugReference, REGISTERS, debug_variable_is_real
 from .native import NativeError
 from .project import find_project, load_project, manifest_path
 from .vm.debug_view import DebugSelection
 from .vm.runner import ExecutionError, Runner, _Watch
+from .vm.runtime_trace import RuntimeTrace
 
 
 @dataclass
@@ -72,6 +74,19 @@ class _DebugRunner(Runner):
         self.hit_data_breakpoints = []
         self.data_breakpoints = {}
         self.exception = None
+        self.host_thread = None
+        self.stop_id = 0
+        self.activations = {self._worker_frame or 0: 1}
+        self.activation_ids = count(2)
+        self._frame_observer = self._track_frame
+
+    def _track_frame(self, slot, entered, pc):
+        if entered:
+            self.activations[slot] = next(self.activation_ids)
+        else:
+            self.activations.pop(slot, None)
+        if self.adapter.trace.enabled:
+            self.adapter.record_trace("call" if entered else "return", self, pc)
 
     def _new_worker(self, handle, memory, threads, system_handles):
         runner = _DebugRunner(self.adapter, next(self.adapter.thread_ids), f"Y worker {handle}",
@@ -81,6 +96,7 @@ class _DebugRunner(Runner):
         return runner
 
     def _run_worker(self, text, instructions):
+        self.host_thread = current_thread()
         self.adapter.attach(self)
         try:
             return 0, self.RUN(text, instructions=instructions)
@@ -148,6 +164,7 @@ class DebugAdapter:
         self.references = {}
         self.reference_ids = count(1)
         self.data_targets = {}
+        self.trace = RuntimeTrace()
 
     def send(self, message):
         with self.send_lock:
@@ -290,6 +307,7 @@ class DebugAdapter:
             runner.breakpoints = set(self.active_breakpoints)
             runner.step_mode = self.stopping
             if not self.stopping:
+                self.record_trace("threadStart", runner)
                 self.event("thread", reason="started", threadId=runner.thread_id)
 
     def detach(self, runner):
@@ -297,6 +315,7 @@ class DebugAdapter:
             runner.data_breakpoints.clear()
             self._clear_pause(runner.thread_id)
             self.runners.pop(runner.thread_id, None)
+            self.record_trace("threadExit", runner)
             if not self.stopping:
                 self.event("thread", reason="exited", threadId=runner.thread_id)
 
@@ -304,6 +323,21 @@ class DebugAdapter:
         with self.condition:
             return {"threads": [{"id": runner.thread_id, "name": runner.thread_name}
                                 for runner in self.runners.values()]}
+
+    def record_trace(self, kind, runner, pc=None, detail=None):
+        if not self.trace.enabled:
+            return
+        function = runner._function_name_at(pc) if pc is not None else None
+        location = runner.debug_source(pc) if pc is not None else None
+        self.trace.record(kind, runner.thread_id, runner.thread_name, function=function, location=location, detail=detail)
+
+    def runtime_trace(self, arguments):
+        enabled, after = arguments.get("enabled"), arguments.get("after", 0)
+        if enabled is not None and type(enabled) is not bool:
+            raise ValueError("Runtime recording requires a boolean enabled value.")
+        if type(after) is not int or after < 0:
+            raise ValueError("Runtime recording requires a nonnegative event ID.")
+        return self.trace.snapshot(enabled=enabled, after=after)
 
     def hit(self, runner, pc):
         with self.condition:
@@ -346,6 +380,8 @@ class DebugAdapter:
             cause = runner.next_reason or reason
             runner.next_reason = None
             self.paused[runner.thread_id] = pc
+            runner.stop_id += 1
+            self.record_trace("pause", runner, pc, cause)
             runner.hit_breakpoints = []
             runner.hit_data_breakpoints = []
             self.event("stopped", reason=cause, threadId=runner.thread_id,
@@ -383,6 +419,7 @@ class DebugAdapter:
                 active.source_step_frame = None
                 active.return_break = None
                 active.exception = None
+                self.record_trace("resume", active, self.paused[identifier], command)
                 self._clear_pause(identifier)
             if command in {"next", "stepIn"}:
                 runner.source_step_from = runner.debug_source(pc) or ()
@@ -437,16 +474,36 @@ class DebugAdapter:
         return {"stackFrames": result, "totalFrames": len(frames)}
 
     def runtime_state(self, arguments):
-        threads = [{"id": thread_id, "name": runner.thread_name, "paused": thread_id in self.paused}
-                   for thread_id, runner in self.runners.items()]
+        service = self.runner._threads if self.runner is not None else None
+        waits = service.debug_waits() if service is not None else {}
+        host_ids = {runner.host_thread: thread_id for thread_id, runner in self.runners.items()
+                    if runner.host_thread is not None}
+        threads = []
+        for thread_id, runner in self.runners.items():
+            stopped = thread_id in self.paused
+            item = {"id": thread_id, "name": runner.thread_name, "paused": stopped}
+            if not stopped and runner.host_thread in waits:
+                kind, handle, target = waits[runner.host_thread]
+                item["wait"] = {"kind": kind, "handle": handle, "targetThreadId": host_ids.get(target)}
+            threads.append(item)
+        if arguments.get("threadsOnly"):
+            return {"threads": threads}
         selected = arguments.get("threadId")
         if selected not in self.runners:
             selected = next(reversed(self.paused), None)
         result = {"threads": threads, "threadId": selected, "stackFrames": [], "totalFrames": 0}
         if selected in self.paused:
+            runner = self.runners[selected]
+            result["stopId"] = runner.stop_id
             result.update(self.stack_trace({"threadId": selected, "levels": 64}))
+            end = runner.memory[REGISTERS["ESP"]]
             for frame in result["stackFrames"]:
                 frame["slot"] = self.frame(frame["id"])[2]
+                if frame["slot"] <= end <= runner.max_memory:
+                    frame["endSlot"] = end
+                end = frame["slot"] - 7  # The next frame ends where this frame's header begins.
+                if frame["slot"] in runner.activations:
+                    frame["activation"] = runner.activations[frame["slot"]]
         return result
 
     def reference(self, runner, kind, expand, select):
@@ -454,9 +511,28 @@ class DebugAdapter:
         self.references[identity] = runner.thread_id, kind, expand, select
         return identity
 
+    @staticmethod
+    def variable_memory(runner, variable, base, coordinates, name, shape=None, address=None):
+        if shape is None:
+            shape = runner._debug_shape(variable, base, name) if isinstance(variable, (DebugArray, DebugObject)) else ()
+        remaining = shape[len(coordinates):]
+        length = getattr(variable, "width", 1) * prod(remaining)
+        if not length:
+            return None
+        if address is None:
+            address = runner._debug_element(variable, base, coordinates + (0,) * len(remaining), name)
+        if address + length > runner.max_memory:
+            raise ValueError(f"Debug variable {name!r} extends beyond VM memory.")
+        result = {"slot": address, "length": length}
+        if not coordinates and (isinstance(variable, DebugReference) or getattr(variable, "indirect", False)):
+            result["referenceSlot"] = base + variable.slot
+        return result
+
     def variable(self, runner, name, variable, base, coordinates=(), *, evaluate_name=None, strict=False,
-                 lifetime=None, readonly=False):
+                 lifetime=None, readonly=False, binding=None):
         item = {"name": name, "variablesReference": 0}
+        if binding is not None:
+            item["yBinding"] = binding
         if evaluate_name is not None:
             item["evaluateName"] = evaluate_name
         readonly = readonly or getattr(variable, "readonly", False)
@@ -467,18 +543,11 @@ class DebugAdapter:
                 size = shape[len(coordinates)]
                 item["value"] = "".join(f"[{dimension}]" for dimension in shape[len(coordinates):])
                 item["indexedVariables"] = size
-                width = getattr(variable, "width", 1)
-                length = width
-                for dimension in shape[len(coordinates):]:
-                    length *= dimension
-                if length:
-                    indices = coordinates + (0,) * (len(shape) - len(coordinates))
-                    try:
-                        address = runner._debug_element(variable, base, indices, name)
-                        if address + length <= runner.max_memory:
-                            item["yMemory"] = {"slot": address, "length": length}
-                    except ValueError:
-                        pass  # Keep the existing expandable variable when its storage is unavailable.
+                try:
+                    if location := self.variable_memory(runner, variable, base, coordinates, name, shape):
+                        item["yMemory"] = location
+                except ValueError:
+                    pass  # A variable may still expand one element at a time.
 
                 def select(name):
                     subscript = re.fullmatch(r"\[([0-9]{1,9})\]", name)
@@ -494,9 +563,10 @@ class DebugAdapter:
                 ], select)
             else:
                 address = runner._debug_element(variable, base, coordinates, name)
+                if location := self.variable_memory(runner, variable, base, coordinates, name, shape, address):
+                    item["yMemory"] = location
                 if isinstance(variable, DebugObject):
                     item.update(type=variable.kind, value=runner.debug_object_text(variable, address))
-                    item["yMemory"] = {"slot": address, "length": variable.width}
                     item["namedVariables"] = len(variable.fields)
                     item["variablesReference"] = self.scope_reference(runner, variable.fields, address,
                                                                       prefix=evaluate_name, lifetime=lifetime,
@@ -504,7 +574,6 @@ class DebugAdapter:
                 else:
                     kind = getattr(variable, "kind", "int")
                     item.update(type=kind, value=runner.debug_value_text(kind, runner.memory[address]))
-                    item["yMemory"] = {"slot": address, "length": 1}
                     readonly |= kind == "text"
         except ValueError as error:
             if strict:
@@ -514,7 +583,8 @@ class DebugAdapter:
             item["presentationHint"] = {"attributes": ["readOnly"]}
         return item
 
-    def scope_reference(self, runner, variables, base, *, prefix="", shadowed=(), lifetime=None, readonly=False):
+    def scope_reference(self, runner, variables, base, *, prefix="", shadowed=(), lifetime=None, readonly=False,
+                        bindings=None):
         entries = sorted(variables.items())
 
         def select(name):
@@ -525,7 +595,7 @@ class DebugAdapter:
         return self.reference(runner, "named", lambda start, end: [
             self.variable(runner, name, variable, base, evaluate_name=(
                 None if prefix is None or name in shadowed else f"{prefix}.{name}" if prefix else name
-            ), lifetime=lifetime, readonly=readonly)
+            ), lifetime=lifetime, readonly=readonly, binding=None if bindings is None else bindings.get(name))
             for name, variable in entries[start:end]
         ], select)
 
@@ -537,7 +607,14 @@ class DebugAdapter:
     def scopes(self, arguments):
         runner, pc, frame = self.frame(arguments["frameId"])
         visible = runner.debug_scope_variables(pc)
-        result = [{"name": "Locals", "variablesReference": self.scope_reference(runner, visible, frame, lifetime=frame),
+        bindings = {}
+        # Iterate from outer to inner lexical blocks just as debug_scope_variables does.
+        for index in range(len(runner.debug_blocks) - 1, -1, -1):
+            block = runner.debug_blocks[index]
+            if block.start <= pc < block.end:
+                bindings.update(dict.fromkeys(block.variables, index))
+        result = [{"name": "Locals", "variablesReference": self.scope_reference(runner, visible, frame, lifetime=frame,
+                                                                                 bindings=bindings),
                    "expensive": False}]
         if runner._function_name_at(pc):
             globals_ = runner.debug_variables.get("", {})
@@ -565,6 +642,27 @@ class DebugAdapter:
         runner, _ = self._require_pause(thread_id)
         kind, value = runner.set_debug_value(select(name), arguments["value"])
         return {"type": kind, "value": value}
+
+    def read_vm_slots(self, arguments):
+        reference = arguments["variablesReference"]
+        if reference not in self.references:
+            raise ValueError(f"unknown variable reference {reference!r}")
+        thread_id, _, _, select = self.references[reference]
+        runner, _ = self._require_pause(thread_id)
+        selection = select(arguments["name"])
+        if selection is None:
+            raise ValueError("Unknown Y debug variable.")
+        offset, page = arguments.get("offset", 0), arguments.get("count", 16)
+        if type(offset) is not int or offset < 0 or type(page) is not int or not 1 <= page <= 64:
+            raise ValueError("VM slot reads require a nonnegative offset and a count of 1 to 64.")
+        region = self.variable_memory(runner, selection.variable, selection.base, selection.coordinates, selection.name)
+        if region is None or offset >= region["length"]:
+            raise ValueError("VM slot offset is outside the variable's storage.")
+        first = region["slot"] + offset
+        last = min(first + page, region["slot"] + region["length"])
+        words = [{"slot": slot, "hex": f"{runner.memory[slot] & 0xffffffffffffffff:016x}",
+                  "value": str(runner.memory[slot])} for slot in range(first, last)]
+        return {"region": region, "offset": offset, "words": words}
 
     def evaluation_frame(self, arguments):
         frame_id = arguments.get("frameId")
@@ -672,6 +770,8 @@ class DebugAdapter:
     def execute(self):
         status = 0
         try:
+            self.runner.host_thread = current_thread()
+            self.record_trace("threadStart", self.runner)
             os.chdir(self.cwd)
             status = self.runner.Run_from_code(self.code, instructions=self.instructions) or 0
         except ExecutionError as error:
@@ -681,7 +781,11 @@ class DebugAdapter:
             self.event("output", category="stderr", output=str(error) + "\n")
             status = 1
         finally:
+            self.record_trace("threadExit", self.runner)
             self.stop_execution()
+            trace = self.trace.snapshot(enabled=False)
+            if trace["generation"]:
+                self.event("y/traceFinished", **trace)
             self.event("exited", exitCode=status)
             self.event("terminated")
 
@@ -711,7 +815,8 @@ class DebugAdapter:
         handlers = {"setBreakpoints": self.set_breakpoints, "setFunctionBreakpoints": self.set_function_breakpoints,
                     "breakpointLocations": self.breakpoint_locations, "loadedSources": self.loaded_sources,
                     "stackTrace": self.stack_trace, "scopes": self.scopes, "y/runtimeState": self.runtime_state,
-                    "variables": self.variables, "setVariable": self.set_variable,
+                    "y/runtimeTrace": self.runtime_trace,
+                    "variables": self.variables, "setVariable": self.set_variable, "y/readVmSlots": self.read_vm_slots,
                     "evaluate": self.evaluate, "setExpression": self.set_expression, "exceptionInfo": self.exception_info,
                     "dataBreakpointInfo": self.data_breakpoint_info, "setDataBreakpoints": self.set_data_breakpoints}
         while (request := self.transport.read()) is not None:

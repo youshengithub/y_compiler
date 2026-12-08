@@ -2,15 +2,27 @@
 
 const { randomBytes } = require("node:crypto");
 const vscode = require("vscode");
+const { PauseHistory } = require("./runtime-inspector/history");
 
 const pageSize = 64;
 const executionCommands = new Set(["continue", "next", "stepIn", "stepOut", "disconnect", "terminate"]);
 
-function registerRuntimeInspector(context) {
+function registerRuntimeInspector(context, nativeLocals) {
+    const history = new PauseHistory();
     let panel;
     let ready = false;
     let serial = 0;
     let timer;
+    let threadTimer;
+    let threadRefreshPending = false;
+    let traceSequence = 0;
+    let traceReading = false;
+    let traceSession;
+    let traceOpen = false;
+    let traceAfter = 0;
+    let traceArchived = false;
+    let traceJournal;
+    let traceToken = 0;
     let current;
     let selection = {};
 
@@ -29,19 +41,118 @@ function registerRuntimeInspector(context) {
         if (ready && panel?.visible) timer = setTimeout(() => void refresh(), 40);
     }
 
-    async function rows(view, reference, editable) {
+    async function refreshThreads() {
+        const view = current;
+        if (!view || view.native || !panel?.visible || threadRefreshPending) return;
+        threadRefreshPending = true;
+        try {
+            const { threads } = await view.session.customRequest("y/runtimeState", { threadsOnly: true });
+            if (view === current) send({ type: "threads", revision: serial, threads, threadId: selection.threadId });
+        } catch {
+            // A terminated or replaced session will be processed by the debug tracker.
+        } finally {
+            threadRefreshPending = false;
+        }
+    }
+
+    function resetTrace() {
+        const previous = traceSession;
+        traceSession = undefined;
+        traceOpen = false;
+        traceAfter = 0;
+        traceSequence++;
+        traceReading = false;
+        traceArchived = false;
+        traceJournal = undefined;
+        traceToken++;
+        if (previous) void previous.customRequest("y/runtimeTrace", { enabled: false }).catch(() => {});
+        send({ type: "traceReset" });
+    }
+
+    function acceptTrace(result, final = false) {
+        const previous = traceJournal;
+        const same = previous?.generation === result.generation;
+        const events = !final && same ? [...previous.events, ...result.events] : result.events;
+        traceJournal = { ...result, final, events: events.filter(event => event.id > result.discarded) };
+        const unchanged = same && previous.total === result.total && previous.enabled === result.enabled;
+        if (final || !unchanged) send({ type: "trace", ...result, final, token: traceToken });
+    }
+
+    async function refreshTrace(enabled) {
+        const session = vscode.debug.activeDebugSession;
+        if (traceArchived || !panel?.visible || session?.type !== "y" || !traceOpen
+                || (traceReading && enabled === undefined)) return;
+        traceSession = session;
+        traceReading = true;
+        const sequence = ++traceSequence;
+        try {
+            const result = await session.customRequest("y/runtimeTrace", {
+                after: enabled === true ? 0 : traceAfter,
+                ...(enabled === undefined ? {} : { enabled }),
+            });
+            if (sequence !== traceSequence) return;
+            traceAfter = result.total;
+            acceptTrace(result);
+            if (enabled !== undefined) send({ type: "traceReady" });
+        } catch (error) {
+            if (sequence === traceSequence) {
+                traceOpen = false;
+                send({ type: "traceError", message: error.message });
+            }
+        } finally {
+            if (sequence === traceSequence) traceReading = false;
+        }
+    }
+
+    async function rows(view, reference, editable, path, start = 0) {
         const { variables } = await view.session.customRequest("variables", {
-            variablesReference: reference, count: pageSize,
+            variablesReference: reference, start, count: pageSize,
         });
-        return variables.map(variable => {
+        const result = [];
+        for (const variable of variables) {
             const id = ++view.rowId;
+            const variablePath = [...path, [variable.name, variable.yBinding ?? null]];
+            const key = JSON.stringify(variablePath);
             const canEdit = editable && !variable.variablesReference && !!variable.yMemory
                 && ["int", "bool", "real"].includes(variable.type)
                 && !variable.presentationHint?.attributes?.includes("readOnly");
-            view.rows.set(id, { reference, variable, editable, canEdit });
-            return { id, name: variable.name, value: variable.value, type: variable.type,
+            const entry = { reference, variable, editable, canEdit, key, variablePath };
+            view.rows.set(id, entry);
+            const row = { id, name: variable.name, value: variable.value, type: variable.type,
                 memory: variable.yMemory, canEdit, expandable: variable.variablesReference > 0,
                 childCount: variable.indexedVariables ?? variable.namedVariables };
+            if (row.expandable && view.expanded?.has(key)) {
+                const saved = view.expanded.get(key);
+                row.childOffset = row.childCount > saved ? saved : 0;
+                row.children = await rows(view, variable.variablesReference, editable, variablePath, row.childOffset);
+                replaceChildren(view, entry, row.children);
+            }
+            result.push(row);
+        }
+        return result;
+    }
+
+    function observe(view, items) {
+        for (const item of items) {
+            item.previous = history.observe(view.record, view.rows.get(item.id).key, item);
+            if (item.children) observe(view, item.children);
+        }
+    }
+
+    function replaceChildren(view, entry, children) {
+        function discard(id) {
+            for (const child of view.rows.get(id)?.children ?? []) discard(child);
+            view.rows.delete(id);
+        }
+        for (const id of entry.children ?? []) discard(id);
+        entry.children = children.map(row => row.id);
+    }
+
+    function nativeRows(view, rows) {
+        return rows.map(row => {
+            const id = ++view.rowId;
+            view.rows.set(id, { native: row });
+            return { id, ...nativeLocals.runtimeRow(row) };
         });
     }
 
@@ -50,33 +161,55 @@ function registerRuntimeInspector(context) {
         const request = ++serial;
         current = undefined;
         const session = vscode.debug.activeDebugSession;
-        if (session?.type !== "y") {
-            send({ type: "state", message: "Start a Y VM debug session, then stop at a breakpoint." });
+        if (session?.type !== "y" && !nativeLocals.hasSession(session)) {
+            send({ type: "state", mode: !session && traceArchived ? "vm" : undefined,
+                message: "Start a Y VM or Windows Y Native debug session, then stop at a breakpoint." });
             return;
         }
         try {
+            if (session.type !== "y") {
+                const native = await nativeLocals.runtimeInspection(session, selection);
+                if (!native || request !== serial || !native.isCurrent()) return;
+                const {state} = native;
+                selection = {threadId: state.threadId, frameId: state.frame?.id};
+                const view = { session, frame: state.frame, native, rows: new Map(), rowId: 0, memoryRequest: 0 };
+                const scopes = state.frame && !state.frameNotice ? [{name: "Y variables", rows: nativeRows(view, native.rows)}] : [];
+                current = view;
+                send({ type: "state", revision: request, ...state, scopes, change });
+                return;
+            }
             const state = await session.customRequest("y/runtimeState", { threadId: selection.threadId });
             if (request !== serial) return;
-            const frame = state.stackFrames.find(item => item.id === selection.frameId) ?? state.stackFrames[0];
-            selection = { threadId: state.threadId, frameId: frame?.id };
-            const view = { session, frame, rows: new Map(), rowId: 0 };
+            const frame = state.stackFrames.find(item => item.id === selection.frameId
+                || (selection.activation !== undefined && item.activation === selection.activation)) ?? state.stackFrames[0];
+            const activation = frame?.activation ?? (state.threadId === selection.threadId ? selection.activation : undefined);
+            selection = { threadId: state.threadId, frameId: frame?.id, activation };
+            const view = { session, frame, rows: new Map(), rowId: 0, memoryRequest: 0 };
             const scopes = [];
             if (frame) {
+                view.expanded = history.record(state.threadId, frame.activation)?.expanded;
                 const response = await session.customRequest("scopes", { frameId: frame.id });
                 for (const scope of response.scopes) {
-                    scopes.push({ name: scope.name, rows: await rows(view, scope.variablesReference, scope.name === "Locals") });
+                    const variables = await rows(view, scope.variablesReference, scope.name === "Locals", [scope.name]);
                     if (request !== serial) return;
+                    scopes.push({ name: scope.name, rows: variables });
                 }
             }
             if (request !== serial) return;
+            if (frame) {
+                view.record = history.capture(state.threadId, frame.activation, state.stopId,
+                    frame.source.name + ":" + frame.line);
+                for (const scope of scopes) observe(view, scope.rows);
+            }
             current = view;
-            send({ type: "state", revision: request, ...state, frame, scopes, change });
+            send({ type: "state", revision: request, mode: "vm", ...state, frame, scopes, change,
+                baseline: view.record?.previous?.location });
         } catch (error) {
             if (request === serial) {
                 const message = /unsupported debug request/i.test(error.message)
                     ? "This Y compiler does not provide runtime inspection. Select a newer compiler in Y settings."
                     : error.message;
-                send({ type: "state", message });
+                send({ type: "state", mode: traceArchived ? "vm" : undefined, message });
             }
         }
     }
@@ -87,9 +220,47 @@ function registerRuntimeInspector(context) {
             schedule();
             return;
         }
+        if (message.type === "traceOpen") {
+            traceOpen = message.open === true;
+            if (traceOpen) void refreshTrace();
+            return;
+        }
+        if (message.type === "traceControl" && typeof message.enabled === "boolean") {
+            void refreshTrace(message.enabled);
+            return;
+        }
+        if (["traceSource", "traceExport"].includes(message.type) && message.token === traceToken && traceJournal) {
+            try {
+                if (message.type === "traceSource") {
+                    const event = traceJournal.events.find(item => item.id === message.id);
+                    if (event?.source && Number.isInteger(event.line) && event.line >= 1) {
+                        const line = event.line - 1;
+                        await vscode.window.showTextDocument(vscode.Uri.file(event.source), {
+                            viewColumn: vscode.ViewColumn.One, preserveFocus: true,
+                            selection: new vscode.Range(line, 0, line, 0),
+                        });
+                    }
+                } else {
+                    const snapshot = traceJournal;
+                    const folder = vscode.workspace.workspaceFolders?.[0]?.uri;
+                    const defaultUri = folder ? vscode.Uri.joinPath(folder, "y-runtime-trace.json") : undefined;
+                    const destination = await vscode.window.showSaveDialog({ defaultUri, filters: { "JSON": ["json"] } });
+                    if (destination) {
+                        const contents = JSON.stringify({ format: "y-runtime-trace", version: 1, ...snapshot }, null, 2) + "\n";
+                        await vscode.workspace.fs.writeFile(destination, Buffer.from(contents, "utf8"));
+                        send({ type: "traceNotice", message: "Timeline saved." });
+                    }
+                }
+            } catch (error) {
+                send({ type: "traceNotice", message: error.message });
+            }
+            return;
+        }
         const view = current;
         if (!view || message.revision !== serial) return;
         const entry = view.rows.get(message.id);
+        const offset = message.offset ?? 0;
+        const validOffset = Number.isInteger(offset) && offset >= 0;
         try {
             if (message.type === "selectThread" && Number.isInteger(message.id)) {
                 selection = { threadId: message.id };
@@ -97,6 +268,7 @@ function registerRuntimeInspector(context) {
                 schedule();
             } else if (message.type === "selectFrame" && Number.isInteger(message.id)) {
                 selection.frameId = message.id;
+                selection.activation = undefined;
                 invalidate();
                 schedule();
             } else if (message.type === "source" && view.frame?.source?.path) {
@@ -105,9 +277,51 @@ function registerRuntimeInspector(context) {
                     viewColumn: vscode.ViewColumn.One, preserveFocus: true,
                     selection: new vscode.Range(line, 0, line, 0),
                 });
-            } else if (message.type === "expand" && entry?.variable.variablesReference > 0) {
-                const children = await rows(view, entry.variable.variablesReference, entry.editable);
-                if (view === current) send({ type: "children", id: message.id, revision: serial, children });
+            } else if (message.type === "expand" && validOffset && entry?.native && view.native?.isCurrent()) {
+                const children = await nativeLocals.runtimeChildren(entry.native, offset, pageSize);
+                if (view === current && view.native.isCurrent()) {
+                    const page = nativeRows(view, children);
+                    replaceChildren(view, entry, page);
+                    send({ type: "children", id: message.id, revision: serial, children: page, offset });
+                }
+            } else if (message.type === "expand" && validOffset && entry?.variable?.variablesReference > 0) {
+                history.expand(view.record, entry.key, true, offset);
+                const children = await rows(view, entry.variable.variablesReference, entry.editable, entry.variablePath, offset);
+                if (view === current) {
+                    observe(view, children);
+                    replaceChildren(view, entry, children);
+                    send({ type: "children", id: message.id, revision: serial, children, offset });
+                }
+            } else if (message.type === "collapse" && entry?.variable?.variablesReference > 0) {
+                history.expand(view.record, entry.key, false);
+            } else if (message.type === "reopen" && validOffset && entry?.variable?.variablesReference > 0) {
+                history.expand(view.record, entry.key, true, offset);
+            } else if (message.type === "memory" && entry && Number.isInteger(message.offset)
+                    && (entry.variable?.yMemory || (entry.native && view.native?.isCurrent()))) {
+                const request = ++view.memoryRequest;
+                const memory = entry.native
+                    ? await nativeLocals.runtimeWords(entry.native, message.offset)
+                    : await view.session.customRequest("y/readVmSlots", {
+                        variablesReference: entry.reference, name: entry.variable.name, offset: message.offset, count: 16,
+                    });
+                if (view === current && request === view.memoryRequest && (!view.native || view.native.isCurrent())) {
+                    send({ type: "words", revision: serial, id: message.id,
+                        name: entry.native?.name ?? entry.variable.name, ...memory });
+                }
+            } else if (message.type === "closeMemory") {
+                view.memoryRequest++;
+            } else if (message.type === "edit" && entry?.native && view.native?.isCurrent()) {
+                const row = nativeLocals.runtimeRow(entry.native);
+                if (!row.canEdit) return;
+                const input = await vscode.window.showInputBox({
+                    title: "Edit " + row.name, value: row.value,
+                    prompt: "Enter a " + row.type + " value for this paused native frame.",
+                });
+                if (input === undefined || view !== current || !view.native.isCurrent()) return;
+                const value = await nativeLocals.runtimeEdit(entry.native, input);
+                if (view === current && view.native.isCurrent()) {
+                    await refresh({ name: row.name, previous: row.value, value, slot: row.memory.slot });
+                }
             } else if (message.type === "edit" && entry?.canEdit) {
                 const value = await vscode.window.showInputBox({
                     title: "Edit " + entry.variable.name, value: entry.variable.value,
@@ -141,8 +355,14 @@ function registerRuntimeInspector(context) {
                 ready = false;
                 panel = undefined;
                 invalidate();
+                resetTrace();
                 clearTimeout(timer);
+                clearInterval(threadTimer);
             });
+            threadTimer = setInterval(() => {
+                void refreshThreads();
+                void refreshTrace();
+            }, 650);
             panel.onDidChangeViewState(schedule);
             webview.onDidReceiveMessage(message => void handle(message));
             const script = webview.asWebviewUri(vscode.Uri.joinPath(root, "view.js"));
@@ -158,25 +378,57 @@ function registerRuntimeInspector(context) {
   <title>Y Runtime Inspector</title>
 </head>
 <body>
-  <header><h1>Y Runtime Inspector</h1><p>Y VM · Paused program state</p></header>
+  <header><h1>Y Runtime Inspector</h1><p id="mode">Paused program state</p></header>
   <div class="navigation">
     <label>Thread<select id="thread" disabled></select></label>
     <button id="source" type="button" disabled>Show source</button>
+  </div>
+  <div id="thread-detail" hidden>
+    <p id="thread-status"></p>
+    <button id="thread-target" type="button" hidden>Follow thread</button>
   </div>
   <section id="stack-section" hidden aria-labelledby="stack-title">
     <h2 id="stack-title">Call stack</h2>
     <ol id="stack"></ol>
   </section>
   <p id="status" role="status">Connecting to the debugger…</p>
+  <section id="frame-layout" hidden aria-labelledby="frame-layout-title">
+    <h2 id="frame-layout-title">Stack storage</h2>
+    <div id="frame-segments" aria-label="Variable slots in address order"></div>
+    <p>Click a named block for its raw words. Gaps include slots with no visible variable.</p>
+  </section>
+  <section id="words" hidden aria-labelledby="words-title"></section>
   <main id="memory" aria-label="Variables and VM storage"></main>
+  <details id="trace" hidden>
+    <summary>VM execution timeline</summary>
+    <div class="trace-controls">
+      <button id="trace-control" type="button">Start recording</button>
+      <label>Events<select id="trace-filter">
+        <option value="">All</option>
+        <option value="calls">Calls and returns</option>
+        <option value="threads">Thread starts and exits</option>
+        <option value="debugger">Pauses and resumes</option>
+      </select></label>
+      <label>Thread<select id="trace-thread"><option value="">All</option></select></label>
+      <button id="trace-export" type="button" disabled>Export JSON…</button>
+    </div>
+    <p id="trace-status" role="status"></p>
+    <ol id="trace-events" aria-label="Recorded VM events"></ol>
+  </details>
   <script nonce="${nonce}" src="${script}"></script>
 </body>
 </html>`;
         }),
         vscode.debug.onDidChangeActiveDebugSession(() => {
+            if (vscode.debug.activeDebugSession || !traceArchived) resetTrace();
+            history.clear();
             selection = {};
             invalidate();
             schedule();
+        }),
+        nativeLocals.onDidChangeTreeData(() => {
+            if (current?.native && !current.native.isCurrent()) invalidate();
+            if (nativeLocals.hasSession(vscode.debug.activeDebugSession)) schedule();
         }),
         vscode.debug.registerDebugAdapterTrackerFactory("y", {
             createDebugAdapterTracker(session) {
@@ -187,6 +439,13 @@ function registerRuntimeInspector(context) {
                     },
                     onDidSendMessage(message) {
                         if (session !== vscode.debug.activeDebugSession) return;
+                        if (message.type === "event" && message.event === "y/traceFinished") {
+                            traceArchived = true;
+                            traceSequence++;
+                            traceReading = false;
+                            traceSession = undefined;
+                            acceptTrace(message.body, true);
+                        }
                         if ((message.type === "response" && executionCommands.has(message.command))
                                 || (message.type === "event" && ["stopped", "thread", "terminated"].includes(message.event))) {
                             schedule();
@@ -195,7 +454,7 @@ function registerRuntimeInspector(context) {
                 };
             },
         }),
-        { dispose: () => { clearTimeout(timer); panel?.dispose(); } },
+        { dispose: () => { clearTimeout(timer); clearInterval(threadTimer); panel?.dispose(); } },
     );
 }
 

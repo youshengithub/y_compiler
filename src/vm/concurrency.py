@@ -34,11 +34,35 @@ class SharedResource:
 
 
 class ThreadServices:
-    def __init__(self):
+    def __init__(self, *, inspect=False):
         self.registry = Condition()
         self.next_handle = 1
         self.tasks = {}
         self.shared = {}
+        self._debug_waits = {} if inspect else None
+
+    def debug_waits(self):
+        if self._debug_waits is None:
+            return {}
+        with self.registry:
+            snapshot = {}
+            for thread, (kind, handle, target) in self._debug_waits.items():
+                if kind == "mutex":
+                    target = self.shared[handle].owner
+                snapshot[thread] = kind, handle, target
+            return snapshot
+
+    def _wait_for(self, predicate, timeout, kind, handle):
+        if self._debug_waits is None:
+            return self.registry.wait_for(predicate, timeout)
+        if predicate():
+            return True
+        thread = current_thread()
+        self._debug_waits[thread] = kind, handle, None
+        try:
+            return self.registry.wait_for(predicate, timeout)
+        finally:
+            self._debug_waits.pop(thread, None)
 
     def invoke(self, service, owner, text, instructions):
         memory = owner.memory
@@ -126,13 +150,20 @@ class ThreadServices:
                     target = target.waiting_for
                 owner.waiting_for = task
             task.joining = True
+            tracked = self._debug_waits is not None and not task.done
+            if tracked:
+                self._debug_waits[current] = "join", handle, task.thread
             if milliseconds > 0 and not self.registry.wait_for(lambda: task.done, milliseconds / 1000):
+                if tracked:
+                    self._debug_waits.pop(current, None)
                 task.joining = False
                 if owner is not None:
                     owner.waiting_for = None
                 return 1
         task.thread.join()
         with self.registry:
+            if tracked:
+                self._debug_waits.pop(current, None)
             if owner is not None:
                 owner.waiting_for = None
             del self.tasks[handle]
@@ -181,7 +212,7 @@ class ThreadServices:
         if kind == "barrier":
             return self._barrier_call(service, resource, args)
         if kind == "mutex":
-            return self._mutex_call(service, resource, timeout)
+            return self._mutex_call(service, handle, resource, timeout)
         if kind == "atomic":
             if service == 73:
                 resource.value = args[1]
@@ -204,13 +235,13 @@ class ThreadServices:
             memory[destination] = resource.value
             return 0
         if kind == "semaphore":
-            return self._semaphore_call(service, resource, timeout)
+            return self._semaphore_call(service, handle, resource, timeout)
         if service in (103, 104, 105):
             return self._record_call(service, resource, memory, args)
         return self._channel_call(service, resource, memory, args, timeout)
 
     def _record_call(self, service, resource, memory, args):
-        _, start, count, *result = args
+        handle, start, count, *result = args
         if not 0 <= count <= MEMORY_SIZE or not 0 <= start <= MEMORY_SIZE - count:
             return -1
         if service == 103:
@@ -218,8 +249,8 @@ class ThreadServices:
                 return -1
             resource.waiters += 1
             try:
-                self.registry.wait_for(
-                    lambda: resource.sealed or len(resource.queue) <= resource.value - count)
+                self._wait_for(lambda: resource.sealed or len(resource.queue) <= resource.value - count,
+                               None, "channelSend", handle)
             finally:
                 resource.waiters -= 1
             if resource.sealed:
@@ -237,8 +268,8 @@ class ThreadServices:
                 return -1
             resource.waiters += 1
             try:
-                if not self.registry.wait_for(lambda: resource.sealed or bool(resource.queue),
-                                              None if millis == -1 else millis / 1000):
+                if not self._wait_for(lambda: resource.sealed or bool(resource.queue),
+                                      None if millis == -1 else millis / 1000, "channelReceive", handle):
                     return -2
             finally:
                 resource.waiters -= 1
@@ -283,8 +314,8 @@ class ThreadServices:
         timeout = None if milliseconds < 0 else milliseconds / 1000
         resource.waiters += 1
         try:
-            if not self.registry.wait_for(lambda: generation != resource.generation or resource.broken,
-                                          timeout):
+            if not self._wait_for(lambda: generation != resource.generation or resource.broken,
+                                  timeout, "barrier", args[0]):
                 resource.broken = True
                 resource.arrived = 0
                 self.registry.notify_all()
@@ -293,7 +324,7 @@ class ThreadServices:
             resource.waiters -= 1
         return -3 if generation == resource.generation else 0
 
-    def _mutex_call(self, service, resource, timeout):
+    def _mutex_call(self, service, handle, resource, timeout):
         current = current_thread()
         if service == 69:
             if resource.owner is not current:
@@ -307,14 +338,14 @@ class ThreadServices:
             return 0
         resource.waiters += 1
         try:
-            if not self.registry.wait_for(lambda: resource.owner is None, timeout):
+            if not self._wait_for(lambda: resource.owner is None, timeout, "mutex", handle):
                 return 0
         finally:
             resource.waiters -= 1
         resource.owner = current
         return 1
 
-    def _semaphore_call(self, service, resource, timeout):
+    def _semaphore_call(self, service, handle, resource, timeout):
         if service == 79:
             if resource.value == I64_MAX:
                 return -1
@@ -325,7 +356,7 @@ class ThreadServices:
             return 0
         resource.waiters += 1
         try:
-            if not self.registry.wait_for(lambda: resource.value > 0, timeout):
+            if not self._wait_for(lambda: resource.value > 0, timeout, "semaphore", handle):
                 return 0
         finally:
             resource.waiters -= 1
@@ -356,7 +387,8 @@ class ThreadServices:
                 return 0
             resource.waiters += 1
             try:
-                if not self.registry.wait_for(lambda: resource.sealed or len(queue) < resource.value, timeout):
+                if not self._wait_for(lambda: resource.sealed or len(queue) < resource.value,
+                                      timeout, "channelSend", args[0]):
                     return 0
             finally:
                 resource.waiters -= 1
@@ -372,7 +404,7 @@ class ThreadServices:
                 return -2
             resource.waiters += 1
             try:
-                if not self.registry.wait_for(lambda: resource.sealed or bool(queue), timeout):
+                if not self._wait_for(lambda: resource.sealed or bool(queue), timeout, "channelReceive", args[0]):
                     return -2
             finally:
                 resource.waiters -= 1

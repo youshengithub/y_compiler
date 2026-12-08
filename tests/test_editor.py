@@ -4,13 +4,18 @@ from pathlib import Path
 from queue import Queue
 import subprocess
 import sys
-from threading import Thread
+from threading import Thread, current_thread
+from time import monotonic, sleep
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 from src.artifacts import work_directory
 from src.editor_protocol import MessageStream
+from src.ir import MEMORY_SIZE, REGISTERS
 from src.language_server import Document, LanguageServer
+from src.vm.concurrency import ThreadServices
+from src.vm.runtime_trace import RuntimeTrace
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1077,11 +1082,22 @@ class EditorTests(unittest.TestCase):
                 function_stop, missing = reply(15)["breakpoints"]
                 self.assertTrue(function_stop["verified"])
                 self.assertFalse(missing["verified"])
+                send(279, "y/runtimeTrace")
+                self.assertFalse(reply(279)["enabled"])
+                send(280, "y/runtimeTrace", enabled=True)
+                self.assertTrue(reply(280)["enabled"])
                 send(4, "configurationDone")
                 reply(4)
                 reply(2)
                 event = wait_for("event", "stopped")["body"]
                 self.assertEqual((event["reason"], event["hitBreakpointIds"]), ("breakpoint", [function_stop["id"]]))
+                send(281, "y/runtimeTrace")
+                early_trace = reply(281)
+                self.assertTrue(any(item.get("function") == "twice" and item["kind"] == "call"
+                                    for item in early_trace["events"]))
+                self.assertEqual(early_trace["events"][-1]["kind"], "pause")
+                send(73, "y/runtimeState", threadId=1)
+                first_call = reply(73)["stackFrames"][0]
                 send(16, "continue", threadId=1)
                 reply(16)
                 for value in (2, 3):
@@ -1100,6 +1116,9 @@ class EditorTests(unittest.TestCase):
                 self.assertTrue(inspection["threads"][0]["paused"])
                 self.assertEqual([item["id"] for item in inspection["stackFrames"]], [item["id"] for item in frames])
                 self.assertGreater(inspection["stackFrames"][0]["slot"], inspection["stackFrames"][1]["slot"])
+                self.assertNotEqual(inspection["stackFrames"][0]["activation"], first_call["activation"])
+                self.assertEqual(inspection["stackFrames"][1]["endSlot"], inspection["stackFrames"][0]["slot"] - 7)
+                self.assertGreater(inspection["stackFrames"][0]["endSlot"], inspection["stackFrames"][0]["slot"])
                 send(6, "scopes", frameId=frames[0]["id"])
                 locals_ = reply(6)["scopes"][0]["variablesReference"]
                 send(7, "variables", variablesReference=locals_)
@@ -1116,6 +1135,14 @@ class EditorTests(unittest.TestCase):
                 readings, = reply(18)["variables"]
                 self.assertEqual((readings["value"], readings["evaluateName"]), ("[2][2]", "data[1].readings"))
                 self.assertEqual(readings["yMemory"]["length"], 4)
+                send(276, "y/readVmSlots", variablesReference=selected["variablesReference"], name="readings", offset=1, count=2)
+                raw = reply(276)
+                self.assertEqual(raw["region"], readings["yMemory"])
+                self.assertEqual([word["hex"] for word in raw["words"]], ["4004000000000000", "0000000000000000"])
+                send(277, "y/readVmSlots", variablesReference=selected["variablesReference"], name="readings", offset=4)
+                self.assertIn("outside the variable", wait_for("request_seq", 277)["message"])
+                send(278, "y/readVmSlots", variablesReference=selected["variablesReference"], name="readings", count=65)
+                self.assertIn("count of 1 to 64", wait_for("request_seq", 278)["message"])
                 send(19, "evaluate", expression="data[1].readings[0]")
                 row = reply(19)
                 self.assertEqual((row["result"], row["indexedVariables"]), ("[2]", 2))
@@ -1207,10 +1234,21 @@ class EditorTests(unittest.TestCase):
                 self.assertEqual(set(workers), {"40", "60"})
                 first, first_reference = workers["40"]
                 second, second_reference = workers["60"]
+                deadline = monotonic() + 2
+                for request_id in range(76, 276):
+                    send(request_id, "y/runtimeState", threadsOnly=True)
+                    observed = reply(request_id)
+                    main = next(item for item in observed["threads"] if item["id"] == 1)
+                    if main.get("wait") or monotonic() >= deadline:
+                        break
+                    sleep(0.01)
+                self.assertEqual(main.get("wait"), {"kind": "join", "handle": 1, "targetThreadId": first})
                 send(72, "y/runtimeState", threadId=second)
                 inspection = reply(72)
                 self.assertEqual(inspection["threadId"], second)
                 self.assertEqual([item["name"] for item in inspection["stackFrames"]], ["task"])
+                send(74, "y/runtimeState", threadId=first)
+                before_edit = reply(74)
                 send(41, "dataBreakpointInfo", variablesReference=first_reference, name="local")
                 selection = reply(41)
                 self.assertEqual(selection["accessTypes"], ["write"])
@@ -1227,6 +1265,12 @@ class EditorTests(unittest.TestCase):
                 watched = wait_for("event", "stopped")["body"]
                 self.assertEqual((watched["reason"], watched["threadId"], watched["hitBreakpointIds"]),
                                  ("data breakpoint", first, [watch["id"]]))
+                send(75, "y/runtimeState", threadId=first)
+                after_edit = reply(75)
+                self.assertEqual(after_edit["stopId"], before_edit["stopId"] + 1)
+                frame_before, frame_after = before_edit["stackFrames"][0], after_edit["stackFrames"][0]
+                self.assertEqual(frame_before["activation"], frame_after["activation"])
+                self.assertNotEqual(frame_before["id"], frame_after["id"])
                 send(43, "evaluate", expression="local")
                 self.assertEqual(reply(43)["result"], "43")
                 send(36, "variables", variablesReference=first_reference)
@@ -1260,6 +1304,11 @@ class EditorTests(unittest.TestCase):
                 send(13, "continue", threadId=1)
                 reply(13)
                 self.assertEqual(wait_for("event", "exited")["body"]["exitCode"], 1)
+                final_trace = wait_for("event", "y/traceFinished")["body"]
+                self.assertFalse(final_trace["enabled"])
+                self.assertIn("threadStart", {item["kind"] for item in final_trace["events"]})
+                self.assertIn("return", {item["kind"] for item in final_trace["events"]})
+                self.assertEqual(final_trace["events"][-1]["kind"], "threadExit")
                 wait_for("event", "terminated")
                 send(14, "disconnect")
                 reply(14)
@@ -1274,6 +1323,54 @@ class EditorTests(unittest.TestCase):
                 error = process.stderr.read()
                 process.stderr.close()
                 self.assertEqual(error, b"")
+
+    def test_vm_wait_snapshot_follows_mutex_owner_and_clears(self):
+        services = ThreadServices(inspect=True)
+
+        def call(operation, *args):
+            memory = [0] * (MEMORY_SIZE + len(REGISTERS))
+            memory[:len(args)] = args
+            return services.invoke(operation, SimpleNamespace(memory=memory), "", ())
+
+        lock = call(66)
+        self.assertEqual(call(67, lock), 1)
+        results = []
+
+        def lock_and_release():
+            results.append(call(88, lock, 4000))
+            if results[-1] == 1:
+                results.append(call(69, lock))
+
+        worker = Thread(target=lock_and_release, daemon=True)
+        worker.start()
+        try:
+            deadline = monotonic() + 2
+            while worker not in (waits := services.debug_waits()) and monotonic() < deadline:
+                sleep(0.01)
+            self.assertEqual(waits.get(worker), ("mutex", lock, current_thread()))
+        finally:
+            call(69, lock)
+            worker.join(timeout=5)
+        self.assertEqual(results, [1, 0])
+        self.assertEqual(services.debug_waits(), {})
+
+    def test_runtime_trace_bounds_storage_and_preserves_the_final_batch(self):
+        trace = RuntimeTrace(limit=3)
+        trace.record("pause", 1, "Y VM")
+        self.assertEqual(trace.snapshot()["total"], 0)
+        started = trace.snapshot(enabled=True)
+        for _ in range(5):
+            trace.record("call", 1, "Y VM", function="f")
+        live = trace.snapshot(after=3)
+        self.assertEqual([item["id"] for item in live["events"]], [4, 5])
+        archived = trace.snapshot(enabled=False)
+        trace.record("return", 1, "Y VM")
+        self.assertEqual(trace.snapshot(), archived)
+        self.assertEqual(archived["discarded"], 2)
+        self.assertEqual([item["id"] for item in archived["events"]], [3, 4, 5])
+        restarted = trace.snapshot(enabled=True)
+        self.assertEqual(restarted["generation"], started["generation"] + 1)
+        self.assertEqual(restarted["events"], [])
 
 
 if __name__ == "__main__":

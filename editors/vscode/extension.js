@@ -278,7 +278,6 @@ class Connection {
 }
 
 function activate(context) {
-    registerRuntimeInspector(context);
     const output = vscode.window.createOutputChannel("Y");
     const diagnostics = vscode.languages.createDiagnosticCollection("y");
     const hintsChanged = new vscode.EventEmitter();
@@ -286,6 +285,7 @@ function activate(context) {
     const nativePrograms = new Map();
     const nativeSessions = new Map();
     const nativeLocals = new NativeLocals(context.subscriptions, program => nativePrograms.get(program)?.metadata, output);
+    registerRuntimeInspector(context, nativeLocals);
     let restartPending;
     let stopped = false;
 

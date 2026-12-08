@@ -97,12 +97,33 @@ async function run() {
             [["[0]", "2"], ["[1]", "4"], ["[2]", "8"]]);
         log("included-file breakpoint: integer, text, real, bool, and array locals matched");
 
+        await vscode.commands.executeCommand("y.runtimeInspector");
+        await until(() => vscode.window.tabGroups.all.some(group =>
+            group.tabs.some(tab => tab.label === "Y Runtime Inspector")), "Y Runtime Inspector panel", 30000);
+        const inspection = await nativeLocals.runtimeInspection(session, {threadId: inside.event.threadId});
+        assert.equal(inspection.state.mode, "native");
+        assert.ok(Number.isInteger(inspection.state.frame.slot));
+        const inspectedSamples = inspection.rows.find(row => row.name === "samples");
+        const inspectedValue = inspection.rows.find(row => row.name === "value");
+        assert.equal(inspectedValue.value, "21");
+        const {memory} = nativeLocals.runtimeRow(inspectedSamples);
+        assert.equal(memory.length, 3);
+        assert.match(memory.nativeAddress, /^0x[0-9a-f]+$/);
+        const rawSamples = await nativeLocals.runtimeWords(inspectedSamples, 0);
+        assert.deepEqual(rawSamples.words.map(row => row.value), ["2", "4", "8"]);
+        const locked = inspection.rows.find(row => row.name === "locked");
+        assert.equal(nativeLocals.runtimeRow(locked).canEdit, false);
+        await assert.rejects(nativeLocals.runtimeEdit(locked, "99"), /read-only/);
+        await assert.rejects(nativeLocals.runtimeEdit(inspectedValue, "9223372036854775808"), /outside its signed 64-bit range/);
+        assert.equal(await nativeLocals.runtimeEdit(inspectedValue, "22"), "22");
+        log("runtime inspector: native Y slots, process address, and raw words matched");
+
         await vscode.commands.executeCommand("y.stepOverSource");
         const stepped = await until(() => tracked[3], "Y source step over", 30000);
         await checkFrame(stepped, included, 9);
         const after = await until(async () => {
             const values = await localValues();
-            return values.value === "42" ? values : undefined;
+            return values.value === "44" ? values : undefined;
         }, "Y locals after stepping", 30000);
         assert.equal(after.base, "14");
         log("step over: value=" + after.value);
@@ -111,7 +132,7 @@ async function run() {
         await checkFrame(returned, entry, 5);
         const caller = await until(async () => {
             const values = await localValues();
-            return values.total === "42" ? values : undefined;
+            return values.total === "44" ? values : undefined;
         }, "caller's Y locals", 30000);
         assert.equal(caller.adjustment, undefined);
         log("step out: caller's total=" + caller.total);

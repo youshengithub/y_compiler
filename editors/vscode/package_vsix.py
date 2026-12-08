@@ -12,7 +12,7 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 HERE = Path(__file__).resolve().parent
 FILES = (
     "package.json", "extension.js", "native-locals.js", "test-explorer.js",
-    "runtime-inspector.js", "runtime-inspector/view.js", "runtime-inspector/view.css",
+    "runtime-inspector.js", "runtime-inspector/history.js", "runtime-inspector/view.js", "runtime-inspector/view.css",
     "README.md", "language-configuration.json", "syntaxes/y.tmLanguage.json",
 )
 CONTENT_TYPES = """<?xml version="1.0" encoding="utf-8"?>
