@@ -1,0 +1,2 @@
+# The filesystem example counts the original newline characters.
+"/manual book/examples/workbook/fixtures/python_lines.txt" text eol=lf
