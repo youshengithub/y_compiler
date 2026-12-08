@@ -135,6 +135,7 @@ function showThreads(threads, selected) {
         control.disabled = !active || (control.dataset.action === "pause" ? active.paused || !!active.wait : !active.paused);
     }
     const select = id => {
+        if (id === selected) return;
         focusThread = id;
         message("selectThread", id);
     };
