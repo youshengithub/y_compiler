@@ -12,6 +12,7 @@ import unittest
 from unittest.mock import patch
 
 from src.artifacts import work_directory
+from src.debug_adapter import DebugAdapter
 from src.msvc import discover_msvc
 from src.native import NativeError, compiler_command, host_target
 from src.vm import foreign
@@ -190,6 +191,40 @@ class ForeignVMTests(unittest.TestCase):
         self.assertEqual((vm.stdout, vm.stderr), (expected, b""))
         denied = self.run_cli(artifact, "--from-ir", expected=1)
         self.assertIn(b"requires a native target", denied.stderr)
+
+    def test_debug_adapter_loads_explicit_libraries_and_records_c_calls(self):
+        source = self.directory / "debug-foreign.y"
+        source.write_text("extern c i32 vmffi_bias(i32 value);\nprintln(vmffi_bias(5));\n", encoding="utf-8")
+
+        class Capture:
+            def __init__(self):
+                self.messages = []
+
+            def send(self, message):
+                self.messages.append(message)
+
+        for external in (False, True):
+            with self.subTest(external=external):
+                sink = Capture()
+                adapter = DebugAdapter(sink)
+                adapter.break_on_error = False
+                adapter.launch({"program": source.name, "cwd": str(self.directory),
+                                "vmLibraries": [str(self.library.relative_to(self.directory))]})
+                adapter.runtime_trace({"enabled": True, "external": external})
+                saved = Path.cwd()
+                try:
+                    adapter.execute()
+                finally:
+                    os.chdir(saved)
+                output = "".join(message["body"]["output"] for message in sink.messages
+                                 if message.get("event") == "output" and message["body"]["category"] == "stdout")
+                self.assertEqual(output, "42\n")
+                trace, = [message["body"] for message in sink.messages if message.get("event") == "y/traceFinished"]
+                calls = [event for event in trace["events"] if event["kind"] == "foreignCall"]
+                self.assertEqual([event["detail"] for event in calls], ["vmffi_bias"] if external else [])
+                if external:
+                    self.assertGreaterEqual(calls[0]["durationUs"], 0)
+                    self.assertNotIn("failed", calls[0])
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "uses the Linux shared-library dependency search")
     def test_linked_shared_libraries_resolve_one_dependency_symbol_without_ambiguity(self):

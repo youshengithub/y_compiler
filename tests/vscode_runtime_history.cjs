@@ -42,3 +42,16 @@ test("bounds saved frame and expansion state", () => {
     assert.equal(history.frames.size, 48);
     assert.equal(history.record(1, 1), undefined);
 });
+
+test("compares raw words only on the same page and storage range", () => {
+    const history = new PauseHistory();
+    const scope = history.capture(1, 9, 1, "main.y:3");
+    const page = (hex, slot = 23, offset = 0) => ({ region: {slot, length: 128}, offset, words: [{hex}] });
+    history.observeWords(scope, "items", page("0001"));
+    history.expand(scope, "items", true, 64);
+    history.capture(1, 9, 2, "main.y:4");
+    assert.equal(scope.expanded.get("items"), 64);
+    assert.deepEqual(history.observeWords(scope, "items", page("0002")), [{hex: "0002", previousHex: "0001"}]);
+    assert.deepEqual(history.observeWords(scope, "items", page("0002", 23, 16)), [{hex: "0002"}]);
+    assert.deepEqual(history.observeWords(scope, "items", page("0002", 53)), [{hex: "0002"}]);
+});

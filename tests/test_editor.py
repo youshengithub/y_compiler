@@ -1084,7 +1084,7 @@ class EditorTests(unittest.TestCase):
                 self.assertFalse(missing["verified"])
                 send(279, "y/runtimeTrace")
                 self.assertFalse(reply(279)["enabled"])
-                send(280, "y/runtimeTrace", enabled=True)
+                send(280, "y/runtimeTrace", enabled=True, external=True)
                 self.assertTrue(reply(280)["enabled"])
                 send(4, "configurationDone")
                 reply(4)
@@ -1308,6 +1308,12 @@ class EditorTests(unittest.TestCase):
                 self.assertFalse(final_trace["enabled"])
                 self.assertIn("threadStart", {item["kind"] for item in final_trace["events"]})
                 self.assertIn("return", {item["kind"] for item in final_trace["events"]})
+                host = [item for item in final_trace["events"] if item["kind"] == "hostCall" and item["detail"] == "thread_start"]
+                self.assertTrue(host)
+                self.assertTrue(all(item["durationUs"] >= 0 for item in host))
+                main_joins = [item["kind"] for item in final_trace["events"]
+                              if item["threadId"] == 1 and item.get("resource") == {"kind": "join", "handle": 1}]
+                self.assertEqual(main_joins, ["waitStart", "waitEnd"])
                 self.assertEqual(final_trace["events"][-1]["kind"], "threadExit")
                 wait_for("event", "terminated")
                 send(14, "disconnect")

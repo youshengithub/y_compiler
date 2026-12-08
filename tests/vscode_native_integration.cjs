@@ -136,6 +136,40 @@ async function run() {
         }, "caller's Y locals", 30000);
         assert.equal(caller.adjustment, undefined);
         log("step out: caller's total=" + caller.total);
+
+        vscode.debug.removeBreakpoints(breakpoints);
+        await vscode.debug.stopDebugging(session);
+        await until(() => !vscode.debug.activeDebugSession, "previous native session to end", 30000);
+        const workers = vscode.Uri.joinPath(folder.uri, "workers.y");
+        await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(workers));
+        const workerReturn = new vscode.SourceBreakpoint(new vscode.Location(workers, new vscode.Position(5, 0)));
+        const afterJoin = new vscode.SourceBreakpoint(new vscode.Location(workers, new vscode.Position(13, 0)));
+        breakpoints = [workerReturn, afterJoin];
+        vscode.debug.addBreakpoints(breakpoints);
+        const start = tracked.length;
+        assert.ok(await vscode.debug.startDebugging(folder, {
+            name: "Y native worker fixture", type: "y-native", request: "launch",
+            program: workers.fsPath, backend: "visualStudio", console: "internalConsole",
+        }));
+        const workerStop = await until(() => tracked[start], "the native worker breakpoint", 30000);
+        session = workerStop.session;
+        await checkFrame(workerStop, workers, 6);
+        const workerState = await nativeLocals.runtimeInspection(session, {threadId: workerStop.event.threadId});
+        assert.ok(workerState.state.threads.length >= 3, "expected the main thread and two workers");
+        const workerResult = workerState.rows.find(row => row.name === "result");
+        assert.ok(["49", "77"].includes(workerResult.value), workerResult.value);
+        const edited = String(Number(workerResult.value) + 1);
+        assert.equal(await nativeLocals.runtimeEdit(workerResult, edited), edited);
+        vscode.debug.removeBreakpoints([workerReturn]);
+        await session.customRequest("continue", {threadId: workerStop.event.threadId});
+        const joinStop = await until(() => tracked[start + 1], "the native join breakpoint", 30000);
+        await checkFrame(joinStop, workers, 14);
+        const afterWorkers = await nativeLocals.runtimeInspection(session, {threadId: joinStop.event.threadId});
+        const left = afterWorkers.rows.find(row => row.name === "left");
+        const right = afterWorkers.rows.find(row => row.name === "right");
+        const totals = await Promise.all([left, right].map(row => nativeLocals.runtimeChildren(row, 0, 1)));
+        assert.deepEqual(totals.map(([row]) => row.value), edited === "50" ? ["50", "77"] : ["49", "78"]);
+        log("native worker edit changed only the selected thread's result: " + totals.map(([row]) => row.value).join(", "));
     } catch (error) {
         log(sessionEvents.join("\n"));
         log("FAIL: " + (error.stack ?? String(error)));

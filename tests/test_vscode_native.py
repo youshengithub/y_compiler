@@ -94,6 +94,24 @@ class VSCodeNativeTests(unittest.TestCase):
             '#include "计数 器.y"\n\nint main() {\n    int total=twice(14);\n    outnum(total);\n    return 0;\n}\n',
             encoding="utf-8",
         )
+        (workspace / "workers.y").write_text(
+            '#include <thread.y>\n'
+            'Semaphore gate; gate.init(0);\n'
+            'int worker(int input) {\n'
+            '    gate.acquire();\n'
+            '    int result = input + 7;\n'
+            '    return result;\n'
+            '}\n'
+            'int a = thread_start(&worker, 42);\n'
+            'int b = thread_start(&worker, 70);\n'
+            'gate.release(); gate.release();\n'
+            'int left[1]; int right[1];\n'
+            'thread_join(a, left);\n'
+            'thread_join(b, right);\n'
+            'println(left[0]);\n'
+            'println(right[0]);\n',
+            encoding="utf-8",
+        )
         (workspace / "yproject.toml").write_text(
             '[project]\nsource="main.y"\nentry="main"\n[native]\ncompiler="cl"\n', encoding="utf-8",
         )

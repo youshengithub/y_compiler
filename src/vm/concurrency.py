@@ -2,7 +2,7 @@
 
 from collections import deque
 from dataclasses import dataclass
-from threading import Condition, Thread, current_thread
+from threading import Condition, Thread, current_thread, local
 
 from ..ir import I64_MAX, I64_MIN, MEMORY_SIZE, REGISTERS, SYSTEM_ARITY
 
@@ -40,6 +40,24 @@ class ThreadServices:
         self.tasks = {}
         self.shared = {}
         self._debug_waits = {} if inspect else None
+        self._wait_context = local() if inspect else None
+
+    def invoke_debug(self, service, owner, text, instructions, observer):
+        self._wait_context.observer = observer
+        try:
+            return self.invoke(service, owner, text, instructions)
+        finally:
+            del self._wait_context.observer
+
+    def _begin_wait(self, thread, kind, handle, target=None):
+        self._debug_waits[thread] = kind, handle, target
+        if observer := getattr(self._wait_context, "observer", None):
+            observer("waitStart", kind, handle)
+
+    def _end_wait(self, thread):
+        waiting = self._debug_waits.pop(thread, None)
+        if waiting is not None and (observer := getattr(self._wait_context, "observer", None)):
+            observer("waitEnd", *waiting[:2])
 
     def debug_waits(self):
         if self._debug_waits is None:
@@ -58,11 +76,11 @@ class ThreadServices:
         if predicate():
             return True
         thread = current_thread()
-        self._debug_waits[thread] = kind, handle, None
+        self._begin_wait(thread, kind, handle)
         try:
             return self.registry.wait_for(predicate, timeout)
         finally:
-            self._debug_waits.pop(thread, None)
+            self._end_wait(thread)
 
     def invoke(self, service, owner, text, instructions):
         memory = owner.memory
@@ -152,10 +170,10 @@ class ThreadServices:
             task.joining = True
             tracked = self._debug_waits is not None and not task.done
             if tracked:
-                self._debug_waits[current] = "join", handle, task.thread
+                self._begin_wait(current, "join", handle, task.thread)
             if milliseconds > 0 and not self.registry.wait_for(lambda: task.done, milliseconds / 1000):
                 if tracked:
-                    self._debug_waits.pop(current, None)
+                    self._end_wait(current)
                 task.joining = False
                 if owner is not None:
                     owner.waiting_for = None
@@ -163,7 +181,7 @@ class ThreadServices:
         task.thread.join()
         with self.registry:
             if tracked:
-                self._debug_waits.pop(current, None)
+                self._end_wait(current)
             if owner is not None:
                 owner.waiting_for = None
             del self.tasks[handle]

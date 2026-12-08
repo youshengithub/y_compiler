@@ -43,6 +43,8 @@ yc run --vm example.y --vm-library ./libnumbers.so
 
 两种调用都输出 `42`。也可以给声明起别名，例如 `extern c i32 add(i32 value) as plus_five;`。保存 IR 后用 `yc example.ir --from-ir --vm-library FILE` 运行，库路径由每次 VM 调用提供。
 
+在 VS Code 中可以把同一个库放入 **Y VM** 启动配置的 `vmLibraries`。运行观察台的 **VM execution timeline** 启用 **Host and DLL calls** 后，会分别记录 Python 宿主服务和动态库调用。记录包含服务名或 C 符号、源码位置和调用耗时，参数和返回值仍可通过普通调试视图查看。
+
 库模块可以把 `extern c` 声明留在模块中，用普通的 `export` 函数包装调用。运行使用该模块的项目测试时，也可以用 `yc test --vm-library FILE`。加上 `--watch` 后，创建、替换和移除选定的库文件都会触发重新测试。
 
 ## 支持的 C 签名

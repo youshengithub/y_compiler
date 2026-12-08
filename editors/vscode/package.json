@@ -148,6 +148,7 @@
               "buildProfile": { "type": "string", "description": "Named profile from yproject.toml." },
               "stopOnEntry": { "type": "boolean", "default": false },
               "args": { "type": "array", "items": { "type": "string" } },
+              "vmLibraries": { "type": "array", "items": { "type": "string" }, "description": "Trusted local DLL or shared library paths for extern c calls in the VM." },
               "stdin": { "type": "string", "description": "Text supplied to the VM's standard input." }
             }
           }

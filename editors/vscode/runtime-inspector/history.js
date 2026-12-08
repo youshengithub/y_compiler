@@ -3,6 +3,7 @@
 const frameLimit = 48;
 const valueLimit = 512;
 const expansionLimit = 12;
+const memoryPageLimit = 12;
 
 class PauseHistory {
     constructor() {
@@ -24,7 +25,7 @@ class PauseHistory {
         const record = existing ?? { expanded: new Map() };
         if (record.latest?.stop !== stop) {
             record.previous = record.latest;
-            record.latest = { stop, location, values: new Map() };
+            record.latest = { stop, location, values: new Map(), memoryPages: new Map() };
         }
         this.frames.delete(key);
         this.frames.set(key, record);
@@ -51,6 +52,21 @@ class PauseHistory {
             record.expanded.set(key, offset);
             if (record.expanded.size > expansionLimit) record.expanded.delete(record.expanded.keys().next().value);
         }
+    }
+
+    observeWords(record, key, page) {
+        if (!record) return page.words;
+        const pageKey = JSON.stringify([key, page.offset]);
+        const {slot, length} = page.region;
+        const words = page.words.map(({hex}) => hex);
+        const current = record.latest.memoryPages;
+        current.delete(pageKey);
+        current.set(pageKey, {slot, length, words});
+        if (current.size > memoryPageLimit) current.delete(current.keys().next().value);
+        const previous = record.previous?.memoryPages.get(pageKey);
+        if (!previous || previous.slot !== slot || previous.length !== length) return page.words;
+        return page.words.map((word, index) => previous.words[index] && previous.words[index] !== word.hex
+            ? { ...word, previousHex: previous.words[index] } : word);
     }
 }
 

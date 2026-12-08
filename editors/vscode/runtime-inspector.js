@@ -25,6 +25,7 @@ function registerRuntimeInspector(context, nativeLocals) {
     let traceToken = 0;
     let current;
     let selection = {};
+    let memorySelection;
 
     function send(message) {
         if (ready && panel) void panel.webview.postMessage(message);
@@ -47,7 +48,10 @@ function registerRuntimeInspector(context, nativeLocals) {
         threadRefreshPending = true;
         try {
             const { threads } = await view.session.customRequest("y/runtimeState", { threadsOnly: true });
-            if (view === current) send({ type: "threads", revision: serial, threads, threadId: selection.threadId });
+            if (view === current) {
+                view.threads = threads;
+                send({ type: "threads", revision: serial, threads, threadId: selection.threadId });
+            }
         } catch {
             // A terminated or replaced session will be processed by the debug tracker.
         } finally {
@@ -78,7 +82,7 @@ function registerRuntimeInspector(context, nativeLocals) {
         if (final || !unchanged) send({ type: "trace", ...result, final, token: traceToken });
     }
 
-    async function refreshTrace(enabled) {
+    async function refreshTrace(enabled, external = false) {
         const session = vscode.debug.activeDebugSession;
         if (traceArchived || !panel?.visible || session?.type !== "y" || !traceOpen
                 || (traceReading && enabled === undefined)) return;
@@ -88,7 +92,7 @@ function registerRuntimeInspector(context, nativeLocals) {
         try {
             const result = await session.customRequest("y/runtimeTrace", {
                 after: enabled === true ? 0 : traceAfter,
-                ...(enabled === undefined ? {} : { enabled }),
+                ...(enabled === undefined ? {} : { enabled, external }),
             });
             if (sequence !== traceSequence) return;
             traceAfter = result.total;
@@ -146,6 +150,26 @@ function registerRuntimeInspector(context, nativeLocals) {
         }
         for (const id of entry.children ?? []) discard(id);
         entry.children = children.map(row => row.id);
+        if (view === current && view.memoryId !== undefined && !view.rows.has(view.memoryId)) {
+            view.memoryRequest++;
+            view.memoryId = undefined;
+            memorySelection = undefined;
+            send({type: "hideWords", revision: serial});
+        }
+    }
+
+    async function openWords(view, id, entry, offset) {
+        const request = ++view.memoryRequest;
+        const memory = entry.native
+            ? await nativeLocals.runtimeWords(entry.native, offset)
+            : await view.session.customRequest("y/readVmSlots", {
+                variablesReference: entry.reference, name: entry.variable.name, offset, count: 16,
+            });
+        if (view !== current || request !== view.memoryRequest || (view.native && !view.native.isCurrent())) return;
+        view.memoryId = id;
+        if (view.record) memorySelection = { record: view.record, key: entry.key, offset };
+        const words = history.observeWords(view.record, entry.key, memory);
+        send({ type: "words", revision: serial, id, name: entry.native?.name ?? entry.variable.name, ...memory, words });
     }
 
     function nativeRows(view, rows) {
@@ -184,7 +208,7 @@ function registerRuntimeInspector(context, nativeLocals) {
                 || (selection.activation !== undefined && item.activation === selection.activation)) ?? state.stackFrames[0];
             const activation = frame?.activation ?? (state.threadId === selection.threadId ? selection.activation : undefined);
             selection = { threadId: state.threadId, frameId: frame?.id, activation };
-            const view = { session, frame, rows: new Map(), rowId: 0, memoryRequest: 0 };
+            const view = { session, frame, threads: state.threads, rows: new Map(), rowId: 0, memoryRequest: 0 };
             const scopes = [];
             if (frame) {
                 view.expanded = history.record(state.threadId, frame.activation)?.expanded;
@@ -204,6 +228,11 @@ function registerRuntimeInspector(context, nativeLocals) {
             current = view;
             send({ type: "state", revision: request, mode: "vm", ...state, frame, scopes, change,
                 baseline: view.record?.previous?.location });
+            if (memorySelection && view.record === memorySelection.record) {
+                const target = [...view.rows].find(([, entry]) => entry.key === memorySelection.key
+                    && entry.variable.yMemory?.length > memorySelection.offset);
+                if (target) void openWords(view, target[0], target[1], memorySelection.offset).catch(() => {});
+            }
         } catch (error) {
             if (request === serial) {
                 const message = /unsupported debug request/i.test(error.message)
@@ -226,7 +255,7 @@ function registerRuntimeInspector(context, nativeLocals) {
             return;
         }
         if (message.type === "traceControl" && typeof message.enabled === "boolean") {
-            void refreshTrace(message.enabled);
+            void refreshTrace(message.enabled, message.external === true);
             return;
         }
         if (["traceSource", "traceExport"].includes(message.type) && message.token === traceToken && traceJournal) {
@@ -264,11 +293,13 @@ function registerRuntimeInspector(context, nativeLocals) {
         try {
             if (message.type === "selectThread" && Number.isInteger(message.id)) {
                 selection = { threadId: message.id };
+                memorySelection = undefined;
                 invalidate();
                 schedule();
             } else if (message.type === "selectFrame" && Number.isInteger(message.id)) {
                 selection.frameId = message.id;
                 selection.activation = undefined;
+                memorySelection = undefined;
                 invalidate();
                 schedule();
             } else if (message.type === "source" && view.frame?.source?.path) {
@@ -277,6 +308,14 @@ function registerRuntimeInspector(context, nativeLocals) {
                     viewColumn: vscode.ViewColumn.One, preserveFocus: true,
                     selection: new vscode.Range(line, 0, line, 0),
                 });
+            } else if (message.type === "threadAction" && !view.native) {
+                const thread = view.threads.find(item => item.id === selection.threadId);
+                if (!thread) return;
+                if (message.action === "pause" && !thread.paused && !thread.wait) {
+                    await view.session.customRequest("pause", { threadId: thread.id });
+                } else if (thread.paused && ["continue", "next", "stepIn", "stepOut"].includes(message.action)) {
+                    await view.session.customRequest(message.action, { threadId: thread.id, singleThread: true });
+                }
             } else if (message.type === "expand" && validOffset && entry?.native && view.native?.isCurrent()) {
                 const children = await nativeLocals.runtimeChildren(entry.native, offset, pageSize);
                 if (view === current && view.native.isCurrent()) {
@@ -298,18 +337,11 @@ function registerRuntimeInspector(context, nativeLocals) {
                 history.expand(view.record, entry.key, true, offset);
             } else if (message.type === "memory" && entry && Number.isInteger(message.offset)
                     && (entry.variable?.yMemory || (entry.native && view.native?.isCurrent()))) {
-                const request = ++view.memoryRequest;
-                const memory = entry.native
-                    ? await nativeLocals.runtimeWords(entry.native, message.offset)
-                    : await view.session.customRequest("y/readVmSlots", {
-                        variablesReference: entry.reference, name: entry.variable.name, offset: message.offset, count: 16,
-                    });
-                if (view === current && request === view.memoryRequest && (!view.native || view.native.isCurrent())) {
-                    send({ type: "words", revision: serial, id: message.id,
-                        name: entry.native?.name ?? entry.variable.name, ...memory });
-                }
+                await openWords(view, message.id, entry, message.offset);
             } else if (message.type === "closeMemory") {
                 view.memoryRequest++;
+                view.memoryId = undefined;
+                memorySelection = undefined;
             } else if (message.type === "edit" && entry?.native && view.native?.isCurrent()) {
                 const row = nativeLocals.runtimeRow(entry.native);
                 if (!row.canEdit) return;
@@ -379,13 +411,19 @@ function registerRuntimeInspector(context, nativeLocals) {
 </head>
 <body>
   <header><h1>Y Runtime Inspector</h1><p id="mode">Paused program state</p></header>
+  <section id="thread-section" hidden aria-labelledby="threads-title">
+    <h2 id="threads-title">Threads</h2>
+    <ul id="threads"></ul>
+  </section>
   <div class="navigation">
-    <label>Thread<select id="thread" disabled></select></label>
+    <div id="thread-actions" role="group" aria-label="Control selected VM thread" hidden>
+      <button type="button" data-action="pause">Pause thread</button>
+      <button type="button" data-action="continue">Resume thread</button>
+      <button type="button" data-action="next">Step over</button>
+      <button type="button" data-action="stepIn">Step in</button>
+      <button type="button" data-action="stepOut">Step out</button>
+    </div>
     <button id="source" type="button" disabled>Show source</button>
-  </div>
-  <div id="thread-detail" hidden>
-    <p id="thread-status"></p>
-    <button id="thread-target" type="button" hidden>Follow thread</button>
   </div>
   <section id="stack-section" hidden aria-labelledby="stack-title">
     <h2 id="stack-title">Call stack</h2>
@@ -403,10 +441,13 @@ function registerRuntimeInspector(context, nativeLocals) {
     <summary>VM execution timeline</summary>
     <div class="trace-controls">
       <button id="trace-control" type="button">Start recording</button>
+      <label class="trace-option"><input id="trace-external" type="checkbox"> Host and DLL calls</label>
       <label>Events<select id="trace-filter">
         <option value="">All</option>
         <option value="calls">Calls and returns</option>
         <option value="threads">Thread starts and exits</option>
+        <option value="waits">Synchronization waits</option>
+        <option value="external">Host and DLL calls</option>
         <option value="debugger">Pauses and resumes</option>
       </select></label>
       <label>Thread<select id="trace-thread"><option value="">All</option></select></label>
@@ -422,6 +463,7 @@ function registerRuntimeInspector(context, nativeLocals) {
         vscode.debug.onDidChangeActiveDebugSession(() => {
             if (vscode.debug.activeDebugSession || !traceArchived) resetTrace();
             history.clear();
+            memorySelection = undefined;
             selection = {};
             invalidate();
             schedule();

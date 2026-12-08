@@ -13,8 +13,13 @@ class RuntimeTrace:
         self._total = 0
         self._generation = 0
         self.enabled = False
+        self.external = False
 
-    def snapshot(self, *, enabled=None, after=0):
+    @property
+    def external_generation(self):
+        return self._generation if self.enabled and self.external else None
+
+    def snapshot(self, *, enabled=None, external=False, after=0):
         with self._lock:
             if enabled is not None:
                 if enabled and not self.enabled:
@@ -22,15 +27,17 @@ class RuntimeTrace:
                     self._start = monotonic_ns()
                     self._total = 0
                     self._generation += 1
+                    self.external = external
                     after = 0
                 self.enabled = enabled
-            return {"enabled": self.enabled, "generation": self._generation, "total": self._total,
+            return {"enabled": self.enabled, "external": self.external, "generation": self._generation, "total": self._total,
                     "discarded": self._total - len(self._events),
                     "events": [event for event in self._events if event["id"] > after]}
 
-    def record(self, kind, thread_id, thread_name, *, function=None, location=None, detail=None):
+    def record(self, kind, thread_id, thread_name, *, function=None, location=None, detail=None,
+               resource=None, duration_us=None, failed=False, generation=None):
         with self._lock:
-            if not self.enabled:
+            if not self.enabled or (generation is not None and generation != self._generation):
                 return
             self._total += 1
             event = {"id": self._total, "ms": (monotonic_ns() - self._start) // 1_000_000, "kind": kind,
@@ -41,4 +48,10 @@ class RuntimeTrace:
                 event["source"], event["line"] = location
             if detail:
                 event["detail"] = detail
+            if resource is not None:
+                event["resource"] = resource
+            if duration_us is not None:
+                event["durationUs"] = duration_us
+            if failed:
+                event["failed"] = True
             self._events.append(event)

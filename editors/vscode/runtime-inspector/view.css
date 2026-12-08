@@ -12,7 +12,9 @@ header { padding-bottom: 12px; border-bottom: 1px solid var(--vscode-panel-borde
 h1 { margin: 0; font-size: 24px; }
 h2 { margin: 0 0 8px; font-size: 15px; }
 p { margin: 0; color: var(--vscode-descriptionForeground); }
-.navigation { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 10px; margin: 18px 0 10px; }
+.navigation { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; margin: 10px 0; }
+#thread-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+#thread-actions[hidden] { display: none; }
 label { display: grid; gap: 4px; min-width: 0; }
 button, select { min-width: 0; min-height: 32px; padding: 4px 8px; border: 1px solid var(--vscode-panel-border); font: inherit; }
 select { color: var(--vscode-dropdown-foreground); background: var(--vscode-dropdown-background); }
@@ -21,8 +23,14 @@ button:hover { background: var(--vscode-button-secondaryHoverBackground); }
 :disabled { opacity: .56; cursor: default; }
 :focus-visible { outline: 2px solid var(--vscode-focusBorder); outline-offset: 2px; }
 #status { margin-bottom: 16px; }
-#thread-detail { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin-bottom: 12px; }
-#thread-detail[hidden] { display: none; }
+#thread-section { margin-top: 14px; }
+#threads { display: grid; gap: 5px; max-height: 190px; overflow: auto; }
+#threads li { display: grid; grid-template-columns: minmax(0,1fr) auto; align-items: center; gap: 4px 8px; }
+#threads button { text-align: left; }
+#threads button[aria-pressed="true"] { border-color: var(--vscode-focusBorder); background: var(--vscode-list-activeSelectionBackground); color: var(--vscode-list-activeSelectionForeground); }
+.thread-state, .wait-edge { color: var(--vscode-descriptionForeground); }
+.wait-edge { display: flex; flex-wrap: wrap; gap: 7px; align-items: center; grid-column: 1 / -1; padding-inline: 10px; }
+.wait-edge button { min-height: 26px; }
 #frame-segments { display: flex; gap: 2px; min-height: 36px; margin-bottom: 8px; }
 #frame-segments > * { min-width: 0; flex-basis: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #frame-segments button { padding-inline: 2px; border-radius: 3px; }
@@ -34,7 +42,7 @@ ul { list-style: none; padding: 0; margin: 0; }
 #stack button[aria-pressed="true"] { border-color: var(--vscode-focusBorder); background: var(--vscode-list-activeSelectionBackground); color: var(--vscode-list-activeSelectionForeground); }
 #stack button span { font-family: var(--vscode-editor-font-family); font-size: 12px; }
 .variable-row { display: grid; grid-template-columns: minmax(90px, 1fr) minmax(100px, 1fr) minmax(45px, .5fr) minmax(94px, .65fr) 44px; align-items: center; gap: 8px; min-height: 36px; padding: 4px; border-top: 1px solid var(--vscode-panel-border); }
-.variable-row.changed { background: var(--vscode-diffEditor-insertedTextBackground); }
+.changed { background: var(--vscode-diffEditor-insertedTextBackground); }
 .label { display: flex; align-items: center; gap: 6px; }
 .label button { flex: 0 0 26px; min-height: 26px; padding: 0; }
 .name, .type, .storage { overflow-wrap: anywhere; }
@@ -50,6 +58,7 @@ button.storage { text-align: left; font-size: 12px; }
 #trace { margin-top: 12px; padding: 12px 14px; border: 1px solid var(--vscode-panel-border); border-radius: 6px; }
 #trace summary { cursor: pointer; font-weight: 650; }
 .trace-controls { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; margin: 10px 0; }
+.trace-option { display: flex; align-items: center; min-height: 32px; }
 #trace-events { max-height: 260px; overflow: auto; padding: 0; margin-bottom: 0; list-style: none; }
 #trace-events li { display: grid; grid-template-columns: 72px 1fr; gap: 2px 8px; padding: 6px 2px; border-top: 1px solid var(--vscode-panel-border); }
 #trace-events time, #trace-events li span { color: var(--vscode-descriptionForeground); }
@@ -59,7 +68,6 @@ button.storage { text-align: left; font-size: 12px; }
 .child-page { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 7px 0; color: var(--vscode-descriptionForeground); }
 @media (max-width: 590px) {
     body { padding: 14px; }
-    .navigation { grid-template-columns: minmax(0, 1fr); }
     .variable-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 44px; }
     .label { grid-column: 1; grid-row: 1; }
     .value { grid-column: 2; grid-row: 1; }

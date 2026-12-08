@@ -11,11 +11,12 @@ import os
 from string import Formatter
 import sys
 from threading import Condition, Lock, Thread, current_thread
+from time import monotonic_ns
 
 from .cli import compile_source
 from .editor_protocol import MessageStream
 from .frontend.tokens import ASTNode
-from .ir import DebugArray, DebugObject, DebugReference, REGISTERS, debug_variable_is_real
+from .ir import DebugArray, DebugObject, DebugReference, HOST_SERVICES, REGISTERS, debug_variable_is_real
 from .native import NativeError
 from .project import find_project, load_project, manifest_path
 from .vm.debug_view import DebugSelection
@@ -79,6 +80,9 @@ class _DebugRunner(Runner):
         self.activations = {self._worker_frame or 0: 1}
         self.activation_ids = count(2)
         self._frame_observer = self._track_frame
+        self._wait_observer = self._trace_wait
+        self._external_observer = self._trace_external
+        self.trace_locations = {}
 
     def _track_frame(self, slot, entered, pc):
         if entered:
@@ -87,6 +91,22 @@ class _DebugRunner(Runner):
             self.activations.pop(slot, None)
         if self.adapter.trace.enabled:
             self.adapter.record_trace("call" if entered else "return", self, pc)
+
+    def _trace_wait(self, event, kind, handle):
+        if self.adapter.trace.enabled:
+            self.adapter.record_trace(event, self, self._pc, resource={"kind": kind, "handle": handle})
+
+    def _trace_external(self, kind, target, started=None, failed=False):
+        generation = self.adapter.trace.external_generation
+        if generation is None:
+            return None
+        if started is None:
+            return generation, monotonic_ns()
+        if started[0] == generation:
+            detail = HOST_SERVICES[target][0] if kind == "hostCall" and target in HOST_SERVICES else str(target)
+            self.adapter.record_trace(kind, self, self._pc, detail, duration_us=(monotonic_ns() - started[1]) // 1000,
+                                      failed=failed, generation=generation)
+        return None
 
     def _new_worker(self, handle, memory, threads, system_handles):
         runner = _DebugRunner(self.adapter, next(self.adapter.thread_ids), f"Y worker {handle}",
@@ -194,8 +214,11 @@ class DebugAdapter:
             raise ValueError("set a Y program or project.source in the debug launch configuration")
         args = arguments.get("args", [])
         stdin = arguments.get("stdin", "")
+        libraries = arguments.get("vmLibraries", [])
         if not isinstance(args, list) or any(not isinstance(item, str) for item in args) or not isinstance(stdin, str):
             raise ValueError("debug args must be a list of strings and stdin must be a string")
+        if not isinstance(libraries, list) or any(not isinstance(item, str) or not item for item in libraries):
+            raise ValueError("vmLibraries must be a list of local dynamic library paths")
         symbols, variables, locations, blocks, instructions = {}, {}, {}, [], []
         byte_types = {}
         self.code = compile_source(source, symbols=symbols, variables=variables, locations=locations,
@@ -207,7 +230,7 @@ class DebugAdapter:
         self.cwd = cwd if arguments.get("cwd") else source.parent
         self.runner = _DebugRunner(self, 1, "Y VM", verbose=False, profile=False, program_args=args,
                                    stdin=StringIO(stdin), stdout=_Output(self, "stdout"), stderr=_Output(self, "stderr"),
-                                   debug_byte_types=byte_types)
+                                   debug_byte_types=byte_types, foreign_libraries=[self.cwd / file for file in libraries])
         self.runner.set_debug(symbols=symbols, variables=variables, locations=locations, blocks=blocks)
         self.runner.step_mode = bool(arguments.get("stopOnEntry"))
         self.runner.next_reason = "entry" if self.runner.step_mode else None
@@ -324,20 +347,31 @@ class DebugAdapter:
             return {"threads": [{"id": runner.thread_id, "name": runner.thread_name}
                                 for runner in self.runners.values()]}
 
-    def record_trace(self, kind, runner, pc=None, detail=None):
+    def record_trace(self, kind, runner, pc=None, detail=None, resource=None, duration_us=None, failed=False,
+                     generation=None):
         if not self.trace.enabled:
             return
-        function = runner._function_name_at(pc) if pc is not None else None
-        location = runner.debug_source(pc) if pc is not None else None
-        self.trace.record(kind, runner.thread_id, runner.thread_name, function=function, location=location, detail=detail)
+        function, location = None, None
+        if pc is not None:
+            site = runner.trace_locations.get(pc)
+            if site is None:
+                site = runner._function_name_at(pc), runner.debug_source(pc)
+                if len(runner.trace_locations) < 512:
+                    runner.trace_locations[pc] = site
+            function, location = site
+        self.trace.record(kind, runner.thread_id, runner.thread_name, function=function, location=location,
+                          detail=detail, resource=resource, duration_us=duration_us, failed=failed, generation=generation)
 
     def runtime_trace(self, arguments):
         enabled, after = arguments.get("enabled"), arguments.get("after", 0)
+        external = arguments.get("external", False)
         if enabled is not None and type(enabled) is not bool:
             raise ValueError("Runtime recording requires a boolean enabled value.")
         if type(after) is not int or after < 0:
             raise ValueError("Runtime recording requires a nonnegative event ID.")
-        return self.trace.snapshot(enabled=enabled, after=after)
+        if type(external) is not bool:
+            raise ValueError("External call recording requires a boolean external value.")
+        return self.trace.snapshot(enabled=enabled, external=external, after=after)
 
     def hit(self, runner, pc):
         with self.condition:

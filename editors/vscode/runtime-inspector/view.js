@@ -1,10 +1,9 @@
 "use strict";
 
 const vscode = acquireVsCodeApi();
-const thread = document.getElementById("thread");
-const threadDetail = document.getElementById("thread-detail");
-const threadStatus = document.getElementById("thread-status");
-const threadTarget = document.getElementById("thread-target");
+const threadSection = document.getElementById("thread-section");
+const threadList = document.getElementById("threads");
+const threadActions = document.getElementById("thread-actions");
 const stack = document.getElementById("stack");
 const stackSection = document.getElementById("stack-section");
 const source = document.getElementById("source");
@@ -16,6 +15,7 @@ const words = document.getElementById("words");
 const mode = document.getElementById("mode");
 const trace = document.getElementById("trace");
 const traceControl = document.getElementById("trace-control");
+const traceExternal = document.getElementById("trace-external");
 const traceFilter = document.getElementById("trace-filter");
 const traceThread = document.getElementById("trace-thread");
 const traceExport = document.getElementById("trace-export");
@@ -25,9 +25,10 @@ const pending = new Map();
 let revision;
 let change;
 let focusFrame;
-let waitTarget;
 let threadKey;
+let focusThread;
 let journal = { events: [] };
+let vmControls = false;
 
 const waitTypes = {
     join: "thread join",
@@ -43,6 +44,10 @@ const eventKinds = {
     return: ["calls", "Return"],
     threadStart: ["threads", "Thread started"],
     threadExit: ["threads", "Thread exited"],
+    waitStart: ["waits", "Waiting"],
+    waitEnd: ["waits", "Wait ended"],
+    hostCall: ["external", "Host service"],
+    foreignCall: ["external", "DLL/shared library"],
     pause: ["debugger", "Paused"],
     resume: ["debugger", "Resumed"],
 };
@@ -66,35 +71,45 @@ function button(text, action, hint) {
     return item;
 }
 
-function choices(select, values, selected, fallback) {
-    select.replaceChildren();
-    if (!values.length || selected === undefined || selected === null) {
-        const placeholder = new Option(fallback, "");
-        placeholder.disabled = true;
-        placeholder.selected = true;
-        select.add(placeholder);
-    }
-    for (const item of values) select.add(new Option(item.label, item.id));
-    if (selected !== undefined && selected !== null) select.value = selected;
-    select.disabled = values.length === 0;
-}
-
 function showThreads(threads, selected) {
-    const key = JSON.stringify([threads, selected]);
+    const key = JSON.stringify([threads, selected, vmControls]);
     if (key === threadKey) return;
     threadKey = key;
-    choices(thread, threads.map(item => ({
-        id: item.id, label: item.name + " · " + (item.paused ? "Paused" : item.wait ? "Waiting" : "Not paused"),
-    })), selected, "Select a thread");
-    const active = threads.find(item => item.id === selected);
-    const waiting = active?.wait;
-    threadDetail.hidden = !waiting;
-    waitTarget = threads.find(item => item.id === waiting?.targetThreadId);
-    threadTarget.hidden = !waitTarget;
-    if (waiting) {
-        const target = waitTarget ? " · " + waitTarget.name : "";
-        threadStatus.textContent = "Waiting for " + (waitTypes[waiting.kind] ?? waiting.kind) + " #" + waiting.handle + target;
+    const focused = focusThread ?? (threadList.contains(document.activeElement)
+        ? Number(document.activeElement.dataset.threadId) : undefined);
+    threadSection.hidden = !threads.length;
+    threadList.replaceChildren();
+    const byId = new Map(threads.map(item => [item.id, item]));
+    const active = byId.get(selected);
+    threadActions.hidden = !vmControls || !active;
+    for (const control of threadActions.querySelectorAll("[data-action]")) {
+        control.disabled = !active || (control.dataset.action === "pause" ? active.paused || !!active.wait : !active.paused);
     }
+    const select = id => {
+        focusThread = id;
+        message("selectThread", id);
+    };
+    for (const item of threads) {
+        const row = element("li");
+        const control = button(item.name, () => select(item.id));
+        control.dataset.threadId = item.id;
+        control.setAttribute("aria-pressed", String(item.id === selected));
+        const waiting = item.wait;
+        const label = item.paused ? "Paused" : waiting ? "Waiting" : "Not paused";
+        row.append(control, element("span", label, "thread-state"));
+        if (waiting) {
+            const detail = element("div", "Waiting for " + (waitTypes[waiting.kind] ?? waiting.kind) + " #" + waiting.handle, "wait-edge");
+            const target = byId.get(waiting.targetThreadId);
+            if (target) detail.append(button("→ " + target.name, () => select(target.id), "Follow wait to " + target.name));
+            row.append(detail);
+        }
+        threadList.append(row);
+        if (item.id === focused) {
+            control.focus({ preventScroll: true });
+            focusThread = undefined;
+        }
+    }
+    if (threads.length) focusThread = undefined;
 }
 
 function memoryLabel(range) {
@@ -126,7 +141,14 @@ function showWords(data) {
     const body = table.createTBody();
     for (const word of data.words) {
         const row = body.insertRow();
-        [String(word.slot), "0x" + word.hex, word.value].forEach(value => row.insertCell().textContent = value);
+        row.insertCell().textContent = String(word.slot);
+        const hex = row.insertCell();
+        hex.textContent = "0x" + word.hex;
+        if (word.previousHex !== undefined) {
+            row.classList.add("changed");
+            hex.append(element("span", "was 0x" + word.previousHex, "previous-value"));
+        }
+        row.insertCell().textContent = word.value;
     }
     const controls = element("div", undefined, "word-controls");
     const previous = button("Previous", () => message("memory", data.id, Math.max(0, data.offset - 16)));
@@ -204,6 +226,8 @@ function fillChildren(list, rows, item, offset = 0) {
 
 function renderTrace() {
     traceControl.disabled = Boolean(journal.final);
+    traceExternal.disabled = Boolean(journal.enabled || journal.final);
+    if (traceExternal.disabled) traceExternal.checked = Boolean(journal.external);
     traceControl.textContent = journal.final ? "Session ended" : journal.enabled ? "Stop recording" : "Start recording";
     traceStatus.textContent = journal.final ? "Session ended · " + journal.total + " events" : journal.enabled
         ? "Recording · " + journal.total + " events"
@@ -222,7 +246,9 @@ function renderTrace() {
         if (filter && group !== filter) continue;
         if (traceThread.value && traceThread.value !== String(event.threadId)) continue;
         const entry = element("li");
-        const label = [name, event.function, event.detail].filter(Boolean).join(" · ");
+        const resource = event.resource && (waitTypes[event.resource.kind] ?? event.resource.kind) + " #" + event.resource.handle;
+        const duration = event.durationUs === undefined ? "" : event.durationUs + " μs";
+        const label = [name, event.function, resource, event.detail, duration, event.failed && "Failed"].filter(Boolean).join(" · ");
         const location = event.source?.split(/[/\\]/).at(-1);
         const heading = event.source ? button(label, () => vscode.postMessage({
             type: "traceSource", id: event.id, token: journal.token,
@@ -288,6 +314,7 @@ function variableRow(item) {
 
 function show(state) {
     revision = state.revision;
+    vmControls = state.mode === "vm";
     mode.textContent = state.mode === "native" ? "Windows native · Paused program state"
         : state.mode === "vm" || state.frame ? "Y VM · Paused program state" : "Paused program state";
     change = state.change;
@@ -349,9 +376,11 @@ function show(state) {
     }
 }
 
-thread.addEventListener("change", () => message("selectThread", Number(thread.value)));
-threadTarget.addEventListener("click", () => { if (waitTarget) message("selectThread", waitTarget.id); });
 source.addEventListener("click", () => message("source"));
+threadActions.addEventListener("click", event => {
+    const action = event.target.dataset.action;
+    if (action) vscode.postMessage({ type: "threadAction", action, revision });
+});
 window.addEventListener("message", ({ data }) => {
     if (data.type === "state") {
         trace.hidden = data.mode !== "vm";
@@ -360,11 +389,13 @@ window.addEventListener("message", ({ data }) => {
     if (data.type === "waiting") show({ message: "Waiting for the debugger…" });
     if (data.type === "threads" && data.revision === revision) showThreads(data.threads, data.threadId);
     if (data.type === "words" && data.revision === revision) showWords(data);
+    if (data.type === "hideWords" && data.revision === revision) words.hidden = true;
     if (data.type === "trace") updateTrace(data);
     if (data.type === "traceReady") traceControl.disabled = Boolean(journal.final);
     if (data.type === "traceNotice") traceStatus.textContent = data.message;
     if (data.type === "traceReset") {
         trace.open = false;
+        traceExternal.checked = false;
         journal = { events: [] };
         renderTrace();
     }
@@ -386,7 +417,7 @@ window.addEventListener("message", ({ data }) => {
 trace.addEventListener("toggle", () => vscode.postMessage({ type: "traceOpen", open: trace.open }));
 traceControl.addEventListener("click", () => {
     traceControl.disabled = true;
-    vscode.postMessage({ type: "traceControl", enabled: !journal.enabled });
+    vscode.postMessage({ type: "traceControl", enabled: !journal.enabled, external: traceExternal.checked });
 });
 traceFilter.addEventListener("change", renderTrace);
 traceThread.addEventListener("change", renderTrace);

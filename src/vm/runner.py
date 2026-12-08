@@ -110,6 +110,8 @@ class Runner(DebugView):
         self._system_handles = _system_handles
         self.debug_mode = False
         self._frame_observer = None
+        self._wait_observer = None
+        self._external_observer = None
         self.debug_commands = None
         self.set_debug_information()
         self._debug_text_context = None
@@ -1366,6 +1368,7 @@ class Runner(DebugView):
         memory = self.memory
         counts = self.perf_counter if self.profile or self.debug_mode else None
         frame_observer = self._frame_observer
+        external_observer = self._external_observer
         coverage_locations = self.coverage.locations if coverage_hits is not None else None
         max_steps = self.max_steps
         instruction_count = len(instructions)
@@ -1465,7 +1468,10 @@ class Runner(DebugView):
                 self._fail(f"native extension {args[0]!r} requires a native target")
             elif name == "FCALL":
                 call = args[0]
+                started = external_observer("foreignCall", call.symbol) if external_observer is not None else None
                 if foreign is None:
+                    if started is not None:
+                        external_observer("foreignCall", call.symbol, started, True)
                     self._fail(f"foreign function {call.symbol!r} requires a native target")
                 if call.has_packed_buffers and system is None:
                     system = self._open_system_services(resources, instructions)
@@ -1474,9 +1480,14 @@ class Runner(DebugView):
                                                lambda handle: self._find_text(handle, instructions, owned_texts),
                                                system.byte_span if call.has_packed_buffers else None)
                 except ForeignBindingError as error:
+                    if started is not None:
+                        external_observer("foreignCall", call.symbol, started, True)
                     self._fail(str(error))
+                if started is not None:
+                    external_observer("foreignCall", call.symbol, started)
             elif name == "HOST":
                 service = args[0]
+                started = external_observer("hostCall", service) if external_observer is not None else None
                 if service == 26:
                     memory[REGISTERS["EAX"]] = self._read_line()
                 elif service == 27:
@@ -1503,7 +1514,10 @@ class Runner(DebugView):
                     if self._threads is None:
                         from .concurrency import ThreadServices
                         self._threads = ThreadServices(inspect=frame_observer is not None)
-                    memory[REGISTERS["EAX"]] = self._threads.invoke(service, self, text, instructions)
+                    memory[REGISTERS["EAX"]] = (
+                        self._threads.invoke(service, self, text, instructions) if self._wait_observer is None
+                        else self._threads.invoke_debug(service, self, text, instructions, self._wait_observer)
+                    )
                 else:
                     if system is None:
                         system = self._open_system_services(resources, instructions)
@@ -1576,6 +1590,8 @@ class Runner(DebugView):
                                                system.write_file_text(first, text_value.utf8))
                     else:
                         memory[EAX] = system.invoke(service, memory)
+                if started is not None:
+                    external_observer("hostCall", service, started)
             elif name == "PUSH":
                 sp = self._stack_cell(memory[ESP])
                 memory[sp] = self._value(args[0])
