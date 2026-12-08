@@ -1,5 +1,7 @@
 # y_compiler
 
+[项目网站与交互示例](https://youshengithub.github.io/y_compiler/) · [下载预览版](https://github.com/youshengithub/y_compiler/releases)
+
 [易用性更新与可运行示例](docs/USABILITY.md)介绍 `let`、`guard`、可变参数、分块与滑窗、数值与系统库，以及 `yc doc`。
 
 Y 是一门面向原生应用开发的 C 风格实验语言。它希望让已有 C/C++ 库更容易接入，用类型推导和统一工具链减少应用代码、构建配置和项目设置，让开发者可以构建、测试并调试体积小的原生程序。
@@ -25,6 +27,8 @@ python -m pip install .
 yc --version
 yc examples/terminal.y
 ```
+
+Windows 如果提示找不到 `yc`，可以用同一个 Python 直接运行 `python -m ycompiler --version`。在其他命令中也可以把 `yc` 换成 `python -m ycompiler`，后面的参数照常写。
 
 也可在源码目录用 `python main.py` 替代 `yc`。仅运行 VM 或导出 IR 时只需要 Python。生成原生程序还需要 Zig，或适用于目标平台的 GCC/Clang 工具链。Windows x64 已安装 Visual Studio 或 Build Tools 的 C++ x64 工具时，可以用 `--cc cl` 链接采用 MSVC ABI 的库。编译器在普通终端也会查找已安装的 MSVC 工具和 Windows SDK。构建后，目标程序运行时无需 Python 或 Zig。
 

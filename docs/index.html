@@ -8,6 +8,7 @@
   <title>Y — 更轻松地构建原生程序</title>
   <link rel="icon" href="mark.svg" type="image/svg+xml">
   <link rel="stylesheet" href="style.css">
+  <script src="site.js" defer></script>
 </head>
 <body>
   <header class="topbar">
@@ -16,23 +17,23 @@
       <span>Y <small>LANGUAGE</small></span>
     </a>
     <nav aria-label="主导航">
-      <a href="#features">语言特点</a>
+      <a href="#examples">代码示例</a>
       <a href="#architecture">工作方式</a>
       <a href="#toolchain">开发工具</a>
       <a href="#start">快速开始</a>
     </nav>
-    <a class="nav-github" href="https://github.com/youshengithub/y_compiler/tree/add_struct" target="_blank" rel="noreferrer">GitHub <span aria-hidden="true">↗</span></a>
+    <a class="nav-github" href="https://github.com/youshengithub/y_compiler">GitHub <span aria-hidden="true">↗</span></a>
   </header>
 
   <main id="top">
     <section class="hero wrap">
       <div class="hero-copy">
-        <p class="eyebrow"><span class="pulse"></span> Y 编译器 <span class="eyebrow-divider">/</span> 0.1.309 preview</p>
+        <a class="eyebrow release-link" href="https://github.com/youshengithub/y_compiler/releases/tag/v0.1.309-preview"><span class="pulse"></span> v0.1.309 预览版 <span aria-hidden="true">↗</span></a>
         <h1>原生开发，<br><span>少一点负担。</span></h1>
         <p class="hero-lede">保留 C 风格的直接与可控，把类型推导、常用数据结构、C/C++ 接入和完整开发工具链放到一门更容易上手的语言里。</p>
         <div class="hero-actions">
-          <a class="button button-primary" href="#start">开始体验 <span aria-hidden="true">→</span></a>
-          <a class="button button-quiet" href="manual.pdf">阅读 238 页手册 <span aria-hidden="true">↗</span></a>
+          <a class="button button-primary" href="#examples">试读代码示例 <span aria-hidden="true">↓</span></a>
+          <a class="button button-quiet" href="#start">安装编译器 <span aria-hidden="true">→</span></a>
         </div>
         <div class="platform-row" aria-label="支持的目标平台">
           <span>Windows x64</span><i></i><span>Linux x64</span><i></i><span>Linux ARM64</span><i></i><span>Python VM</span>
@@ -42,47 +43,138 @@
       <div class="code-window" aria-label="Y 语言代码示例">
         <div class="window-bar"><span class="window-dots"><i></i><i></i><i></i></span><span>hello.y</span><span class="window-language">Y</span></div>
         <div class="code-body">
-          <div class="code-note"># 简洁的循环与输出</div>
           <pre><code><span class="kw">for</span> (<span class="type">auto</span> i <span class="kw">in</span> <span class="fn">range</span>(<span class="num">3</span>)) {
     <span class="fn">println</span>(i);
 }</code></pre>
-          <div class="code-output"><span class="output-label">OUTPUT</span><span>0　1　2</span><span class="run-check">✓ VM</span></div>
+          <div class="code-output"><span class="output-label">VM 输出</span><span>0<br>1<br>2</span></div>
         </div>
         <div class="window-foot"><span><b></b> 类型由上下文推导</span><span>同一 IR 可运行于 VM 或原生后端</span></div>
       </div>
     </section>
 
-    <section class="ticker wrap" aria-label="语言目标">
-      <span>FAMILIAR SYNTAX</span><b>+</b><span>LESS BOILERPLATE</span><b>+</b><span>NATIVE OUTPUT</span><b>+</b><span>ONE TOOLCHAIN</span>
+    <section class="example-section wrap" id="examples">
+      <div class="section-heading">
+        <h2>看看实际的 Y 代码</h2>
+        <p>选择一个主题，播放由 Y 虚拟机生成的输出。可以复制或下载源码，用 <code>yc</code> 在本机运行。</p>
+      </div>
+      <div class="example-lab">
+        <div class="example-controls" role="group" aria-label="选择代码示例" data-example-controls hidden>
+          <button type="button" data-example="collections" aria-pressed="true" aria-controls="example-collections">列表推导</button>
+          <button type="button" data-example="dictionary" aria-pressed="false" aria-controls="example-dictionary">字典遍历</button>
+          <button type="button" data-example="text" aria-pressed="false" aria-controls="example-text">字符串切片</button>
+          <button type="button" data-example="recover" aria-pressed="false" aria-controls="example-recover">错误处理</button>
+        </div>
+        <article class="example-panel" id="example-collections" data-file="collections.y">
+          <header><h3>筛选偶数并计算平方</h3><p>列表推导式在一行内完成筛选和转换。</p></header>
+          <div class="example-grid">
+            <div class="example-code"><h4>collections.y</h4>
+              <pre tabindex="0"><code data-source><span class="type">result::Status</span> <span class="fn">main</span>() {
+    <span class="type">auto</span> values = [1, 2, 3, 4, 5, 6];
+    <span class="type">auto</span> squares = [n * n <span class="kw">for</span> n <span class="kw">in</span> values <span class="kw">if</span> n % 2 == 0];
+
+    <span class="kw">for</span> (<span class="type">auto</span> n <span class="kw">in</span> squares) {
+        <span class="fn">println</span>(n);
+    }
+    <span class="kw">return</span> result::success();
+}</code></pre>
+            </div>
+            <div class="example-result"><h4>VM 输出</h4><pre data-output>4
+16
+36</pre></div>
+          </div>
+        </article>
+        <article class="example-panel" id="example-dictionary" data-file="dictionary.y">
+          <header><h3>逐条读取字典</h3><p>遍历时解构姓名和分数，输出林的分数和所有人的总分。</p></header>
+          <div class="example-grid">
+            <div class="example-code"><h4>dictionary.y</h4>
+              <pre tabindex="0"><code data-source><span class="type">result::Status</span> <span class="fn">main</span>() {
+    <span class="type">auto</span> scores = <span class="fn">dict</span>&lt;<span class="type">int</span>&gt;();
+    scores[<span class="str">"林"</span>] = 95;
+    scores[<span class="str">"陈"</span>] = 88;
+
+    <span class="type">auto</span> total = 0;
+    <span class="kw">for</span> (<span class="type">auto</span> name, score <span class="kw">in</span> scores) {
+        <span class="kw">if</span> (name == <span class="str">"林"</span>) {
+            <span class="fn">println</span>(score);
+        }
+        total += score;
+    }
+    <span class="fn">println</span>(total);
+    <span class="kw">return</span> result::success();
+}</code></pre>
+            </div>
+            <div class="example-result"><h4>VM 输出</h4><pre data-output>95
+183</pre></div>
+          </div>
+        </article>
+        <article class="example-panel" id="example-text" data-file="text.y">
+          <header><h3>拼接文字并按字符切片</h3><p>下标按 Unicode 码点计算，负数下标从末尾开始。</p></header>
+          <div class="example-grid">
+            <div class="example-code"><h4>text.y</h4>
+              <pre tabindex="0"><code data-source><span class="type">auto</span> title = <span class="str">"你好，"</span> + <span class="str">"小猫🐈"</span>;
+
+<span class="fn">println</span>(title);
+<span class="fn">println</span>(title[-1]);
+<span class="fn">println</span>(title[3:5]);</code></pre>
+            </div>
+            <div class="example-result"><h4>VM 输出</h4><pre data-output>你好，小猫🐈
+🐈
+小猫</pre></div>
+          </div>
+        </article>
+        <article class="example-panel" id="example-recover" data-file="recover.y">
+          <header><h3>捕获失败并继续运行</h3><p><code>?</code> 将失败移交给 <code>catch</code>，其中仍可读取原始错误信息。</p></header>
+          <div class="example-grid">
+            <div class="example-code"><h4>recover.y</h4>
+              <pre tabindex="0"><code data-source><span class="type">result::Result&lt;int&gt;</span> <span class="fn">read_port</span>() {
+    <span class="kw">return</span> result::err_with&lt;<span class="type">int</span>&gt;(9, <span class="str">"缺少端口配置"</span>);
+}
+
+<span class="type">int</span> <span class="fn">main</span>() {
+    <span class="kw">try</span> {
+        <span class="fn">println</span>(read_port()?);
+    } <span class="kw">catch</span> (result::Error error) {
+        <span class="fn">println</span>(error.message);
+    }
+    <span class="fn">println</span>(<span class="str">"使用默认端口 8080"</span>);
+    <span class="kw">return</span> 0;
+}</code></pre>
+            </div>
+            <div class="example-result"><h4>VM 输出</h4><pre data-output>缺少端口配置
+使用默认端口 8080</pre></div>
+          </div>
+        </article>
+        <div class="example-actions" data-example-actions hidden>
+          <button type="button" data-replay>▶ 播放输出</button>
+          <button type="button" data-copy>复制源码</button>
+          <button type="button" data-download>下载 .y</button>
+          <span class="example-status" data-example-status role="status"></span>
+        </div>
+      </div>
     </section>
 
     <section class="section wrap" id="features">
       <div class="section-heading">
-        <p class="section-kicker">THE LANGUAGE</p>
         <h2>把日常代码写得更顺手</h2>
         <p>Y 面向实际项目中的常见工作：组织数据、处理文本、调用现有库，再把程序交付成原生应用。</p>
       </div>
       <div class="feature-grid">
         <article class="feature-card feature-blue">
-          <span class="feature-index">01 / INFERENCE</span>
           <div class="feature-icon">a·</div>
           <h3>少写类型样板</h3>
           <p>用 <code>auto</code> 推导变量、参数和泛型类型，让代码保留类型检查，同时减少重复标注。</p>
         </article>
         <article class="feature-card feature-purple">
-          <span class="feature-index">02 / COLLECTIONS</span>
           <div class="feature-icon">[ ]</div>
           <h3>常用数据结构直接用</h3>
           <p>列表、字典、集合、元组、遍历、解构和列表推导式，让数据处理更紧凑。</p>
         </article>
         <article class="feature-card feature-cyan">
-          <span class="feature-index">03 / NATIVE</span>
           <div class="feature-icon">C↔Y</div>
           <h3>接入 C/C++ 生态</h3>
           <p>从头文件生成外部声明，为命名空间、重载和复杂接口构建绑定入口，调用已有库。</p>
         </article>
         <article class="feature-card feature-green">
-          <span class="feature-index">04 / ERROR HANDLING</span>
           <div class="feature-icon">try</div>
           <h3>错误路径也能表达清楚</h3>
           <p>用结果类型和异常处理表达失败情况，让错误处理贴近业务逻辑。</p>
@@ -93,33 +185,44 @@
     <section class="architecture-section" id="architecture">
       <div class="wrap">
         <div class="section-heading section-heading-light">
-          <p class="section-kicker">UNDER THE HOOD</p>
           <h2>一份中间表示，两种运行方式</h2>
           <p>源码先经过统一前端生成 Y IR。虚拟机用来快速运行和调试，原生后端把 IR 转成 C，并按需接入 C++ 绑定代码。</p>
         </div>
 
-        <div class="flow-board" role="img" aria-label="Y 项目从源码经 yc 前端生成统一 IR，再分流到 Python VM 或原生 C/C++ 编译工具链">
+        <div class="flow-board" role="group" aria-label="Y 编译流程">
+          <div class="flow-controls" data-flow-controls hidden>
+            <div class="flow-routes" role="group" aria-label="选择运行方式">
+              <button type="button" data-route="vm" aria-pressed="true">虚拟机</button>
+              <button type="button" data-route="native" aria-pressed="false">原生构建</button>
+            </div>
+            <button type="button" data-flow-play>▶ 播放流程</button>
+            <button type="button" data-flow-next>下一步</button>
+          </div>
           <div class="flow-line">
-            <div class="flow-node flow-input"><span class="node-tag">01 · INPUT</span><strong>项目与源码</strong><small>.y　yproject.toml　y.lock</small></div>
+            <div class="flow-node flow-input" data-step="source"><span class="node-tag">01</span><strong>项目与源码</strong><small>.y　yproject.toml　y.lock</small></div>
             <span class="flow-arrow" aria-hidden="true">→</span>
-            <div class="flow-node flow-cli"><span class="node-tag">02 · DRIVER</span><strong><code>yc</code> 命令行</strong><small>编译、运行、构建与检查</small></div>
+            <div class="flow-node flow-cli" data-step="driver"><span class="node-tag">02</span><strong><code>yc</code> 命令行</strong><small>编译、运行、构建与检查</small></div>
             <span class="flow-arrow" aria-hidden="true">→</span>
-            <div class="flow-node flow-front"><span class="node-tag">03 · FRONTEND</span><strong>源码前端</strong><small>解析 · 推导 · 泛型 · 重载</small></div>
+            <div class="flow-node flow-front" data-step="frontend"><span class="node-tag">03</span><strong>源码前端</strong><small>解析 · 推导 · 泛型 · 重载</small></div>
             <span class="flow-arrow" aria-hidden="true">→</span>
-            <div class="flow-node flow-ir"><span class="node-tag">04 · SHARED IR</span><strong>统一 IR</strong><small>VM 与原生后端共用</small></div>
+            <div class="flow-node flow-ir" data-step="ir"><span class="node-tag">04</span><strong>统一 IR</strong><small>VM 与原生后端共用</small></div>
           </div>
           <div class="flow-branch-label"><span></span> 从同一份 IR 选择运行方式 <span></span></div>
           <div class="target-grid">
-            <article class="target-card vm-card">
+            <article class="target-card vm-card" data-step="vm">
               <div class="target-symbol">Y<small>VM</small></div>
               <div><span class="node-tag">REFERENCE RUNTIME</span><h3>Python 虚拟机</h3><p>Python 3.11+ 运行 IR，可断点、单步和查看局部变量。</p></div>
               <span class="target-pill">快速验证</span>
             </article>
-            <article class="target-card native-card">
+            <article class="target-card native-card" data-step="native">
               <div class="target-symbol native-symbol">C<span>++</span></div>
               <div><span class="node-tag">NATIVE BACKEND</span><h3>C 代码 + C++ 绑定入口</h3><p>Zig、GCC、Clang 或 MSVC 编译链接，生成可独立运行的程序。</p></div>
               <span class="target-pill">原生交付</span>
             </article>
+          </div>
+          <div class="flow-readout" data-flow-readout hidden>
+            <p data-flow-status role="status"></p>
+            <code data-flow-command></code>
           </div>
           <div class="foreign-note"><span class="foreign-mark">↗</span><span><b>C/C++ 头文件与库</b><small><code>yc bind-header</code> 与原生链接阶段接入已有生态</small></span><span class="foreign-line"></span><span class="foreign-target">绑定 · 编译 · 链接</span></div>
         </div>
@@ -129,7 +232,6 @@
 
     <section class="section wrap" id="toolchain">
       <div class="section-heading">
-        <p class="section-kicker">BUILT FOR PROJECTS</p>
         <h2>不止一条编译命令</h2>
         <p>项目、依赖、测试、编辑器和调试器使用同一套 Y 工具链，减少手工拼接步骤。</p>
       </div>
@@ -146,21 +248,22 @@
     <section class="quickstart-section" id="start">
       <div class="wrap quickstart-grid">
         <div>
-          <p class="section-kicker">GET STARTED</p>
           <h2>几条命令，开始写 Y</h2>
-          <p>需要 Python 3.11+。VM 运行只需要 Python；原生构建还需要 Zig 或目标平台的 C/C++ 工具链。</p>
-          <div class="quick-links"><a href="manual.pdf">下载开发者手册 <span>↗</span></a><a href="https://github.com/youshengithub/y_compiler/blob/add_struct/docs/TOOLCHAIN.md" target="_blank" rel="noreferrer">查看完整工具链说明 <span>↗</span></a></div>
+          <p>需要 Python 3.11+。下载安装包和上面的 <a href="#examples"><code>collections.y</code> 示例</a>，然后在下载目录执行这些命令。原生构建还需要 Zig 或目标平台的 C/C++ 工具链。</p>
+          <p><code>python -m ycompiler</code> 可以直接运行。系统能找到 <code>yc</code> 时，也可以把它用作简写。</p>
+          <div class="quick-links"><a href="https://github.com/youshengithub/y_compiler/releases/tag/v0.1.309-preview">下载安装包 <span>↗</span></a><a href="https://github.com/youshengithub/y_compiler/releases/download/v0.1.309-preview/Y-Developer-Manual.pdf">下载开发者手册 <span>↗</span></a><a href="https://github.com/youshengithub/y_compiler/blob/add_struct/docs/TOOLCHAIN.md">查看工具链说明 <span>↗</span></a></div>
         </div>
         <div class="terminal-card">
           <div class="terminal-title"><span></span><span>快速开始 · PowerShell / Terminal</span><span class="terminal-caret">_</span></div>
-          <pre><code><i># 安装编译器</i>
-python -m pip install .
+          <pre><code><i># 下载预览版 wheel 后执行</i>
+python -m pip install y_compiler-0.1.309-py3-none-any.whl
+python -m ycompiler --version
 
 <i># 运行一个 Y 程序</i>
-yc examples/usability.y --target vm
+python -m ycompiler collections.y --target vm
 
 <i># 构建原生程序</i>
-yc examples/usability.y --target native --cc zig</code></pre>
+python -m ycompiler collections.y --target native --cc zig</code></pre>
           <div class="terminal-foot"><span>Python 3.11+</span><span>可选：Zig / GCC / Clang / MSVC</span></div>
         </div>
       </div>
