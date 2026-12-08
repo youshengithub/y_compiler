@@ -51,6 +51,7 @@ class ParseTreeCommandTests(unittest.TestCase):
             self.assertEqual(html.count("</script>"), 2)
             self.assertIn('<canvas id="edges"', html)
             self.assertIn('<aside id="inspector"', html)
+            self.assertIn('<button id="expand-all" type="button">Expand all</button>', html)
             self.assertNotIn("<script src=", html)
             nodes = report["nodes"]
             matches = report["matches"]

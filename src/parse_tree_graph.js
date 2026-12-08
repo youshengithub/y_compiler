@@ -21,6 +21,8 @@ const cardHeight = 58;
 const columnGap = 60;
 const rowGap = 18;
 const minZoom = 0.03;
+const cardLimit = 600;
+const overviewZoom = 0.28;
 const children = report.nodes.map(node => node.groups.flat());
 const opened = report.units.map(() => new Set([sourceRoot]));
 const initialized = new Set();
@@ -31,6 +33,7 @@ let selected = sourceRoot;
 let positions = new Map();
 let cards = new Map();
 let paintRequest;
+let focusTarget;
 let drag;
 
 function element(tag, text, className) {
@@ -106,20 +109,29 @@ function paint() {
         paintRequest = undefined;
         const {x, y, zoom} = camera;
         scene.style.transform = `translate(${x}px, ${y}px) scale(${zoom})`;
-        zoomLevel.value = Math.round(100 * zoom) + "%";
-        if (!context) return;
-        const ratio = window.devicePixelRatio || 1;
+        const percent = zoom * 100;
+        zoomLevel.value = (percent < 1 ? Number(percent.toPrecision(2)) : Math.round(percent)) + "%";
         const width = viewport.clientWidth;
         const height = viewport.clientHeight;
+        const left = -x / zoom;
+        const top = -y / zoom;
+        const right = left + width / zoom;
+        const bottom = top + height / zoom;
+        const overview = positions.size > cardLimit && zoom < overviewZoom;
+        const inView = item => item.x + cardWidth >= left && item.x <= right
+            && item.y + cardHeight >= top && item.y <= bottom;
+        if (positions.size > cardLimit) syncCards(item => !overview && inView(item));
+        if (focusTarget !== undefined) {
+            cards.get(focusTarget)?.focus({preventScroll: true});
+            focusTarget = undefined;
+        }
+        if (!context) return;
+        const ratio = window.devicePixelRatio || 1;
         if (canvas.width !== Math.round(width * ratio)) canvas.width = Math.round(width * ratio);
         if (canvas.height !== Math.round(height * ratio)) canvas.height = Math.round(height * ratio);
         context.resetTransform();
         context.clearRect(0, 0, canvas.width, canvas.height);
         context.setTransform(zoom * ratio, 0, 0, zoom * ratio, x * ratio, y * ratio);
-        const left = -x / zoom;
-        const top = -y / zoom;
-        const right = left + width / zoom;
-        const bottom = top + height / zoom;
         const ordinary = new Path2D();
         const active = new Path2D();
         for (const child of positions.values()) {
@@ -140,6 +152,14 @@ function paint() {
         context.lineWidth = 2.5 / zoom;
         context.strokeStyle = getComputedStyle(viewport).color;
         context.stroke(active);
+        if (overview) {
+            context.fillStyle = context.strokeStyle;
+            context.globalAlpha = 0.55;
+            for (const item of positions.values()) {
+                if (inView(item)) context.fillRect(item.x, item.y, Math.max(cardWidth, 1 / zoom), Math.max(cardHeight, 1 / zoom));
+            }
+            context.globalAlpha = 1;
+        }
     });
 }
 
@@ -150,7 +170,8 @@ function fitDiagram() {
         width = Math.max(width, item.x + cardWidth);
         height = Math.max(height, item.y + cardHeight);
     }
-    camera.zoom = Math.max(minZoom, Math.min(1.15, (viewport.clientWidth - 48) / width, (viewport.clientHeight - 48) / height));
+    camera.zoom = Math.min(1.15, Math.max(1, viewport.clientWidth - 48) / width,
+        Math.max(1, viewport.clientHeight - 48) / height);
     camera.x = Math.max(24, (viewport.clientWidth - width * camera.zoom) / 2);
     camera.y = Math.max(24, (viewport.clientHeight - height * camera.zoom) / 2);
     paint();
@@ -165,7 +186,7 @@ function centerOn(id, minimumZoom = 0.8) {
 }
 
 function zoomBy(factor, x = viewport.clientWidth / 2, y = viewport.clientHeight / 2) {
-    const zoom = Math.max(minZoom, Math.min(2.8, camera.zoom * factor));
+    const zoom = Math.max(Math.min(minZoom, camera.zoom), Math.min(2.8, camera.zoom * factor));
     const ratio = zoom / camera.zoom;
     camera.x = x - (x - camera.x) * ratio;
     camera.y = y - (y - camera.y) * ratio;
@@ -193,7 +214,8 @@ function showInspector() {
             openNodes().add(id);
             renderDiagram();
             fitDiagram();
-            cards.get(id).focus({preventScroll: true});
+            if (positions.size > cardLimit && camera.zoom < overviewZoom) centerOn(id);
+            focusCard(id);
         }));
     }
     if (count) nav.append(button(openNodes().has(id) ? "Collapse children" : "Expand children", () => toggleChildren(id)));
@@ -241,11 +263,17 @@ function select(id) {
     paint();
 }
 
-function renderDiagram() {
-    positions = diagramPositions();
-    cards = new Map();
+function syncCards(include) {
+    for (const [id, card] of cards) {
+        const item = card.parentElement;
+        if (include(positions.get(id)) || item.contains(document.activeElement)) continue;
+        item.remove();
+        cards.delete(id);
+    }
     const fragment = document.createDocumentFragment();
-    for (const {id, x, y} of positions.values()) {
+    for (const position of positions.values()) {
+        if (cards.has(position.id) || !include(position)) continue;
+        const {id, x, y} = position;
         const node = report.nodes[id];
         const kind = report.matches[node?.match]?.kind;
         const item = element("div", undefined, "graph-node" + (kind ? " " + kind : ""));
@@ -271,12 +299,26 @@ function renderDiagram() {
         }
         fragment.append(item);
     }
-    scene.replaceChildren(fragment);
+    scene.append(fragment);
+}
+
+function renderDiagram() {
+    positions = diagramPositions();
+    cards.clear();
+    scene.replaceChildren();
+    focusTarget = undefined;
+    if (positions.size <= cardLimit) syncCards(() => true);
     fullTree.hidden = branch === undefined;
     const count = positions.size - Number(positions.has(sourceRoot));
     visibleCount.textContent = count + " visible " + (count === 1 ? "node" : "nodes");
     showInspector();
     paint();
+}
+
+function focusCard(id) {
+    const card = cards.get(id);
+    if (card) card.focus({preventScroll: true});
+    else focusTarget = id;
 }
 
 function toggleChildren(id) {
@@ -287,7 +329,7 @@ function toggleChildren(id) {
     renderDiagram();
     const next = positions.get(id);
     camera.y += (previous.y - next.y) * camera.zoom;
-    cards.get(id).focus({preventScroll: true});
+    focusCard(id);
     paint();
 }
 
@@ -304,7 +346,7 @@ function reveal(id) {
     renderDiagram();
     inspector.scrollTop = 0;
     centerOn(id);
-    cards.get(id).focus({preventScroll: true});
+    focusCard(id);
 }
 
 function chooseUnit(index) {
@@ -365,6 +407,19 @@ query.closest(".search").addEventListener("keydown", event => {
     }
 });
 
+document.getElementById("expand-all").addEventListener("click", () => {
+    for (const [index, nodes] of opened.entries()) {
+        nodes.add(sourceRoot);
+        initialized.add(index);
+    }
+    for (const [id, node] of report.nodes.entries()) {
+        if (children[id].length) opened[node.unit].add(id);
+    }
+    branch = undefined;
+    renderDiagram();
+    fitDiagram();
+    if (positions.size > cardLimit && camera.zoom < overviewZoom) centerOn(selected);
+});
 document.getElementById("collapse").addEventListener("click", () => {
     openNodes().clear();
     openNodes().add(sourceRoot);

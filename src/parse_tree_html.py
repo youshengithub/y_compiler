@@ -51,6 +51,7 @@ def render(source_name, report):
       <output id="zoom-level" aria-label="Zoom level"></output>
       <button id="zoom-in" type="button" aria-label="Zoom in">+</button>
       <button id="fit" type="button">Fit diagram</button>
+      <button id="expand-all" type="button">Expand all</button>
       <button id="collapse" type="button">Collapse branches</button>
       <button id="full-tree" type="button" hidden>Return to full tree</button>
     </div>
