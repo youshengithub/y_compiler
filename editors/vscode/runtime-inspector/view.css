@@ -46,9 +46,11 @@ button:hover { background: var(--vscode-button-secondaryHoverBackground); }
 .wait-chain-steps button { min-height: 26px; }
 .wait-cycle { color: var(--vscode-editorWarning-foreground); }
 #frame-segments, #stack-addresses { display: flex; gap: 2px; min-height: 36px; margin-bottom: 8px; }
+#frame-segments { overflow-x: auto; }
 #stack-addresses[hidden] { display: none; }
 #frame-segments > *, #stack-addresses > * { min-width: 0; flex-basis: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #frame-segments button, #stack-addresses button { padding-inline: 2px; border-radius: 3px; }
+#frame-segments button { min-width: 24px; }
 #stack-addresses button { min-width: 13px; }
 #stack-addresses button[aria-pressed="true"] { border-color: var(--vscode-focusBorder); background: var(--vscode-list-activeSelectionBackground); color: var(--vscode-list-activeSelectionForeground); }
 .slot-gap { background: var(--vscode-editorWidget-background); border: 1px dashed var(--vscode-panel-border); border-radius: 3px; }
@@ -91,7 +93,7 @@ button.storage { text-align: left; font-size: 12px; }
 .trace-lane-name { overflow-wrap: anywhere; font-size: 12px; }
 .trace-track {
     position: relative;
-    height: 30px;
+    height: 37px;
     border-bottom: 1px solid var(--vscode-panel-border);
     background-image: linear-gradient(to right, var(--vscode-panel-border) 1px, transparent 1px);
     background-size: 25% 100%;
@@ -102,7 +104,7 @@ button.storage { text-align: left; font-size: 12px; }
     left: var(--left);
     top: 4px;
     transform: translateX(-50%);
-    width: min(24px, 4.167%);
+    width: min(24px, 6.25%);
     min-height: 21px;
     padding: 0;
     overflow: hidden;
@@ -119,6 +121,7 @@ button.storage { text-align: left; font-size: 12px; }
 .trace-span.partial { border-bottom-style: dashed; }
 .trace-span.wait, .trace-key .wait { color: var(--wait-color); }
 .trace-span.external, .trace-key .external { color: var(--external-color); }
+.trace-span.external { bottom: 7px; }
 .trace-key { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-top: 5px; }
 .trace-key .wait, .trace-key .external { text-decoration: underline; text-decoration-thickness: 2px; }
 #trace-selection { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-top: 8px; }
@@ -137,5 +140,5 @@ button.storage { text-align: left; font-size: 12px; }
     .value { grid-column: 2; grid-row: 1; }
     .type { grid-column: 1; grid-row: 2; }
     .storage { grid-column: 2; grid-row: 2; }
-    .variable-row > button { grid-column: 3; grid-row: 1; }
+    .variable-row > button:not(.storage) { grid-column: 3; grid-row: 1; }
 }

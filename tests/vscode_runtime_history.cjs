@@ -34,7 +34,7 @@ test("aligns event lanes, groups nearby events and pairs waits within each threa
     const chart = traceLanes(events, events, 0);
     const [main, worker] = chart.rows;
     assert.deepEqual([chart.start, chart.end], [0, 2400]);
-    assert.deepEqual(main.points.get(1).map(event => event.id), [1, 3]);
+    assert.deepEqual(main.points.get(0).map(event => event.id), [1, 3]);
     assert.deepEqual(worker.points.get(bucketCount - 1).map(event => event.id), [6]);
     assert.deepEqual(main.spans, [{ from: 100 / 2400, to: 1800 / 2400, kind: "wait", clipped: false, open: false }]);
     assert.deepEqual(worker.spans.map(span => [span.kind, span.from, span.to]),

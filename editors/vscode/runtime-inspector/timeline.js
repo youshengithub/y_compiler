@@ -1,6 +1,6 @@
 "use strict";
 
-const bucketCount = 24;
+const bucketCount = 16;
 
 function waitChain(threads, selected) {
     const steps = [];
