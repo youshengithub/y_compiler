@@ -115,6 +115,10 @@ class VSCodeNativeTests(unittest.TestCase):
         (workspace / "yproject.toml").write_text(
             '[project]\nsource="main.y"\nentry="main"\n[native]\ncompiler="cl"\n', encoding="utf-8",
         )
+        (workspace / "large_scope.y").write_text(
+            "int count() {\n" + "".join(f"    int variable{i:03} = {i};\n" for i in range(70))
+            + "    return variable069;\n}\nprintln(count());\n", encoding="utf-8",
+        )
         (settings / "settings.json").write_text(dumps({
             "y.compiler.command": sys.executable, "y.compiler.arguments": ["-X", "utf8", str(ROOT / "main.py")],
             "debug.internalConsoleOptions": "neverOpen",

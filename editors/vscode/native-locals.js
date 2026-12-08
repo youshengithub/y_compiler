@@ -422,7 +422,11 @@ class NativeLocals {
         } catch {
             // Slot numbers and decoded variables can still be available.
         }
-        snapshot.rows = await this.readVariables(ticket, this.visibleVariables(ticket, position).slice(0, 64));
+        const visible = this.visibleVariables(ticket, position);
+        const requested = selection.frameId === state.frame.id ? selection.scopeOffset ?? 0 : 0;
+        snapshot.variableCount = visible.length;
+        snapshot.offset = requested < visible.length ? requested : 0;
+        snapshot.rows = await this.readVariables(ticket, visible.slice(snapshot.offset, snapshot.offset + 64));
         return snapshot;
     }
 

@@ -40,7 +40,8 @@ class RuntimeTrace:
             if not self.enabled or (generation is not None and generation != self._generation):
                 return
             self._total += 1
-            event = {"id": self._total, "ms": (monotonic_ns() - self._start) // 1_000_000, "kind": kind,
+            elapsed_us = (monotonic_ns() - self._start) // 1000
+            event = {"id": self._total, "ms": elapsed_us // 1000, "us": elapsed_us, "kind": kind,
                      "threadId": thread_id, "threadName": thread_name}
             if function:
                 event["function"] = function

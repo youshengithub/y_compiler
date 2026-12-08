@@ -510,11 +510,14 @@ class DebugAdapter:
     def runtime_state(self, arguments):
         service = self.runner._threads if self.runner is not None else None
         waits = service.debug_waits() if service is not None else {}
-        host_ids = {runner.host_thread: thread_id for thread_id, runner in self.runners.items()
+        with self.condition:
+            runners = self.runners.copy()
+            paused = tuple(self.paused)
+        host_ids = {runner.host_thread: thread_id for thread_id, runner in runners.items()
                     if runner.host_thread is not None}
         threads = []
-        for thread_id, runner in self.runners.items():
-            stopped = thread_id in self.paused
+        for thread_id, runner in runners.items():
+            stopped = thread_id in paused
             item = {"id": thread_id, "name": runner.thread_name, "paused": stopped}
             if not stopped and runner.host_thread in waits:
                 kind, handle, target = waits[runner.host_thread]
@@ -523,11 +526,11 @@ class DebugAdapter:
         if arguments.get("threadsOnly"):
             return {"threads": threads}
         selected = arguments.get("threadId")
-        if selected not in self.runners:
-            selected = next(reversed(self.paused), None)
+        if selected not in runners:
+            selected = next(reversed(paused), None)
         result = {"threads": threads, "threadId": selected, "stackFrames": [], "totalFrames": 0}
-        if selected in self.paused:
-            runner = self.runners[selected]
+        if selected in paused:
+            runner = runners[selected]
             result["stopId"] = runner.stop_id
             result.update(self.stack_trace({"threadId": selected, "levels": 64}))
             end = runner.memory[REGISTERS["ESP"]]
@@ -649,12 +652,12 @@ class DebugAdapter:
                 bindings.update(dict.fromkeys(block.variables, index))
         result = [{"name": "Locals", "variablesReference": self.scope_reference(runner, visible, frame, lifetime=frame,
                                                                                  bindings=bindings),
-                   "expensive": False}]
+                   "namedVariables": len(visible), "expensive": False}]
         if runner._function_name_at(pc):
             globals_ = runner.debug_variables.get("", {})
             result.append({"name": "Globals",
                            "variablesReference": self.scope_reference(runner, globals_, 0, shadowed=visible),
-                           "expensive": False})
+                           "namedVariables": len(globals_), "expensive": False})
         return {"scopes": result}
 
     def variables(self, arguments):

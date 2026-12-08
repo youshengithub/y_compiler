@@ -195,9 +195,11 @@ function registerRuntimeInspector(context, nativeLocals) {
                 const native = await nativeLocals.runtimeInspection(session, selection);
                 if (!native || request !== serial || !native.isCurrent()) return;
                 const {state} = native;
-                selection = {threadId: state.threadId, frameId: state.frame?.id};
+                selection = {threadId: state.threadId, frameId: state.frame?.id, scopeOffset: native.offset};
                 const view = { session, frame: state.frame, native, rows: new Map(), rowId: 0, memoryRequest: 0 };
-                const scopes = state.frame && !state.frameNotice ? [{name: "Y variables", rows: nativeRows(view, native.rows)}] : [];
+                const scopes = state.frame && !state.frameNotice ? [{name: "Y variables", rows: nativeRows(view, native.rows),
+                    offset: native.offset, total: native.variableCount}] : [];
+                view.scopes = scopes;
                 current = view;
                 send({ type: "state", revision: request, ...state, scopes, change });
                 return;
@@ -207,27 +209,39 @@ function registerRuntimeInspector(context, nativeLocals) {
             const frame = state.stackFrames.find(item => item.id === selection.frameId
                 || (selection.activation !== undefined && item.activation === selection.activation)) ?? state.stackFrames[0];
             const activation = frame?.activation ?? (state.threadId === selection.threadId ? selection.activation : undefined);
-            selection = { threadId: state.threadId, frameId: frame?.id, activation };
-            const view = { session, frame, threads: state.threads, rows: new Map(), rowId: 0, memoryRequest: 0 };
+            const sameFrame = frame && state.threadId === selection.threadId && frame.id === selection.frameId;
             const scopes = [];
+            const prior = history.record(state.threadId, frame?.activation);
+            const scopeOffsets = prior?.scopeOffsets ?? (sameFrame ? selection.scopeOffsets : undefined) ?? new Map();
+            selection = { threadId: state.threadId, frameId: frame?.id, activation, scopeOffsets };
+            const view = { session, frame, threads: state.threads, rows: new Map(), rowId: 0, memoryRequest: 0 };
+            view.scopes = scopes;
             if (frame) {
-                view.expanded = history.record(state.threadId, frame.activation)?.expanded;
+                view.expanded = prior?.expanded;
                 const response = await session.customRequest("scopes", { frameId: frame.id });
                 for (const scope of response.scopes) {
-                    const variables = await rows(view, scope.variablesReference, scope.name === "Locals", [scope.name]);
+                    const total = scope.namedVariables;
+                    const saved = scopeOffsets.get(scope.name) ?? 0;
+                    const offset = total !== undefined && saved >= total ? 0 : saved;
+                    const variables = await rows(view, scope.variablesReference, scope.name === "Locals", [scope.name], offset);
                     if (request !== serial) return;
-                    scopes.push({ name: scope.name, rows: variables });
+                    scopes.push({ name: scope.name, rows: variables, offset, total });
                 }
             }
             if (request !== serial) return;
             if (frame) {
                 view.record = history.capture(state.threadId, frame.activation, state.stopId,
                     frame.source.name + ":" + frame.line);
+                if (view.record) {
+                    view.record.scopeOffsets = scopeOffsets;
+                    view.expanded = view.record.expanded;
+                }
                 for (const scope of scopes) observe(view, scope.rows);
             }
             current = view;
             send({ type: "state", revision: request, mode: "vm", ...state, frame, scopes, change,
-                baseline: view.record?.previous?.location });
+                baseline: history.baseline(view.record)?.location,
+                canPinBaseline: !!view.record, baselinePinned: !!view.record?.pinned });
             if (memorySelection && view.record === memorySelection.record) {
                 const target = [...view.rows].find(([, entry]) => entry.key === memorySelection.key
                     && entry.variable.yMemory?.length > memorySelection.offset);
@@ -302,6 +316,16 @@ function registerRuntimeInspector(context, nativeLocals) {
                 memorySelection = undefined;
                 invalidate();
                 schedule();
+            } else if (message.type === "pinBaseline" && view.record && typeof message.pinned === "boolean") {
+                history.pin(view.record, message.pinned);
+                await refresh();
+            } else if (message.type === "scopePage" && Number.isInteger(message.id) && validOffset) {
+                const scope = view.scopes[message.id];
+                if (!scope || Math.abs(offset - scope.offset) !== pageSize
+                        || (offset > scope.offset && offset >= (scope.total ?? scope.offset + scope.rows.length + 1))) return;
+                if (view.native) selection.scopeOffset = offset;
+                else selection.scopeOffsets.set(scope.name, offset);
+                await refresh();
             } else if (message.type === "source" && view.frame?.source?.path) {
                 const line = Math.max(0, view.frame.line - 1);
                 await vscode.window.showTextDocument(vscode.Uri.file(view.frame.source.path), {
@@ -398,6 +422,7 @@ function registerRuntimeInspector(context, nativeLocals) {
             panel.onDidChangeViewState(schedule);
             webview.onDidReceiveMessage(message => void handle(message));
             const script = webview.asWebviewUri(vscode.Uri.joinPath(root, "view.js"));
+            const timeline = webview.asWebviewUri(vscode.Uri.joinPath(root, "timeline.js"));
             const style = webview.asWebviewUri(vscode.Uri.joinPath(root, "view.css"));
             const nonce = randomBytes(16).toString("hex");
             webview.html = `<!doctype html>
@@ -410,10 +435,18 @@ function registerRuntimeInspector(context, nativeLocals) {
   <title>Y Runtime Inspector</title>
 </head>
 <body>
-  <header><h1>Y Runtime Inspector</h1><p id="mode">Paused program state</p></header>
-  <section id="thread-section" hidden aria-labelledby="threads-title">
+  <header>
+    <h1>Y Runtime Inspector</h1><p id="mode">Runtime state</p>
+    <nav id="inspector-nav" aria-label="Go to inspector section">
+      <button type="button" data-section="thread-section" disabled>Threads</button>
+      <button type="button" data-section="variable-tools" disabled>Variables</button>
+      <button type="button" data-section="trace" disabled>Timeline</button>
+    </nav>
+  </header>
+  <section id="thread-section" hidden tabindex="-1" aria-labelledby="threads-title">
     <h2 id="threads-title">Threads</h2>
     <ul id="threads"></ul>
+    <div id="wait-chain" hidden></div>
   </section>
   <div class="navigation">
     <div id="thread-actions" role="group" aria-label="Control selected VM thread" hidden>
@@ -427,6 +460,7 @@ function registerRuntimeInspector(context, nativeLocals) {
   </div>
   <section id="stack-section" hidden aria-labelledby="stack-title">
     <h2 id="stack-title">Call stack</h2>
+    <div id="stack-addresses" role="group" aria-label="Call frames in VM address order" hidden></div>
     <ol id="stack"></ol>
   </section>
   <p id="status" role="status">Connecting to the debugger…</p>
@@ -436,6 +470,12 @@ function registerRuntimeInspector(context, nativeLocals) {
     <p>Click a named block for its raw words. Gaps include slots with no visible variable.</p>
   </section>
   <section id="words" hidden aria-labelledby="words-title"></section>
+  <div id="variable-tools" hidden tabindex="-1">
+    <label>Find variables<input id="variable-query" type="search" placeholder="Name, value or type"></label>
+    <label id="variable-change-option"><input id="variable-changed" type="checkbox"> <span id="variable-change-label">Changed since last pause</span></label>
+    <button id="pin-baseline" type="button" aria-pressed="false" hidden>Pin this pause</button>
+    <p id="variable-count" role="status"></p>
+  </div>
   <main id="memory" aria-label="Variables and VM storage"></main>
   <details id="trace" hidden>
     <summary>VM execution timeline</summary>
@@ -451,11 +491,21 @@ function registerRuntimeInspector(context, nativeLocals) {
         <option value="debugger">Pauses and resumes</option>
       </select></label>
       <label>Thread<select id="trace-thread"><option value="">All</option></select></label>
+      <label>List order<select id="trace-order">
+        <option value="recent">Newest first</option>
+        <option value="duration">Longest first</option>
+      </select></label>
       <button id="trace-export" type="button" disabled>Export JSON…</button>
     </div>
     <p id="trace-status" role="status"></p>
+    <div id="trace-lanes" hidden aria-label="Events by thread and time"></div>
+    <div id="trace-selection" hidden>
+      <p id="trace-selection-label" role="status"></p>
+      <button id="trace-clear-selection" type="button">Clear time selection</button>
+    </div>
     <ol id="trace-events" aria-label="Recorded VM events"></ol>
   </details>
+  <script nonce="${nonce}" src="${timeline}"></script>
   <script nonce="${nonce}" src="${script}"></script>
 </body>
 </html>`;

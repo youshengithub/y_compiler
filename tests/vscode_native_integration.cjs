@@ -170,6 +170,33 @@ async function run() {
         const totals = await Promise.all([left, right].map(row => nativeLocals.runtimeChildren(row, 0, 1)));
         assert.deepEqual(totals.map(([row]) => row.value), edited === "50" ? ["50", "77"] : ["49", "78"]);
         log("native worker edit changed only the selected thread's result: " + totals.map(([row]) => row.value).join(", "));
+
+        vscode.debug.removeBreakpoints(breakpoints);
+        await vscode.debug.stopDebugging(session);
+        await until(() => !vscode.debug.activeDebugSession, "worker session to end", 30000);
+        const large = vscode.Uri.joinPath(folder.uri, "large_scope.y");
+        const document = await vscode.workspace.openTextDocument(large);
+        const line = document.getText().split(/\r?\n/).findIndex(text => text.includes("return variable069"));
+        assert.ok(line >= 0);
+        await vscode.window.showTextDocument(document);
+        breakpoints = [new vscode.SourceBreakpoint(new vscode.Location(large, new vscode.Position(line, 0)))];
+        vscode.debug.addBreakpoints(breakpoints);
+        const nextStop = tracked.length;
+        assert.ok(await vscode.debug.startDebugging(folder, {
+            name: "Y native large scope", type: "y-native", request: "launch",
+            program: large.fsPath, backend: "visualStudio", console: "internalConsole",
+        }));
+        const largeStop = await until(() => tracked[nextStop], "the large scope breakpoint", 30000);
+        session = largeStop.session;
+        await checkFrame(largeStop, large, line + 1);
+        const firstPage = await nativeLocals.runtimeInspection(session, {threadId: largeStop.event.threadId});
+        assert.equal(firstPage.variableCount, 70);
+        assert.equal(firstPage.rows.length, 64);
+        const lastPage = await nativeLocals.runtimeInspection(session, {threadId: largeStop.event.threadId,
+            frameId: firstPage.state.frame.id, scopeOffset: 64});
+        assert.equal(lastPage.offset, 64);
+        assert.equal(lastPage.rows.find(row => row.name === "variable069").value, "69");
+        log("runtime inspector: native scope pages show 64 and 6 variables");
     } catch (error) {
         log(sessionEvents.join("\n"));
         log("FAIL: " + (error.stack ?? String(error)));

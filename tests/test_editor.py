@@ -1120,9 +1120,11 @@ class EditorTests(unittest.TestCase):
                 self.assertEqual(inspection["stackFrames"][1]["endSlot"], inspection["stackFrames"][0]["slot"] - 7)
                 self.assertGreater(inspection["stackFrames"][0]["endSlot"], inspection["stackFrames"][0]["slot"])
                 send(6, "scopes", frameId=frames[0]["id"])
-                locals_ = reply(6)["scopes"][0]["variablesReference"]
+                locals_scope = reply(6)["scopes"][0]
+                locals_ = locals_scope["variablesReference"]
                 send(7, "variables", variablesReference=locals_)
                 variables = {item["name"]: item for item in reply(7)["variables"]}
+                self.assertEqual(locals_scope["namedVariables"], len(variables))
                 self.assertEqual((variables["value"]["value"], variables["result"]["value"]), ("3", "6"))
                 self.assertEqual(variables["result"]["yMemory"]["length"], 1)
                 self.assertGreaterEqual(variables["result"]["yMemory"]["slot"], inspection["stackFrames"][0]["slot"])
@@ -1374,6 +1376,9 @@ class EditorTests(unittest.TestCase):
         self.assertEqual(trace.snapshot(), archived)
         self.assertEqual(archived["discarded"], 2)
         self.assertEqual([item["id"] for item in archived["events"]], [3, 4, 5])
+        microseconds = [item["us"] for item in archived["events"]]
+        self.assertEqual(microseconds, sorted(microseconds))
+        self.assertEqual([item["ms"] for item in archived["events"]], [value // 1000 for value in microseconds])
         restarted = trace.snapshot(enabled=True)
         self.assertEqual(restarted["generation"], started["generation"] + 1)
         self.assertEqual(restarted["events"], [])

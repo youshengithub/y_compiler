@@ -4,31 +4,50 @@ const vscode = acquireVsCodeApi();
 const threadSection = document.getElementById("thread-section");
 const threadList = document.getElementById("threads");
 const threadActions = document.getElementById("thread-actions");
+const threadWaitChain = document.getElementById("wait-chain");
 const stack = document.getElementById("stack");
+const stackAddresses = document.getElementById("stack-addresses");
 const stackSection = document.getElementById("stack-section");
 const source = document.getElementById("source");
 const status = document.getElementById("status");
 const memory = document.getElementById("memory");
+const variableTools = document.getElementById("variable-tools");
+const variableQuery = document.getElementById("variable-query");
+const variableChangeOption = document.getElementById("variable-change-option");
+const variableChanged = document.getElementById("variable-changed");
+const variableChangeLabel = document.getElementById("variable-change-label");
+const pinBaseline = document.getElementById("pin-baseline");
+const variableCount = document.getElementById("variable-count");
 const frameLayout = document.getElementById("frame-layout");
 const frameSegments = document.getElementById("frame-segments");
 const words = document.getElementById("words");
 const mode = document.getElementById("mode");
+const inspectorNav = document.getElementById("inspector-nav");
 const trace = document.getElementById("trace");
 const traceControl = document.getElementById("trace-control");
 const traceExternal = document.getElementById("trace-external");
 const traceFilter = document.getElementById("trace-filter");
 const traceThread = document.getElementById("trace-thread");
+const traceOrder = document.getElementById("trace-order");
 const traceExport = document.getElementById("trace-export");
 const traceStatus = document.getElementById("trace-status");
 const traceEvents = document.getElementById("trace-events");
+const traceOverview = document.getElementById("trace-lanes");
+const traceSelection = document.getElementById("trace-selection");
+const traceSelectionLabel = document.getElementById("trace-selection-label");
+const traceClearSelection = document.getElementById("trace-clear-selection");
 const pending = new Map();
 let revision;
 let change;
 let focusFrame;
+let focusScope;
 let threadKey;
+let traceThreadKey;
 let focusThread;
 let journal = { events: [] };
+let traceWindow;
 let vmControls = false;
+let baselinePinned = false;
 
 const waitTypes = {
     join: "thread join",
@@ -71,6 +90,35 @@ function button(text, action, hint) {
     return item;
 }
 
+function waitLabel(wait) {
+    return (waitTypes[wait.kind] ?? wait.kind) + " #" + wait.handle;
+}
+
+function showWaitChain(threads, selected, select) {
+    threadWaitChain.hidden = !threads.get(selected)?.wait;
+    threadWaitChain.replaceChildren();
+    if (threadWaitChain.hidden) return;
+    const { steps, cycle } = waitChain(threads, selected);
+    const list = element("ol", undefined, "wait-chain-steps");
+    for (const [index, step] of steps.entries()) {
+        const row = element("li");
+        if (index === 0) row.append(element("strong", step.name));
+        else row.append(button(step.name, () => select(step.id), "Inspect " + step.name));
+        const next = steps[index + 1] ?? cycle;
+        if (step.wait) row.append(element("span", "waits for " + waitLabel(step.wait)
+            + (next ? " →" : ""), "thread-state"));
+        else row.append(element("span", step.paused ? "Paused in debugger" : "Not paused", "thread-state"));
+        list.append(row);
+    }
+    if (cycle) {
+        const row = element("li", undefined, "wait-cycle");
+        row.append(button(cycle.name, () => select(cycle.id), "Inspect " + cycle.name),
+            element("strong", "Circular wait"));
+        list.append(row);
+    }
+    threadWaitChain.append(element("h3", "Wait chain"), list);
+}
+
 function showThreads(threads, selected) {
     const key = JSON.stringify([threads, selected, vmControls]);
     if (key === threadKey) return;
@@ -78,6 +126,7 @@ function showThreads(threads, selected) {
     const focused = focusThread ?? (threadList.contains(document.activeElement)
         ? Number(document.activeElement.dataset.threadId) : undefined);
     threadSection.hidden = !threads.length;
+    inspectorNav.querySelector('[data-section="thread-section"]').disabled = threadSection.hidden;
     threadList.replaceChildren();
     const byId = new Map(threads.map(item => [item.id, item]));
     const active = byId.get(selected);
@@ -89,6 +138,7 @@ function showThreads(threads, selected) {
         focusThread = id;
         message("selectThread", id);
     };
+    showWaitChain(byId, selected, select);
     for (const item of threads) {
         const row = element("li");
         const control = button(item.name, () => select(item.id));
@@ -98,7 +148,7 @@ function showThreads(threads, selected) {
         const label = item.paused ? "Paused" : waiting ? "Waiting" : "Not paused";
         row.append(control, element("span", label, "thread-state"));
         if (waiting) {
-            const detail = element("div", "Waiting for " + (waitTypes[waiting.kind] ?? waiting.kind) + " #" + waiting.handle, "wait-edge");
+            const detail = element("div", "Waiting for " + waitLabel(waiting), "wait-edge");
             const target = byId.get(waiting.targetThreadId);
             if (target) detail.append(button("→ " + target.name, () => select(target.id), "Follow wait to " + target.name));
             row.append(detail);
@@ -118,6 +168,38 @@ function memoryLabel(range) {
     const end = range.slot + range.length - 1;
     const cells = range.length === 1 ? "Slot " + range.slot : "Slots " + range.slot + "–" + end;
     return range.referenceSlot === undefined ? cells : range.referenceSlot + " → " + cells;
+}
+
+function selectFrame(id) {
+    focusFrame = id;
+    message("selectFrame", id);
+}
+
+function showStackAddresses(frames, selected) {
+    stackAddresses.replaceChildren();
+    const ordered = frames.filter(frame => Number.isInteger(frame.slot) && Number.isInteger(frame.endSlot)
+        && frame.endSlot > frame.slot).sort((a, b) => a.slot - b.slot);
+    stackAddresses.hidden = ordered.length < 2;
+    if (stackAddresses.hidden) return;
+    let cursor = ordered[0].slot;
+    for (const frame of ordered) {
+        if (frame.slot < cursor) continue;
+        if (cursor < frame.slot) {
+            const separator = element("span", undefined, "slot-gap");
+            separator.style.flexGrow = frame.slot - cursor;
+            separator.title = memoryLabel({ slot: cursor, length: frame.slot - cursor }) + " · Between visible frames";
+            stackAddresses.append(separator);
+        }
+        const length = frame.endSlot - frame.slot;
+        const hint = frame.name + " · " + memoryLabel({ slot: frame.slot, length });
+        const block = button(frame.name, () => selectFrame(frame.id), hint);
+        block.style.flexGrow = length;
+        block.title = hint;
+        block.dataset.frameId = frame.id;
+        block.setAttribute("aria-pressed", String(frame.id === selected));
+        stackAddresses.append(block);
+        cursor = frame.endSlot;
+    }
 }
 
 function showWords(data) {
@@ -224,6 +306,74 @@ function fillChildren(list, rows, item, offset = 0) {
     }
 }
 
+function formatTime(us) {
+    return us < 1000 ? us + " μs" : (us / 1000).toLocaleString(undefined, { maximumFractionDigits: 2 }) + " ms";
+}
+
+function traceEventLabel(event, waits) {
+    const name = eventKinds[event.kind]?.[1] ?? event.kind;
+    const resource = event.resource && waitLabel(event.resource);
+    const duration = eventDuration(event, waits);
+    return [name, event.function, resource, event.detail === event.function ? "" : event.detail,
+        duration === undefined ? "" : formatTime(duration),
+        event.failed && "Failed"].filter(Boolean).join(" · ");
+}
+
+function inTraceWindow(event) {
+    return traceWindow && event.threadId === traceWindow.threadId
+        && event.id >= traceWindow.first && event.id <= traceWindow.last;
+}
+
+function showTraceLanes(events, waits) {
+    const focused = traceOverview.contains(document.activeElement) ? Number(document.activeElement.dataset.eventId) : undefined;
+    const chart = traceLanes(journal.events, events, journal.discarded, waits);
+    traceOverview.hidden = !chart;
+    traceOverview.replaceChildren();
+    if (!chart) return;
+    const axis = element("div", undefined, "trace-axis");
+    axis.append(element("span", formatTime(chart.start)), element("span", formatTime(chart.end)));
+    traceOverview.append(axis);
+    let focus;
+    for (const row of chart.rows) {
+        const lane = element("div", undefined, "trace-lane");
+        const track = element("div", undefined, "trace-track");
+        lane.append(element("span", row.name, "trace-lane-name"), track);
+        for (const span of row.spans) {
+            const bar = element("span", undefined, "trace-span " + span.kind);
+            bar.classList.toggle("partial", span.open || span.clipped);
+            bar.style.setProperty("--left", (span.from * 100) + "%");
+            bar.style.setProperty("--width", ((span.to - span.from) * 100) + "%");
+            bar.setAttribute("aria-hidden", "true");
+            track.append(bar);
+        }
+        for (const [bucket, group] of row.points) {
+            const first = group[0];
+            const last = group.at(-1);
+            const time = formatTime(eventTime(first)) + (first === last ? "" : "–" + formatTime(eventTime(last)));
+            const title = row.name + " · " + time + " · "
+                + (first === last ? traceEventLabel(first, waits) : group.length + " events");
+            const marker = button(group.length > 1 ? String(group.length) : "", () => {
+                traceWindow = { threadId: row.id, name: row.name, time, first: first.id, last: last.id };
+                renderTrace();
+            }, title);
+            marker.className = "trace-marker";
+            marker.dataset.eventId = first.id;
+            marker.dataset.group = group.every(event => event.kind === first.kind) ? eventKinds[first.kind]?.[0] ?? "" : "";
+            marker.style.setProperty("--left", ((bucket + 0.5) / bucketCount * 100) + "%");
+            marker.title = title;
+            marker.setAttribute("aria-pressed", String(group.some(inTraceWindow)));
+            if (group.some(event => event.id === focused)) focus = marker;
+            track.append(marker);
+        }
+        traceOverview.append(lane);
+    }
+    const key = element("p", undefined, "trace-key");
+    key.append(element("span", "Wait", "wait"), element("span", "Host or DLL call", "external"),
+        element("span", "Dashed · Only part of the interval is recorded"));
+    traceOverview.append(key);
+    focus?.focus({ preventScroll: true });
+}
+
 function renderTrace() {
     traceControl.disabled = Boolean(journal.final);
     traceExternal.disabled = Boolean(journal.enabled || journal.final);
@@ -236,41 +386,80 @@ function renderTrace() {
     const filter = traceFilter.value;
     const selectedThread = traceThread.value;
     const threadNames = new Map(journal.events.map(event => [String(event.threadId), event.threadName]));
-    traceThread.replaceChildren(new Option("All", ""));
-    for (const [id, name] of threadNames) traceThread.add(new Option(name, id));
-    traceThread.value = threadNames.has(selectedThread) ? selectedThread : "";
+    const key = JSON.stringify([...threadNames]);
+    if (key !== traceThreadKey) {
+        traceThreadKey = key;
+        traceThread.replaceChildren(new Option("All", ""));
+        for (const [id, name] of threadNames) traceThread.add(new Option(name, id));
+        traceThread.value = threadNames.has(selectedThread) ? selectedThread : "";
+    }
     traceExport.disabled = !journal.events.length;
+    const visible = journal.events.filter(event => (!filter || eventKinds[event.kind]?.[0] === filter)
+        && (!traceThread.value || traceThread.value === String(event.threadId)));
+    if (traceWindow && !visible.some(inTraceWindow)) traceWindow = undefined;
+    const waits = waitIntervals(journal.events);
+    showTraceLanes(visible, waits);
+    traceSelection.hidden = !traceWindow;
+    traceSelectionLabel.textContent = traceWindow ? traceWindow.name + " · " + traceWindow.time : "";
+    const listed = (traceWindow ? visible.filter(inTraceWindow) : [...visible]).reverse();
+    if (traceOrder.value === "duration") {
+        listed.sort((a, b) => (eventDuration(b, waits) ?? -1) - (eventDuration(a, waits) ?? -1));
+    }
     const entries = [];
-    for (const event of journal.events) {
-        const [group, name] = eventKinds[event.kind] ?? ["", event.kind];
-        if (filter && group !== filter) continue;
-        if (traceThread.value && traceThread.value !== String(event.threadId)) continue;
+    for (const event of listed) {
         const entry = element("li");
-        const resource = event.resource && (waitTypes[event.resource.kind] ?? event.resource.kind) + " #" + event.resource.handle;
-        const duration = event.durationUs === undefined ? "" : event.durationUs + " μs";
-        const label = [name, event.function, resource, event.detail, duration, event.failed && "Failed"].filter(Boolean).join(" · ");
+        const label = traceEventLabel(event, waits);
         const location = event.source?.split(/[/\\]/).at(-1);
         const heading = event.source ? button(label, () => vscode.postMessage({
             type: "traceSource", id: event.id, token: journal.token,
         }), "Show source for " + label) : element("strong", label);
-        entry.append(element("time", String(event.ms) + " ms"), heading,
+        entry.append(element("time", formatTime(eventTime(event))), heading,
             element("span", [event.threadName, location && location + ":" + event.line].filter(Boolean).join(" · ")));
         entries.push(entry);
     }
-    traceEvents.replaceChildren(...entries.reverse());
+    traceEvents.replaceChildren(...entries);
 }
 
 function updateTrace(data) {
+    if (journal.generation !== data.generation) traceWindow = undefined;
     const prior = !data.final && journal.generation === data.generation ? journal.events : [];
     journal = { ...data, events: [...prior, ...data.events].filter(event => event.id > data.discarded) };
     renderTrace();
 }
 
+function filterVariables() {
+    if (variableTools.hidden) return;
+    const query = variableQuery.value.trim().toLocaleLowerCase();
+    const changedOnly = !variableChangeOption.hidden && variableChanged.checked;
+    let checked = 0;
+    let matched = 0;
+    function filterLevel(list) {
+        let visible = false;
+        for (const item of list.children) {
+            if (!item.classList.contains("variable")) continue;
+            checked++;
+            const matches = (!changedOnly || item.dataset.changed === "true") && item.variableSearch.includes(query);
+            if (matches) matched++;
+            const children = item.querySelector(":scope > .children:not([hidden])");
+            const descendant = children ? filterLevel(children) : false;
+            item.hidden = !matches && !descendant;
+            visible ||= !item.hidden;
+        }
+        return visible;
+    }
+    for (const list of memory.querySelectorAll(":scope > section > ul")) filterLevel(list);
+    const filtering = Boolean(query || changedOnly);
+    variableCount.textContent = filtering ? (matched + " of " + checked + " loaded variables match") : "";
+}
+
 function variableRow(item) {
     const container = element("li", undefined, "variable");
     const row = element("div", undefined, "variable-row");
-    const previous = change && item.name === change.name && item.memory?.slot === change.slot
+    const previous = !baselinePinned && change && item.name === change.name && item.memory?.slot === change.slot
         ? change.previous : item.previous;
+    container.variableSearch = [item.name, item.type, item.value, previous].filter(value => value !== undefined)
+        .join("\n").toLocaleLowerCase();
+    container.dataset.changed = String(previous !== undefined);
     if (previous !== undefined) row.classList.add("changed");
     const name = element("span", item.name, "name");
     const value = element("code", item.value, "value");
@@ -298,6 +487,7 @@ function variableRow(item) {
             } else {
                 requestChildren(item, children, 0);
             }
+            filterVariables();
         }, "Expand " + item.name);
         expand.setAttribute("aria-expanded", String(!children.hidden));
         expand.setAttribute("aria-controls", children.id);
@@ -315,10 +505,18 @@ function variableRow(item) {
 function show(state) {
     revision = state.revision;
     vmControls = state.mode === "vm";
-    mode.textContent = state.mode === "native" ? "Windows native · Paused program state"
-        : state.mode === "vm" || state.frame ? "Y VM · Paused program state" : "Paused program state";
+    mode.textContent = state.mode === "native" ? "Windows native · Runtime state"
+        : state.mode === "vm" || state.frame ? "Y VM · Runtime state" : "Runtime state";
     change = state.change;
     pending.clear();
+    variableTools.hidden = !state.scopes?.some(scope => scope.rows.length);
+    inspectorNav.querySelector('[data-section="variable-tools"]').disabled = variableTools.hidden;
+    variableChangeOption.hidden = !vmControls;
+    baselinePinned = state.baselinePinned === true;
+    variableChangeLabel.textContent = baselinePinned ? "Changed since pinned pause" : "Changed since last pause";
+    pinBaseline.hidden = !state.canPinBaseline;
+    pinBaseline.textContent = baselinePinned ? "Use previous pause" : "Pin this pause";
+    pinBaseline.setAttribute("aria-pressed", String(baselinePinned));
     memory.replaceChildren();
     words.hidden = true;
     words.replaceChildren();
@@ -326,13 +524,11 @@ function show(state) {
     showThreads(state.threads ?? [], state.threadId);
     stack.replaceChildren();
     stackSection.hidden = !state.stackFrames?.length;
+    showStackAddresses(state.stackFrames ?? [], state.frame?.id);
     for (const item of state.stackFrames ?? []) {
         const entry = element("li");
         const place = item.source?.name ? " · " + item.source.name + ":" + item.line : "";
-        const select = button(item.name + place, () => {
-            focusFrame = item.id;
-            message("selectFrame", item.id);
-        });
+        const select = button(item.name + place, () => selectFrame(item.id));
         select.setAttribute("aria-pressed", String(item.id === state.frame?.id));
         const range = item.slot === undefined ? "" : item.endSlot === undefined ? "Base slot " + item.slot :
             memoryLabel({ slot: item.slot, length: item.endSlot - item.slot });
@@ -351,7 +547,9 @@ function show(state) {
         return;
     }
     if (!state.frame) {
-        status.textContent = "Pause the selected thread to inspect its stack and variables.";
+        const waiting = state.threads?.find(thread => thread.id === state.threadId)?.wait;
+        status.textContent = waiting ? "The selected thread is waiting for " + waitLabel(waiting) + "."
+            : "Pause the selected thread to inspect its stack and variables.";
         return;
     }
     const notes = [];
@@ -359,11 +557,12 @@ function show(state) {
     if (state.mode === "native") notes.push("Y slots are shown when the debugger can resolve them.");
     else notes.push("Storage is shown in Y VM slots.");
     if (state.frameNotice) notes.push(state.frameNotice);
-    if (state.baseline) notes.push("Changes compared with the previous observed pause at " + state.baseline + ".");
+    if (state.baseline) notes.push("Comparing with the " + (baselinePinned ? "pinned" : "previous observed")
+        + " pause at " + state.baseline + ".");
     if (state.totalFrames > state.stackFrames.length) notes.push("Showing the first " + state.stackFrames.length + " frames.");
     if (change) notes.push(change.name + ": " + change.previous + " → " + change.value);
     status.textContent = notes.join(" ");
-    for (const scope of state.scopes) {
+    for (const [id, scope] of state.scopes.entries()) {
         const section = element("section");
         section.append(element("h2", scope.name));
         const list = element("ul");
@@ -371,12 +570,43 @@ function show(state) {
         list.append(...ordered.map(variableRow));
         section.append(list);
         if (!scope.rows.length) section.append(element("p", "No variables in this scope."));
-        if (scope.rows.length === 64) section.append(element("p", "Showing up to 64 variables."));
+        const end = scope.offset + scope.rows.length;
+        const hasMore = scope.total === undefined ? scope.rows.length === 64 : end < scope.total;
+        if (scope.offset > 0 || hasMore) {
+            const page = element("div", undefined, "child-page scope-pagination");
+            const turn = direction => {
+                focusScope = { id, direction };
+                message("scopePage", id, scope.offset + direction * 64);
+            };
+            const previous = button("Previous variables", () => turn(-1));
+            const next = button("Next variables", () => turn(1));
+            previous.disabled = scope.offset === 0;
+            next.disabled = !hasMore;
+            const range = scope.rows.length ? (scope.offset + 1) + "–" + end : "Empty page";
+            page.append(previous, element("span", range + (scope.total === undefined ? "" : " of " + scope.total)), next);
+            section.append(page);
+            if (focusScope?.id === id) {
+                const requested = focusScope.direction > 0 ? next : previous;
+                const alternate = requested === next ? previous : next;
+                queueMicrotask(() => (requested.disabled ? alternate : requested).focus({ preventScroll: true }));
+                focusScope = undefined;
+            }
+        }
         memory.append(section);
     }
+    focusScope = undefined;
+    filterVariables();
 }
 
 source.addEventListener("click", () => message("source"));
+inspectorNav.addEventListener("click", event => {
+    const target = document.getElementById(event.target.dataset.section);
+    if (!target || target.hidden) return;
+    if (target === trace) trace.open = true;
+    const focus = target === trace ? trace.querySelector("summary") : target;
+    target.scrollIntoView({ block: "start" });
+    focus.focus({ preventScroll: true });
+});
 threadActions.addEventListener("click", event => {
     const action = event.target.dataset.action;
     if (action) vscode.postMessage({ type: "threadAction", action, revision });
@@ -384,6 +614,7 @@ threadActions.addEventListener("click", event => {
 window.addEventListener("message", ({ data }) => {
     if (data.type === "state") {
         trace.hidden = data.mode !== "vm";
+        inspectorNav.querySelector('[data-section="trace"]').disabled = trace.hidden;
         show(data);
     }
     if (data.type === "waiting") show({ message: "Waiting for the debugger…" });
@@ -397,6 +628,7 @@ window.addEventListener("message", ({ data }) => {
         trace.open = false;
         traceExternal.checked = false;
         journal = { events: [] };
+        traceWindow = undefined;
         renderTrace();
     }
     if (data.type === "traceError") {
@@ -412,15 +644,28 @@ window.addEventListener("message", ({ data }) => {
         if (!item) return;
         pending.delete(data.id);
         fillChildren(item.list, data.children, item.item, data.offset);
+        filterVariables();
     }
 });
+variableQuery.addEventListener("input", filterVariables);
+variableChanged.addEventListener("change", filterVariables);
+pinBaseline.addEventListener("click", () => vscode.postMessage({ type: "pinBaseline", revision, pinned: !baselinePinned }));
 trace.addEventListener("toggle", () => vscode.postMessage({ type: "traceOpen", open: trace.open }));
 traceControl.addEventListener("click", () => {
     traceControl.disabled = true;
     vscode.postMessage({ type: "traceControl", enabled: !journal.enabled, external: traceExternal.checked });
 });
-traceFilter.addEventListener("change", renderTrace);
-traceThread.addEventListener("change", renderTrace);
+function clearTraceWindow() {
+    traceWindow = undefined;
+    renderTrace();
+}
+traceFilter.addEventListener("change", clearTraceWindow);
+traceThread.addEventListener("change", clearTraceWindow);
+traceOrder.addEventListener("change", renderTrace);
+traceClearSelection.addEventListener("click", () => {
+    clearTraceWindow();
+    traceFilter.focus();
+});
 traceExport.addEventListener("click", () => vscode.postMessage({ type: "traceExport", token: journal.token }));
 renderTrace();
 vscode.postMessage({ type: "ready" });
