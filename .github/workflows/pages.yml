@@ -6,7 +6,9 @@ on:
       - add_struct
     paths:
       - ".github/workflows/pages.yml"
-      - "site/**"
+      - "docs/index.html"
+      - "docs/style.css"
+      - "docs/mark.svg"
       - "manual book/Y-Developer-Manual.pdf"
   workflow_dispatch:
 
@@ -34,7 +36,7 @@ jobs:
       - name: Assemble the static site
         run: |
           mkdir -p _site
-          cp -R site/. _site/
+          cp docs/index.html docs/style.css docs/mark.svg _site/
           cp "manual book/Y-Developer-Manual.pdf" _site/manual.pdf
 
       - name: Upload the site artifact
