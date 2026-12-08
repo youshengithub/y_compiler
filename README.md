@@ -1342,6 +1342,8 @@ Windows 终端可用 `yc debug-native --backend cdb --project . --breakpoint src
 
 可用命令面板的 **Y: Select Project Environment** 切换项目环境。扩展会用选中的环境做补全、编译诊断、调试和运行项目命令，环境切换时会重启语言服务。可用 `y.compiler.useProjectEnvironment` 关闭自动选择。设置 `y.compiler.buildProfile` 可让诊断、调试和项目测试使用同一个构建配置。
 
+使用支持运行观察的编译器和扩展时，在 VM 调试会话中运行命令面板的 **Y: Open Runtime Inspector**。暂停后可按线程和调用帧查看局部变量、全局变量与 VM 槽位，展开数组和对象，或编辑当前栈帧里可写的整数、布尔值和实数。选中栈帧后可打开对应的源码位置。
+
 源码注释在处理预处理指令前移除。注释中的指令不执行，字符串中的 `//` 和 `/* ... */` 保留为文本。删除注释也会保留行列位置。
 活动条件分支里的 `#error 消息` 会停止编译，并指出所在文件、行与列。
 

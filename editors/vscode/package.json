@@ -67,6 +67,7 @@
       { "key": "shift+f11", "command": "y.stepOutOfSource", "when": "y.nativeDebugActive && debugState == stopped" }
     ],
     "commands": [
+      { "command": "y.runtimeInspector", "title": "Y: Open Runtime Inspector" },
       { "command": "y.stepOverSource", "title": "Y: Step Over Source" },
       { "command": "y.stepIntoSource", "title": "Y: Step Into Source" },
       { "command": "y.stepOutOfSource", "title": "Y: Step Out of Source" },

@@ -1,0 +1,47 @@
+:root { color-scheme: light dark; }
+* { box-sizing: border-box; }
+body {
+    margin: 0 auto;
+    padding: 24px;
+    max-width: 1100px;
+    font: 14px/1.5 var(--vscode-font-family);
+    color: var(--vscode-editor-foreground);
+    background: var(--vscode-editor-background);
+}
+header { padding-bottom: 12px; border-bottom: 1px solid var(--vscode-panel-border); }
+h1 { margin: 0; font-size: 24px; }
+h2 { margin: 0 0 8px; font-size: 15px; }
+p { margin: 0; color: var(--vscode-descriptionForeground); }
+.navigation { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 10px; margin: 18px 0 10px; }
+label { display: grid; gap: 4px; min-width: 0; }
+button, select { min-width: 0; min-height: 32px; padding: 4px 8px; border: 1px solid var(--vscode-panel-border); font: inherit; }
+select { color: var(--vscode-dropdown-foreground); background: var(--vscode-dropdown-background); }
+button { cursor: pointer; color: var(--vscode-button-secondaryForeground); background: var(--vscode-button-secondaryBackground); }
+button:hover { background: var(--vscode-button-secondaryHoverBackground); }
+:disabled { opacity: .56; cursor: default; }
+:focus-visible { outline: 2px solid var(--vscode-focusBorder); outline-offset: 2px; }
+#status { margin-bottom: 16px; }
+section { padding: 14px; margin-bottom: 12px; border: 1px solid var(--vscode-panel-border); border-radius: 6px; }
+ul { list-style: none; padding: 0; margin: 0; }
+#stack { display: grid; gap: 5px; margin: 0; padding: 0; list-style: none; }
+#stack button { display: flex; flex-wrap: wrap; justify-content: space-between; width: 100%; gap: 4px 12px; text-align: left; }
+#stack button[aria-pressed="true"] { border-color: var(--vscode-focusBorder); background: var(--vscode-list-activeSelectionBackground); color: var(--vscode-list-activeSelectionForeground); }
+#stack button span { font-family: var(--vscode-editor-font-family); font-size: 12px; }
+.variable-row { display: grid; grid-template-columns: minmax(90px, 1fr) minmax(100px, 1fr) minmax(45px, .5fr) minmax(94px, .65fr) 44px; align-items: center; gap: 8px; min-height: 36px; padding: 4px; border-top: 1px solid var(--vscode-panel-border); }
+.variable-row.changed { background: var(--vscode-diffEditor-insertedTextBackground); }
+.label { display: flex; align-items: center; gap: 6px; }
+.label button { flex: 0 0 26px; min-height: 26px; padding: 0; }
+.name, .type, .storage { overflow-wrap: anywhere; }
+.value { white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--vscode-editor-font-family); }
+.type, .storage { color: var(--vscode-descriptionForeground); }
+.children { margin-left: 12px; border-left: 1px solid var(--vscode-panel-border); padding-left: 6px; }
+@media (max-width: 590px) {
+    body { padding: 14px; }
+    .navigation { grid-template-columns: minmax(0, 1fr); }
+    .variable-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 44px; }
+    .label { grid-column: 1; grid-row: 1; }
+    .value { grid-column: 2; grid-row: 1; }
+    .type { grid-column: 1; grid-row: 2; }
+    .storage { grid-column: 2; grid-row: 2; }
+    .variable-row > button { grid-column: 3; grid-row: 1; }
+}

@@ -4,6 +4,8 @@ Open a `.y` file to use completion, signature help, source navigation, the Outli
 
 While the Y VM is paused, hover to inspect a variable or edit a scalar value in **Variables** or **Watch**. **Loaded Scripts** lists the Y files represented in the running program, including the included source files with executable statements.
 
+Run **Y: Open Runtime Inspector** from the Command Palette during a Y VM debug session. Select a thread and a paused stack frame to see its base slot, source location, variables, and VM storage ranges. Expand arrays and objects to inspect individual elements and fields. **Edit** changes a writable integer, boolean, or real local, and the inspector shows the previous and new values. A running thread must pause before its variables can be read. Slot numbers belong to the selected VM thread and are not native process addresses. This view requires a compiler checkout with runtime inspection support.
+
 Complete paths inside `#include` and use **Go to Definition** to open a resolved include file.
 
 For an unresolved function or type, open **Quick Fix** to add an include the compiler can verify.

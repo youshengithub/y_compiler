@@ -7,6 +7,7 @@ const path = require("node:path");
 const { promisify } = require("node:util");
 const vscode = require("vscode");
 const { NativeLocals } = require("./native-locals");
+const { registerRuntimeInspector } = require("./runtime-inspector");
 const { createTestExplorer } = require("./test-explorer");
 
 const selector = [{ scheme: "file", language: "y" }];
@@ -277,6 +278,7 @@ class Connection {
 }
 
 function activate(context) {
+    registerRuntimeInspector(context);
     const output = vscode.window.createOutputChannel("Y");
     const diagnostics = vscode.languages.createDiagnosticCollection("y");
     const hintsChanged = new vscode.EventEmitter();

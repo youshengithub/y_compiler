@@ -1093,11 +1093,20 @@ class EditorTests(unittest.TestCase):
                 frames = reply(5)["stackFrames"]
                 self.assertEqual((frames[0]["name"], frames[0]["line"]), ("twice", 3))
                 self.assertEqual([frame["name"] for frame in frames], ["twice", "dispatch", "main"])
+                send(70, "y/runtimeState", threadId=1)
+                inspection = reply(70)
+                self.assertEqual(inspection["threadId"], 1)
+                self.assertEqual(inspection["totalFrames"], 3)
+                self.assertTrue(inspection["threads"][0]["paused"])
+                self.assertEqual([item["id"] for item in inspection["stackFrames"]], [item["id"] for item in frames])
+                self.assertGreater(inspection["stackFrames"][0]["slot"], inspection["stackFrames"][1]["slot"])
                 send(6, "scopes", frameId=frames[0]["id"])
                 locals_ = reply(6)["scopes"][0]["variablesReference"]
                 send(7, "variables", variablesReference=locals_)
-                variables = {item["name"]: item["value"] for item in reply(7)["variables"]}
-                self.assertEqual((variables["value"], variables["result"]), ("3", "6"))
+                variables = {item["name"]: item for item in reply(7)["variables"]}
+                self.assertEqual((variables["value"]["value"], variables["result"]["value"]), ("3", "6"))
+                self.assertEqual(variables["result"]["yMemory"]["length"], 1)
+                self.assertGreaterEqual(variables["result"]["yMemory"]["slot"], inspection["stackFrames"][0]["slot"])
                 send(8, "evaluate", expression="result", frameId=frames[0]["id"])
                 self.assertEqual(reply(8)["result"], "6")
                 send(17, "evaluate", expression="data[1]", frameId=frames[1]["id"])
@@ -1106,12 +1115,14 @@ class EditorTests(unittest.TestCase):
                 send(18, "variables", variablesReference=selected["variablesReference"], filter="named")
                 readings, = reply(18)["variables"]
                 self.assertEqual((readings["value"], readings["evaluateName"]), ("[2][2]", "data[1].readings"))
+                self.assertEqual(readings["yMemory"]["length"], 4)
                 send(19, "evaluate", expression="data[1].readings[0]")
                 row = reply(19)
                 self.assertEqual((row["result"], row["indexedVariables"]), ("[2]", 2))
                 send(20, "variables", variablesReference=row["variablesReference"], filter="indexed", start=1, count=1)
                 entry, = reply(20)["variables"]
                 self.assertEqual((entry["value"], entry["evaluateName"]), ("2.5", "data[1].readings[0][1]"))
+                self.assertEqual(entry["yMemory"], {"slot": readings["yMemory"]["slot"] + 1, "length": 1})
                 send(21, "evaluate", expression="data[1].readings[4]")
                 self.assertIn("outside 0..1", wait_for("request_seq", 21)["message"])
                 send(23, "evaluate", expression="result + data[1].readings[0][value - 2]")
@@ -1178,6 +1189,10 @@ class EditorTests(unittest.TestCase):
                 self.assertEqual({wait_for("event", "thread")["body"]["threadId"] for _ in range(2)}, set(stopped))
                 send(28, "threads")
                 self.assertEqual({item["id"] for item in reply(28)["threads"]}, {1, *stopped})
+                send(71, "y/runtimeState", threadId=1)
+                inspection = reply(71)
+                self.assertEqual(inspection["stackFrames"], [])
+                self.assertEqual({item["id"] for item in inspection["threads"] if item["paused"]}, set(stopped))
                 workers = {}
                 for index, thread_id in enumerate(stopped):
                     seq = 29 + index * 3
@@ -1192,6 +1207,10 @@ class EditorTests(unittest.TestCase):
                 self.assertEqual(set(workers), {"40", "60"})
                 first, first_reference = workers["40"]
                 second, second_reference = workers["60"]
+                send(72, "y/runtimeState", threadId=second)
+                inspection = reply(72)
+                self.assertEqual(inspection["threadId"], second)
+                self.assertEqual([item["name"] for item in inspection["stackFrames"]], ["task"])
                 send(41, "dataBreakpointInfo", variablesReference=first_reference, name="local")
                 selection = reply(41)
                 self.assertEqual(selection["accessTypes"], ["write"])

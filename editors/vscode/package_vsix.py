@@ -10,12 +10,16 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 
 HERE = Path(__file__).resolve().parent
-FILES = ("package.json", "extension.js", "native-locals.js", "test-explorer.js", "README.md", "language-configuration.json",
-         "syntaxes/y.tmLanguage.json")
+FILES = (
+    "package.json", "extension.js", "native-locals.js", "test-explorer.js",
+    "runtime-inspector.js", "runtime-inspector/view.js", "runtime-inspector/view.css",
+    "README.md", "language-configuration.json", "syntaxes/y.tmLanguage.json",
+)
 CONTENT_TYPES = """<?xml version="1.0" encoding="utf-8"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
   <Default Extension="json" ContentType="application/json"/>
   <Default Extension="js" ContentType="application/javascript"/>
+  <Default Extension="css" ContentType="text/css"/>
   <Default Extension="md" ContentType="text/markdown"/>
   <Default Extension="vsixmanifest" ContentType="text/xml"/>
 </Types>

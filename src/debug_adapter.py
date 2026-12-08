@@ -436,6 +436,19 @@ class DebugAdapter:
                            "column": 1 if self.columns_start_at_one else 0})
         return {"stackFrames": result, "totalFrames": len(frames)}
 
+    def runtime_state(self, arguments):
+        threads = [{"id": thread_id, "name": runner.thread_name, "paused": thread_id in self.paused}
+                   for thread_id, runner in self.runners.items()]
+        selected = arguments.get("threadId")
+        if selected not in self.runners:
+            selected = next(reversed(self.paused), None)
+        result = {"threads": threads, "threadId": selected, "stackFrames": [], "totalFrames": 0}
+        if selected in self.paused:
+            result.update(self.stack_trace({"threadId": selected, "levels": 64}))
+            for frame in result["stackFrames"]:
+                frame["slot"] = self.frame(frame["id"])[2]
+        return result
+
     def reference(self, runner, kind, expand, select):
         identity = next(self.reference_ids)
         self.references[identity] = runner.thread_id, kind, expand, select
@@ -454,6 +467,18 @@ class DebugAdapter:
                 size = shape[len(coordinates)]
                 item["value"] = "".join(f"[{dimension}]" for dimension in shape[len(coordinates):])
                 item["indexedVariables"] = size
+                width = getattr(variable, "width", 1)
+                length = width
+                for dimension in shape[len(coordinates):]:
+                    length *= dimension
+                if length:
+                    indices = coordinates + (0,) * (len(shape) - len(coordinates))
+                    try:
+                        address = runner._debug_element(variable, base, indices, name)
+                        if address + length <= runner.max_memory:
+                            item["yMemory"] = {"slot": address, "length": length}
+                    except ValueError:
+                        pass  # Keep the existing expandable variable when its storage is unavailable.
 
                 def select(name):
                     subscript = re.fullmatch(r"\[([0-9]{1,9})\]", name)
@@ -471,6 +496,7 @@ class DebugAdapter:
                 address = runner._debug_element(variable, base, coordinates, name)
                 if isinstance(variable, DebugObject):
                     item.update(type=variable.kind, value=runner.debug_object_text(variable, address))
+                    item["yMemory"] = {"slot": address, "length": variable.width}
                     item["namedVariables"] = len(variable.fields)
                     item["variablesReference"] = self.scope_reference(runner, variable.fields, address,
                                                                       prefix=evaluate_name, lifetime=lifetime,
@@ -478,6 +504,7 @@ class DebugAdapter:
                 else:
                     kind = getattr(variable, "kind", "int")
                     item.update(type=kind, value=runner.debug_value_text(kind, runner.memory[address]))
+                    item["yMemory"] = {"slot": address, "length": 1}
                     readonly |= kind == "text"
         except ValueError as error:
             if strict:
@@ -683,7 +710,7 @@ class DebugAdapter:
     def run(self):
         handlers = {"setBreakpoints": self.set_breakpoints, "setFunctionBreakpoints": self.set_function_breakpoints,
                     "breakpointLocations": self.breakpoint_locations, "loadedSources": self.loaded_sources,
-                    "stackTrace": self.stack_trace, "scopes": self.scopes,
+                    "stackTrace": self.stack_trace, "scopes": self.scopes, "y/runtimeState": self.runtime_state,
                     "variables": self.variables, "setVariable": self.set_variable,
                     "evaluate": self.evaluate, "setExpression": self.set_expression, "exceptionInfo": self.exception_info,
                     "dataBreakpointInfo": self.data_breakpoint_info, "setDataBreakpoints": self.set_data_breakpoints}
