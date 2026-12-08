@@ -1,0 +1,28 @@
+{
+  "name": "Y",
+  "scopeName": "source.y",
+  "patterns": [
+    { "name": "comment.line.double-slash.y", "match": "//.*$" },
+    { "name": "comment.block.y", "begin": "/\\*", "end": "\\*/" },
+    {
+      "name": "string.quoted.triple.y",
+      "begin": "\"\"\"",
+      "end": "\"\"\"",
+      "patterns": [{ "name": "constant.character.escape.y", "match": "\\\\." }]
+    },
+    {
+      "name": "string.quoted.double.y",
+      "begin": "(?:\\b(?:u8|b))?\"",
+      "end": "\"|$",
+      "patterns": [{ "name": "constant.character.escape.y", "match": "\\\\." }]
+    },
+    { "name": "keyword.control.directive.y", "match": "^\\s*#\\s*(include|define|undef|if|ifdef|ifndef|elif|else|endif|error|native_constant)\\b" },
+    { "name": "keyword.control.y", "match": "\\b(if|else|for|while|do|switch|case|default|break|continue|return|defer|guard|discard|let|must_use)\\b" },
+    { "name": "keyword.control.y", "match": "\\b(?:try(?=\\s*\\{)|catch(?=\\s*\\())" },
+    { "name": "keyword.control.import.y", "match": "^\\s*(import|export|use(?=\\s+extension))\\b" },
+    { "name": "storage.modifier.y", "match": "\\b(class|struct|namespace|extern|using|borrow|const|ref|private|public|asm)\\b" },
+    { "name": "storage.type.y", "match": "\\b(auto|int|real|bool|double|void|text)\\b" },
+    { "name": "constant.language.y", "match": "\\b(true|false)\\b" },
+    { "name": "constant.numeric.y", "match": "\\b(?:0[xX][0-9a-fA-F_]+|0[bB][01_]+|0[oO][0-7_]+|[0-9][0-9_]*(?:\\.[0-9_]*)?(?:[eE][+-]?[0-9_]+)?)\\b" }
+  ]
+}

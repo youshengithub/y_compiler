@@ -1,0 +1,206 @@
+{
+  "name": "y-language-tools",
+  "displayName": "Y Language Tools",
+  "description": "Completion, formatting, source navigation, and VM and native debugging for Y.",
+  "publisher": "ycompiler",
+  "version": "0.1.309",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": ["Programming Languages", "Debuggers"],
+  "main": "./extension.js",
+  "activationEvents": ["onLanguage:y", "onDebugResolve:y", "onDebugResolve:y-native", "workspaceContains:yproject.toml"],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false
+    }
+  },
+  "contributes": {
+    "languages": [
+      {
+        "id": "y",
+        "aliases": ["Y"],
+        "extensions": [".y"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "y",
+        "scopeName": "source.y",
+        "path": "./syntaxes/y.tmLanguage.json"
+      }
+    ],
+    "configuration": {
+      "title": "Y",
+      "properties": {
+        "y.compiler.command": {
+          "type": "string",
+          "default": "yc",
+          "scope": "machine-overridable",
+          "description": "Y compiler executable or the Python executable used to run main.py."
+        },
+        "y.compiler.arguments": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [],
+          "scope": "machine-overridable",
+          "description": "Arguments before the Y subcommand, such as the path to main.py."
+        },
+        "y.compiler.useProjectEnvironment": {
+          "type": "boolean",
+          "default": true,
+          "scope": "machine-overridable",
+          "description": "Use the nearest Y project's active compiler environment."
+        },
+        "y.compiler.buildProfile": {
+          "type": "string",
+          "default": "",
+          "scope": "resource",
+          "description": "Named project profile for Y diagnostics, debugging and project test commands."
+        }
+      }
+    },
+    "keybindings": [
+      { "key": "f10", "command": "y.stepOverSource", "when": "y.nativeDebugActive && debugState == stopped" },
+      { "key": "f11", "command": "y.stepIntoSource", "when": "y.nativeDebugActive && debugState == stopped" },
+      { "key": "shift+f11", "command": "y.stepOutOfSource", "when": "y.nativeDebugActive && debugState == stopped" }
+    ],
+    "commands": [
+      { "command": "y.stepOverSource", "title": "Y: Step Over Source" },
+      { "command": "y.stepIntoSource", "title": "Y: Step Into Source" },
+      { "command": "y.stepOutOfSource", "title": "Y: Step Out of Source" },
+      { "command": "y.checkEnvironment", "title": "Y: Check Native Toolchain" },
+      { "command": "y.checkLocks", "title": "Y: Check Project Locks" },
+      { "command": "y.selectEnvironment", "title": "Y: Select Project Environment" },
+      { "command": "y.debugWithVisualStudio", "title": "Y: Debug Native with Visual Studio",
+        "enablement": "isWindows && editorLangId == y" },
+      { "command": "y.runProject", "title": "Y: Run Project" },
+      { "command": "y.showLibraries", "title": "Y: Show Project Libraries" },
+      { "command": "y.explainLibrary", "title": "Y: Explain Library Dependency" },
+      { "command": "y.checkLibraryUpdates", "title": "Y: Check Library Updates" },
+      { "command": "y.refreshLibraries", "title": "Y: Refresh Libraries", "icon": "$(refresh)" },
+      { "command": "y.restoreEnvironment", "title": "Y: Restore Locked Environment" },
+      { "command": "y.restoreEnvironmentFromDirectory", "title": "Y: Restore Locked Environment from Directory" },
+      { "command": "y.restoreProject", "title": "Y: Restore Locked Project" },
+      { "command": "y.restoreProjectFromDirectory", "title": "Y: Restore Locked Project from Directory" },
+      { "command": "y.restoreLibraries", "title": "Y: Restore Locked Libraries" },
+      { "command": "y.restoreLibrariesFromRegistry", "title": "Y: Restore Locked Libraries from Registry" },
+      { "command": "y.runTests", "title": "Y: Run Project Tests" },
+      { "command": "y.watchTests", "title": "Y: Watch Project Tests" }
+    ],
+    "views": {
+      "explorer": [{ "id": "y.projectLibraries", "name": "Y Libraries", "visibility": "collapsed" }],
+      "debug": [{ "id": "y.nativeLocals", "name": "Y Locals", "when": "y.nativeDebugActive" }]
+    },
+    "menus": {
+      "commandPalette": [{ "command": "y.explainLibrary", "when": "false" }],
+      "view/item/context": [
+        { "command": "y.explainLibrary", "when": "view == y.projectLibraries && viewItem == y.library" }
+      ],
+      "view/title": [
+        { "command": "y.refreshLibraries", "when": "view == y.projectLibraries", "group": "navigation" }
+      ]
+    },
+    "problemMatchers": [
+      {
+        "name": "y-compile",
+        "owner": "yc-task",
+        "source": "yc",
+        "fileLocation": "absolute",
+        "pattern": {
+          "regexp": "^\\s*(?:(?:vm|native):\\s+)?(.+?):(\\d+)(?::(\\d+))?:\\s+(warning|error):\\s+(.+)$",
+          "file": 1, "line": 2, "column": 3, "severity": 4, "message": 5
+        }
+      },
+      {
+        "name": "y-watch",
+        "base": "$y-compile",
+        "background": {
+          "activeOnStart": true,
+          "beginsPattern": "^Y tests running$",
+          "endsPattern": "^Y tests waiting for changes$"
+        }
+      }
+    ],
+    "breakpoints": [{ "language": "y" }],
+    "taskDefinitions": [
+      {
+        "type": "y-native-rebuild",
+        "required": ["program"],
+        "properties": {
+          "program": { "type": "string", "description": "Temporary Y native debug executable." }
+        }
+      }
+    ],
+    "debuggers": [
+      {
+        "type": "y",
+        "label": "Y VM",
+        "languages": ["y"],
+        "configurationAttributes": {
+          "launch": {
+            "properties": {
+              "program": { "type": "string", "description": "Path to the Y source to run." },
+              "project": { "type": "string", "description": "Path to yproject.toml or the project directory." },
+              "cwd": { "type": "string", "description": "Program working directory." },
+              "buildProfile": { "type": "string", "description": "Named profile from yproject.toml." },
+              "stopOnEntry": { "type": "boolean", "default": false },
+              "args": { "type": "array", "items": { "type": "string" } },
+              "stdin": { "type": "string", "description": "Text supplied to the VM's standard input." }
+            }
+          }
+        },
+        "initialConfigurations": [
+          {
+            "name": "Debug current Y file",
+            "type": "y",
+            "request": "launch",
+            "program": "${file}",
+            "cwd": "${workspaceFolder}",
+            "stopOnEntry": true
+          }
+        ]
+      },
+      {
+        "type": "y-native",
+        "label": "Y Native",
+        "languages": ["y"],
+        "configurationAttributes": {
+          "launch": {
+            "properties": {
+              "program": { "type": "string", "description": "Y source file to build and debug." },
+              "cwd": { "type": "string", "description": "Program working directory." },
+              "buildProfile": { "type": "string", "description": "Named profile from yproject.toml." },
+              "backend": {
+                "type": "string",
+                "enum": ["lldb", "visualStudio"],
+                "enumDescriptions": ["Launch with LLDB.", "Launch with the Visual Studio Windows Debugger."],
+                "default": "lldb"
+              },
+              "debugger": { "type": "string", "description": "Path to lldb-dap if it is not on PATH." },
+              "console": {
+                "type": "string",
+                "enum": ["integratedTerminal", "internalConsole", "externalTerminal"],
+                "description": "Where the Visual Studio Windows Debugger runs the program."
+              },
+              "disableASLR": { "type": "boolean", "default": false, "description": "Disable address space randomization for the program." },
+              "stopOnEntry": { "type": "boolean", "default": false },
+              "args": { "type": "array", "items": { "type": "string" } }
+            }
+          }
+        },
+        "initialConfigurations": [
+          {
+            "name": "Debug current Y file natively",
+            "type": "y-native",
+            "request": "launch",
+            "program": "${file}",
+            "cwd": "${workspaceFolder}",
+            "windows": { "backend": "visualStudio" }
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1338,7 +1338,7 @@ Windows 上还可从命令面板选择 **Y: Debug Native with Visual Studio**。
 
 Windows 终端可用 `yc debug-native --backend cdb --project . --breakpoint src/main.y:10` 调试 MSVC 生成的程序。可以用 `--debugger` 或 `Y_CDB` 指定 Windows SDK 的 `cdb.exe`。断点从 PDB 解析，也可指向被包含的 Y 源文件。加 `--batch` 会在断点处打印调用栈。
 
-VS Code 扩展在 [editors/vscode](editors/vscode)。运行 `python editors/vscode/package_vsix.py` 打包后，通过 **Install from VSIX** 安装。默认从 PATH 查找 `yc`，直接在源码目录开发时可在扩展设置中指定 Python 和 `main.py`。命令面板可运行项目测试、原生工具链检查和库依赖查看。
+在 [GitHub Release](https://github.com/youshengithub/y_compiler/releases/tag/v0.1.309-preview) 下载 `y-language-tools-0.1.309.vsix`，通过 VS Code 的 **Install from VSIX** 安装。扩展默认从 PATH 查找 `yc`，因此还需要安装同一 Release 中的编译器。扩展源码在 [editors/vscode](editors/vscode)，可用 `python editors/vscode/package_vsix.py` 自行打包。命令面板可运行项目测试、检查原生工具链和查看库依赖。
 
 可用命令面板的 **Y: Select Project Environment** 切换项目环境。扩展会用选中的环境做补全、编译诊断、调试和运行项目命令，环境切换时会重启语言服务。可用 `y.compiler.useProjectEnvironment` 关闭自动选择。设置 `y.compiler.buildProfile` 可让诊断、调试和项目测试使用同一个构建配置。
 

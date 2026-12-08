@@ -3,6 +3,9 @@ __pycache__
 *.pyc
 *.exe
 *.json
+!/editors/vscode/package.json
+!/editors/vscode/language-configuration.json
+!/editors/vscode/syntaxes/y.tmLanguage.json
 *.zip
 output/
 build/
