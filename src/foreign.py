@@ -1316,7 +1316,13 @@ def named_type_assertions(call):
             continue
         if record.duration:
             representation = native_type(record.fields[0][0])
-            lines.append(f'static_assert(std::is_same_v<{native}::rep, {representation}>,'
+            rep = f"{native}::rep"
+            same_type = f"std::is_same_v<{rep}, {representation}>"
+            same_integer = (f"std::is_integral_v<{rep}> && std::is_integral_v<{representation}> && "
+                            f"!std::is_same_v<{rep}, bool> && !std::is_same_v<{representation}, bool> && "
+                            f"sizeof({rep}) == sizeof({representation}) && "
+                            f"std::is_signed_v<{rep}> == std::is_signed_v<{representation}>")
+            lines.append(f'static_assert({same_type} || ({same_integer}),'
                          f' "Y foreign std::chrono::duration representation mismatch for {native}");')
             continue
         if record.time_point:

@@ -9792,6 +9792,8 @@ int copy_raw(void) {
         for invalid, check, diagnostic in (
             (declarations.replace("i64 ticks", "i32 ticks") + "Millis value;twice(value);", "--check-native",
              b"std::chrono::duration representation mismatch"),
+            (declarations.replace("i64 ticks", "u64 ticks") + "Millis value;twice(value);", "--check-native",
+             b"std::chrono::duration representation mismatch"),
             ("extern record value Millis(i64 first,i64 second) as std::chrono::milliseconds;", "--check",
              b"std::chrono::duration requires one numeric field"),
             ("extern record value Millis(i64 ticks) as std::chrono::milliseconds;extern c void invalid(Millis value);",
@@ -12549,10 +12551,11 @@ int copy_raw(void) {
     @unittest.skipUnless(os.name == "posix", "requires POSIX process-group signaling")
     def test_interrupted_toolchain_cleans_up_its_private_process_group(self):
         with (patch("src.native.subprocess.Popen") as execute,
+              patch("src.native._communicate_toolchain", side_effect=KeyboardInterrupt),
               patch("src.native.os.killpg") as terminate):
             child = execute.return_value.__enter__.return_value
             child.pid = 67890
-            child.communicate.side_effect = KeyboardInterrupt
+            child.returncode = None
             with self.assertRaises(KeyboardInterrupt):
                 run_compiler(["cc"], timeout=15)
         self.assertTrue(execute.call_args.kwargs["start_new_session"])

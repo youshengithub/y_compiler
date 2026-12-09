@@ -2016,14 +2016,14 @@ def build(ir, target, output, compiler=None, *, opt_level="2", cache_dir=None, i
             raise NativeError("native sanitizers require a Linux GCC or Clang target")
         sanitizer_flags = ["-fsanitize=" + ",".join(selected), "-fno-omit-frame-pointer", "-fno-sanitize-recover=all"]
         native_debug = True
-    cross = False
-    if native_packages:
-        try:
-            cross = target != host_target()
-        except NativeError:
-            cross = True
+    try:
+        cross = target != host_target()
+    except NativeError:
+        cross = True
+    headers_after_libc = uses_zig and target in LINUX_TARGETS and linux_libc != "musl"
     package_cflags, package_libraries = package_flags(native_packages, executable=pkg_config, msvc=uses_msvc,
-                                                     static=pkg_config_static, cross=cross, timeout=compiler_timeout)
+                                                     static=pkg_config_static, cross=cross, timeout=compiler_timeout,
+                                                     headers_after_libc=headers_after_libc)
     package_defines, package_cflags = split_defines(package_cflags, msvc=uses_msvc)
     debug_defines = ("YC_DEBUG_OWNED_TEXT=1", "YC_DEBUG_BYTE_BUFFERS=1") if native_debug else ()
     definitions = macro_definitions((*package_defines, *native_defines, *debug_defines))
@@ -2096,11 +2096,18 @@ def build(ir, target, output, compiler=None, *, opt_level="2", cache_dir=None, i
     gui = " = y_gui_call(" in source
     win32_widgets = gui and gui_backend == "win32"
     threads = " = y_thread_call(" in source
+    http = any(f" = y_http_{name}(" in source for name in ("open", "read", "close", "header"))
+    http_libraries = ("-lcurl", "-pthread")
+    if http and headers_after_libc:
+        curl_cflags, curl_libraries = package_flags(("libcurl",), executable=pkg_config, cross=cross,
+                                                 timeout=compiler_timeout, headers_after_libc=True)
+        compile_flags.extend(curl_cflags)
+        http_libraries = (*curl_libraries, "-pthread")
     use_cpp = bool(cpp_imports or cpp_headers or cpp_sources or cpp_checks)
     if gui and linux_libc == "musl":
         raise NativeError("the Linux GUI requires a dynamic glibc build")
     if (uses_zig and target in LINUX_TARGETS and linux_libc is None
-            and (gui or library_flags or use_cpp or native_rpaths)):
+            and (gui or http or library_flags or use_cpp or native_rpaths)):
         command = compiler_command(target, command[0], dynamic_linux=True)
     if cache_dir and not uses_zig and not uses_msvc:
         # Resolve a bare tool name once so the cache keys the same executable we run.
@@ -2163,7 +2170,6 @@ def build(ir, target, output, compiler=None, *, opt_level="2", cache_dir=None, i
             units.append(RUNTIME / "native_foreign_callback.c")
         if '#include "native_foreign_resource.h"' in source:
             units.append(RUNTIME / "native_foreign_resource.c")
-        http = any(f" = y_http_{name}(" in source for name in ("open", "read", "close", "header"))
         if http:
             units.append(RUNTIME / "native_http.c")
         process = " = y_process_run(" in source
@@ -2243,7 +2249,7 @@ def build(ir, target, output, compiler=None, *, opt_level="2", cache_dir=None, i
             if win32_widgets:
                 link_options.extend(("-lcomctl32", "-lcomdlg32", "-lole32", "-lwindowscodecs", "-luuid"))
         if http:
-            link_options.extend(("-lwinhttp",) if target == WINDOWS else ("-lcurl", "-pthread"))
+            link_options.extend(("-lwinhttp",) if target == WINDOWS else http_libraries)
         link_options.extend(library_flags)
         inputs = [program, *units, *c_sources]
         link_command = command
@@ -2266,6 +2272,9 @@ def build(ir, target, output, compiler=None, *, opt_level="2", cache_dir=None, i
                       package_cflags=package_cflags, cache_sources=application_sources)
         elif cpp_command:
             cpp_flags = [f"-O{opt_level}", *sanitizer_flags, *debug_flags, *section_flags]
+            if uses_zig and "std::expected" in features:
+                # Zig's libc++ can expose the removed function alongside the C++23 class template.
+                cpp_flags.append("-U_LIBCPP_ENABLE_CXX17_REMOVED_UNEXPECTED_FUNCTIONS")
             if threads and target in LINUX_TARGETS:
                 cpp_flags.append("-pthread")
             objects = []

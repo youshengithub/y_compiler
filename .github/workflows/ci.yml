@@ -15,7 +15,8 @@ jobs:
         include:
           - os: ubuntu-latest
             executable: terminal
-          - os: windows-latest
+          # The image's LLVM can parse the VS 2022 STL used by the header-binding tests.
+          - os: windows-2022
             executable: terminal.exe
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
@@ -37,6 +38,11 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: '0.15.2'
+      - name: Install Linux native test libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libcurl4-openssl-dev zlib1g-dev
       - name: Run VM, front-end, and native tests
         run: |
           python -X utf8 tests/test_all.py

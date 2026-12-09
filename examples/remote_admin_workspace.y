@@ -65,7 +65,7 @@ class AdminWorkspace{
         return ADMIN_OK;
     }
 
-    int next_receipt(int name[256],int target[1024]){
+    int next_receipt(int name[],int target[1024]){
         int prefix[16]="received-";int suffix[8]=".bin";int count;int length;int i;
         FileInfo info;info.init();
         for(i=0;i<ADMIN_INBOX_LIMIT;i++){

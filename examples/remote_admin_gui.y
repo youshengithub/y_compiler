@@ -191,7 +191,7 @@ class AdminWindow{
         if(notes_window.id()>0){refresh_notes_button.set_enabled(status);send_note_button.set_enabled(status);}
     }
 
-    int join_folder(int destination[769],int basename[256],int length){
+    int join_folder(int destination[],const int basename[],int length){
         StringBuilder relative;relative.init();
         if(folder_length>0){relative.append(folder,folder_length);relative.append_char(47);}
         relative.append(basename,length);
@@ -451,9 +451,9 @@ class AdminWindow{
         return this.publish(data,count);
     }
 
-    void show_number(int prefix[32],int value,int suffix[32]){
+    void show_number(int prefix[],int value,int suffix[]){
         StringBuilder text;text.init();
-        text.append(prefix,strlen(prefix,32));text.append_int(value);text.append(suffix,strlen(suffix,32));
+        text.append(prefix,strlen(prefix,len(prefix)));text.append_int(value);text.append(suffix,strlen(suffix,len(suffix)));
         int message[96];
         if(text.copy_to(message,96)>=0){this.show(message);}
     }
@@ -478,7 +478,7 @@ class AdminWindow{
         if(state==5){int pending[32]="正在取消校验…";this.show(pending);}
     }
 
-    void render(int values[255],int count){
+    void render(int values[],int count){
         if(active==ADMIN_TREE){
             if(values[0]<0){
                 values[0]=0-values[0];
@@ -498,7 +498,7 @@ class AdminWindow{
             UtcDateTime stamp;int time[25];
             record.append_char(35);record.append_int(values[0]);record.append_char(32);
             if(stamp.from_millis(values[1])==0 && stamp.format(time,25)==24){record.append(time,24);record.append_char(32);}
-            record.append(&values[2],count-2);
+            record.append(values[2:count],count-2);
             int item[300];int length;length=record.copy_to(item,300);
             if(length>=0){notes_rows.append(item,length);rows++;}
             return;

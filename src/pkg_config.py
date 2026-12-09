@@ -12,7 +12,8 @@ _REQUIREMENT = re.compile(
 )
 
 
-def package_flags(packages, *, executable=None, msvc=False, static=False, cross=False, link=True, timeout=None):
+def package_flags(packages, *, executable=None, msvc=False, static=False, cross=False, link=True, timeout=None,
+                  headers_after_libc=False):
     if not packages:
         return (), ()
     requirements = {}
@@ -38,9 +39,15 @@ def package_flags(packages, *, executable=None, msvc=False, static=False, cross=
         prefix.append("--static")
 
     def query(option):
+        # Zig does not necessarily search the host's default library directories.
+        environment = None
+        if option == "--libs":
+            environment = dict(os.environ, PKG_CONFIG_ALLOW_SYSTEM_LIBS="1")
+        elif headers_after_libc:
+            environment = dict(os.environ, PKG_CONFIG_ALLOW_SYSTEM_CFLAGS="1")
         try:
             result = subprocess.run([*prefix, option, *packages], stdin=subprocess.DEVNULL, capture_output=True,
-                                     encoding="utf-8", errors="replace", timeout=timeout or 15)
+                                     encoding="utf-8", errors="replace", timeout=timeout or 15, env=environment)
         except subprocess.TimeoutExpired as error:
             raise ValueError(f"pkg-config timed out after {error.timeout:g} seconds") from error
         if result.returncode:
@@ -48,7 +55,24 @@ def package_flags(packages, *, executable=None, msvc=False, static=False, cross=
             raise ValueError(f"pkg-config could not resolve {', '.join(packages)}\n{detail}")
         return tuple(shlex.split(result.stdout))
 
-    return query("--cflags"), query("--libs") if link else ()
+    cflags = query("--cflags")
+    if headers_after_libc:
+        cflags = tuple(_headers_after_libc(cflags))
+    return cflags, query("--libs") if link else ()
+
+
+def _headers_after_libc(flags):
+    # Keep a packaged libc's headers ahead of the host libc in multiarch include paths.
+    values = iter(flags)
+    for flag in values:
+        if flag.startswith("-I"):
+            directory = flag[2:] or next(values, "")
+            if not directory:
+                raise ValueError("pkg-config returned an empty include directory")
+            yield "-idirafter"
+            yield directory
+        else:
+            yield flag
 
 
 def split_defines(flags, *, msvc=False):
