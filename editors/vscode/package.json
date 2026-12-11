@@ -3,7 +3,7 @@
   "displayName": "Y Language Tools",
   "description": "Completion, formatting, source navigation, and VM and native debugging for Y.",
   "publisher": "ycompiler",
-  "version": "0.1.309",
+  "version": "0.1.310",
   "engines": {
     "vscode": "^1.85.0"
   },
