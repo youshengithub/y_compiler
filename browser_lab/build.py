@@ -65,7 +65,7 @@ def build(tarball=None):
     script = "\n".join((HERE / name).read_text(encoding="utf8") for name in ("writer.js", "lab.js"))
     script = script.replace("__LAB_VERSION__", version)
     style = (HERE / "lab.css").read_text(encoding="utf8")
-    page = render(bundled_lessons(1000, set()), web_script="\n" + script, web_style="\n" + style)
+    page = render(bundled_lessons(100000, set()), web_script="\n" + script, web_style="\n" + style)
     (SITE / "learn.html").write_text(page, encoding="utf8", newline="\n")
     print(f"Built docs/learn.html with compiler {version} ({archive.stat().st_size:,} bytes)")
 

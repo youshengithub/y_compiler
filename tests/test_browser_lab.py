@@ -110,6 +110,34 @@ class BrowserLabTests(unittest.TestCase):
         self.assertNotIn("paused", update)
         self.assertIsNone(self.lab.vm.machine)
 
+    def test_hundred_thousand_step_limit_and_invalid_bounds(self):
+        result = self.ask("run", source="int i=0; while(1){i++;}", limit=100000)["lesson"]["vm"]
+        self.assertEqual(len(result["steps"]), 100000)
+        self.assertIn("100000", result["stopped"])
+        for limit in (0, 100001, True, 3.5):
+            with self.subTest(limit=limit), self.assertRaises(ValueError):
+                self.ask("run", source="outnum(1);", limit=limit)
+
+    def test_memory_changes_are_bounded_and_checkpoints_restore_values(self):
+        vm = self.ask("run", source="int a[2000]; int i=0; while(i<100){a[1999]=i; i++;}",
+                      limit=5000)["lesson"]["vm"]
+        self.assertIsNone(vm.get("stopped"))
+        self.assertGreater(len(vm["steps"]), 256)
+        cells = {}
+        for index, event in enumerate(vm["steps"]):
+            change = event["cells"]
+            self.assertLessEqual(change["size"], 1000)
+            self.assertEqual(change["reset"], index % 256 == 0)
+            if change["reset"]:
+                cells.clear()
+            cells.update(change["changes"])
+            base, end = change["base"], change["base"] + change["size"]
+            cells = {k: v for k, v in cells.items() if base <= k < end}
+            self.assertEqual(len(cells), change["size"])
+            for offset, value in enumerate(event["memory"]):
+                self.assertEqual(cells[event["base"] + offset], value)
+        self.assertEqual(cells[1999], "99")
+
     def test_browser_disallows_system_and_external_calls(self):
         from browser_lab.session import BrowserVM
         for opcode, argument in [("HOST", 138), ("HOST", 127), ("NCALL", "fn"), ("FCALL", "fn")]:

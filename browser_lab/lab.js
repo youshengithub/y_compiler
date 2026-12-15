@@ -46,7 +46,7 @@ function enableLab() {
     consoleInput.spellcheck = false;
     const limit = element("select");
     limit.id = "limit";
-    for (const n of [200, 1000, 5000]) limit.add(new Option(n + " 步", n, false, n === 1000));
+    for (const n of [200, 1000, 5000, 10000, 50000, 100000]) limit.add(new Option(n + " 步", n, false, n === 100000));
     const limitLabel = element("label", "最多执行 ");
     limitLabel.append(limit);
     prefs.append(element("summary", "标准输入与指令上限"), consoleInput, limitLabel);

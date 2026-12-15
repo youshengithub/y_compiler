@@ -99,9 +99,9 @@ class Lab:
             raise ValueError("课堂程序最多 1000 行、32768 个字符，标准输入最多 8192 个字符。")
         if not source.strip():
             raise ValueError("请先输入 Y 源码。")
-        limit = message.get("limit", 1000)
-        if not 1 <= limit <= 5000:
-            raise ValueError("请将指令上限设置在 1 到 5000 之间。")
+        limit = message.get("limit", 100000)
+        if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 100000:
+            raise ValueError("请将指令上限设置在 1 到 100000 之间。")
         if action != "compile":
             self.vm = BrowserVM(limit, stdin, lines, action)
         lesson = build_lesson(_ENTRY, source_text=source, strict=True, run=self.vm is not None, recorder=self.vm)
@@ -110,7 +110,7 @@ class Lab:
     def handle(self, request):
         result = self.request(json.loads(request))
         reply = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
-        if len(reply) > 24_000_000:
+        if len(reply) > 128_000_000:
             if self.vm is not None:
                 self.vm.close()
             raise ValueError("这份可视化记录过大，请减少代码或运行步数。")

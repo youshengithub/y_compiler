@@ -595,7 +595,7 @@ function nativeView() {
     describe(pc);
 }
 function stop() {
-    clearInterval(timer);
+    cancelAnimationFrame(timer);
     timer = null;
     playingRounds = false;
     if (byId("play")) byId("play").textContent = "播放";
@@ -608,7 +608,23 @@ function play() {
     }
     if (step === lesson.vm.steps.length) showStep(0);
     byId("play").textContent = "暂停";
-    timer = setInterval(() => showStep(step + 1), 850 / speed);
+    animatePlayback(current => current + 1, 850);
+}
+function animatePlayback(next, delay) {
+    let previous = performance.now(), elapsed = 0;
+    const tick = now => {
+        elapsed += now - previous;
+        previous = now;
+        const count = Math.floor(elapsed * speed / delay);
+        if (count) {
+            elapsed -= count * delay / speed;
+            let target = step;
+            for (let n = 0; n < count; n++) target = next(target);
+            showStep(target);
+        }
+        if (timer !== null) timer = requestAnimationFrame(tick);
+    };
+    timer = requestAnimationFrame(tick);
 }
 function stepSource() {
     stop();
@@ -636,7 +652,7 @@ function algorithmBoard() {
     const controls = element("div", undefined, "round-controls");
     const count = element("span", "", "mono");
     const jump = target => { stop(); showStep(target); };
-    const next = () => hits.find(at => at > step) ?? end;
+    const next = (current = step) => hits.find(at => at > current) ?? end;
     const previous = button("‹", () => jump(hits.findLast(at => at < step) ?? 0));
     const advance = button("›", () => jump(next()));
     previous.id = "prev-round";
@@ -648,7 +664,7 @@ function algorithmBoard() {
         if (step >= end || step < hits[0]) showStep(hits[0]);
         play.textContent = "暂停";
         playingRounds = true;
-        timer = setInterval(() => showStep(next()), 1200 / speed);
+        animatePlayback(next, 1200);
     });
     play.id = "play-rounds";
     const finish = button(vm.paused === undefined ? "看结果" : "回到暂停", () => jump(end));
@@ -807,7 +823,7 @@ function replay() {
     count.id = "count";
     const speedControl = element("select");
     speedControl.setAttribute("aria-label", "回放倍速");
-    for (const rate of [0.5, 1, 2, 4]) speedControl.add(new Option(rate + "×", rate, false, rate === speed));
+    for (const rate of [0.5, 1, 2, 4, 10, 25, 50, 100]) speedControl.add(new Option(rate + "×", rate, false, rate === speed));
     speedControl.onchange = () => {
         speed = Number(speedControl.value);
         if (!timer) return;
@@ -856,6 +872,27 @@ function replay() {
     body.append(grid, history);
     view.append(body);
     showStep(step);
+}
+const memoryCache = new WeakMap();
+function memoryAt(events, index) {
+    if (index < 0 || !events[index]) return {base: 0, memory: []};
+    const event = events[index];
+    if (!event.cells) return {base: event.base, memory: event.memory.slice(-1000)};
+    const cached = memoryCache.get(events);
+    if (cached?.index === index) return cached.view;
+    if (cached?.previous?.index === index) return cached.previous.view;
+    const start = cached && cached.index < index ? cached.index + 1 : index - index % 256;
+    const cells = cached && cached.index < index ? new Map(cached.cells) : new Map();
+    for (let at = start; at <= index; at++) {
+        const change = events[at].cells;
+        if (change.reset) cells.clear();
+        for (const [address, value] of change.changes) cells.set(address, value);
+    }
+    const {base, size} = event.cells;
+    for (const address of cells.keys()) if (address < base || address >= base + size) cells.delete(address);
+    const view = {base, memory: Array.from({length: Math.min(size, 1000)}, (_, i) => cells.get(base + i) ?? "0")};
+    memoryCache.set(events, {index, cells, view, previous: cached && {index: cached.index, view: cached.view}});
+    return view;
 }
 function showStep(index) {
     const vm = lesson.vm;
@@ -910,14 +947,16 @@ function showStep(index) {
     }
     state.append(variables, element("h3", "寄存器"), registers);
     const memory = element("div", undefined, "memory");
-    event?.memory.forEach((value, i) => {
-        const address = event.base + i;
-        const changed = value !== before?.memory[address - before.base];
+    const previousMemory = memoryAt(vm.steps, step - 2);
+    const currentMemory = memoryAt(vm.steps, step - 1);
+    currentMemory.memory.forEach((value, i) => {
+        const address = currentMemory.base + i;
+        const changed = value !== previousMemory.memory[address - previousMemory.base];
         const slot = element("div", "[" + address + "]", "slot" + (changed ? " changed" : ""));
         slot.append(element("strong", value));
         memory.append(slot);
     });
-    if (memory.childElementCount) state.append(element("h3", "栈内存" + (event.base ? " · 栈顶 16 个槽" : "")), memory);
+    if (memory.childElementCount) state.append(element("h3", "栈内存 · " + memory.childElementCount + " 个单元（最多 1000 个）"), memory);
     const output = Array.from(vm.output).slice(0, event?.written || 0).join("");
     state.append(element("h3", "程序输出"), element("pre", output || "▏", "console"));
     showHistory();

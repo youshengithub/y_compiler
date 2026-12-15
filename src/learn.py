@@ -36,6 +36,8 @@ class _Recorder(Runner):
         self.previous_pc = None
         self.reason = None
         self.step_mode = True
+        self._cells = []
+        self._cells_base = 0
 
     def _blocked(self, name, args):
         return name in {"HOST", "NCALL", "FCALL", "IN"}
@@ -95,6 +97,19 @@ class _Recorder(Runner):
         })
         if arrays:
             self.events[-1]["arrays"] = arrays
+        # Keep at most 1000 visible cells. Store changes instead of 1000 values per step.
+        start = max(0, top - 1000)
+        cells = self.memory[start:top]
+        reset = (len(self.events) - 1) % 256 == 0
+        changes = []
+        if reset or start != self._cells_base or cells != self._cells:
+            for offset, value in enumerate(cells):
+                previous = start + offset - self._cells_base
+                if reset or not 0 <= previous < len(self._cells) or self._cells[previous] != value:
+                    changes.append([start + offset, str(int(value))])
+        self.events[-1]["cells"] = {"base": start, "size": top - start, "changes": changes, "reset": reset}
+        self._cells = cells
+        self._cells_base = start
         self.previous_pc = None
 
     def _run(self, lines, instructions, resources, coverage_hits):
@@ -291,15 +306,15 @@ def main(argv):
     parser = argparse.ArgumentParser(prog="yc learn", description=__doc__)
     parser.add_argument("source", nargs="?", type=Path, help="Y source (default: all classroom lessons)")
     parser.add_argument("--run", action="store_true", help="execute the source in the teaching VM and save a replay")
-    parser.add_argument("--max-steps", type=int, default=1000, help="maximum replay instructions, 1–5000")
+    parser.add_argument("--max-steps", type=int, default=100000, help="maximum replay instructions, 1–100000")
     parser.add_argument("--project", type=Path, help="project directory or yproject.toml")
     parser.add_argument("--build-profile", metavar="NAME", help="use a project profile")
     parser.add_argument("-I", "--include-dir", action="append", type=Path, default=[])
     parser.add_argument("--strict-includes", action="store_true")
     parser.add_argument("-o", "--output", type=Path, help="standalone HTML file")
     args = parser.parse_args(argv)
-    if not 1 <= args.max_steps <= 5000:
-        parser.error("--max-steps must be between 1 and 5000")
+    if not 1 <= args.max_steps <= 100000:
+        parser.error("--max-steps must be between 1 and 100000")
     try:
         source = args.source
         inputs = {ROOT / "src/frontend/grammar.txt"}
