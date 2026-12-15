@@ -94,6 +94,9 @@ class _Watch:
 
 
 class Runner(DebugView):
+    # A debugger may suspend the instruction loop without unwinding its stack.
+    PAUSE = object()
+
     def __init__(self, verbose=True, *, program_args=(), max_steps=None, backtrace_on_error=False,
                  profile=True, profile_source=False, stdin=None, stdout=None, stderr=None, _worker_memory=None, _threads=None,
                  _system_handles=None, debug_byte_types=None, coverage=None, foreign_libraries=()):
@@ -1320,6 +1323,15 @@ class Runner(DebugView):
             return self._run(lines, instructions, resources, coverage_hits)
 
     def _run(self, lines, instructions, resources, coverage_hits):
+        machine = self._execute(lines, instructions, resources, coverage_hits)
+        try:
+            next(machine)
+        except StopIteration as done:
+            return done.value
+        machine.close()
+        raise RuntimeError("a paused VM requires a resumable debugger")
+
+    def _execute(self, lines, instructions, resources, coverage_hits):
         text = lines if isinstance(lines, str) else "\n".join(lines)
         if instructions is None:
             instructions = parse_ir(text)
@@ -1391,7 +1403,10 @@ class Runner(DebugView):
             ):
                 if pc in self.temporary_breakpoints:
                     self.temporary_breakpoints.clear()
-                if not self._debug(pc, name, args):
+                action = self._debug(pc, name, args)
+                if action is self.PAUSE:
+                    yield pc
+                elif not action:
                     return
             self.total_instructions += 1
             if coverage_locations is not None and pc in coverage_locations:

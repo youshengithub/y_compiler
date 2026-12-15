@@ -31,7 +31,7 @@
       <div class="hero-copy">
         <a class="eyebrow release-link" href="https://github.com/youshengithub/y_compiler/releases"><span class="pulse"></span> GitHub 预览版 <span aria-hidden="true">↗</span></a>
         <h1>从一行源码，<br><span>看懂编译器。</span></h1>
-        <p class="hero-lede">Y 是一门面向教学的编程语言。试着给表达式加一对括号，看看语法树怎么变、哪条指令先执行，以及答案为什么不同。</p>
+        <p class="hero-lede">直接在浏览器里写 Y、编译和调试。给表达式加一对括号，看看语法树怎么变、哪条指令先执行，以及答案为什么不同。</p>
         <div class="hero-actions">
           <a class="button button-primary" href="learn.html">进入编译实验室 <span aria-hidden="true">→</span></a>
           <a class="button button-quiet" href="#start">安装编译器 <span aria-hidden="true">→</span></a>
@@ -237,7 +237,7 @@
         <p>项目、依赖、测试、编辑器和调试器使用同一套 Y 工具链，减少手工拼接步骤。</p>
       </div>
       <div class="tool-grid">
-        <article class="tool-card"><span class="tool-mark mark-yc">yc</span><div><h3>编译实验室</h3><p>从仓库运行 <code>python main.py learn</code>，导出可离线回放的课堂示例。</p></div></article>
+        <article class="tool-card"><span class="tool-mark mark-yc">yc</span><div><h3>编译实验室</h3><p>在浏览器里运行 Y 编译器和 VM，设断点、走一行、看变量如何变化。</p></div></article>
         <article class="tool-card"><span class="tool-mark mark-lib">↳</span><div><h3>项目与库管理</h3><p><code>yc lib</code> 解算传递依赖并写锁；<code>yc env</code> 管理项目环境。</p></div></article>
         <article class="tool-card"><span class="tool-mark mark-test">✓</span><div><h3>测试与格式化</h3><p><code>yc test</code>、<code>yc doctest</code>、<code>yc fmt</code> 和覆盖率报告。</p></div></article>
         <article class="tool-card"><span class="tool-mark mark-vscode">⌘</span><div><h3>VS Code</h3><p>LSP 提供补全与诊断；DAP 支持 VM 断点、单步和局部变量。</p></div></article>
@@ -250,7 +250,7 @@
       <div class="wrap quickstart-grid">
         <div>
           <h2>几条命令，开始写 Y</h2>
-          <p>第一次上课可以直接打开<a href="learn.html">编译实验室</a>，按<a href="https://github.com/youshengithub/y_compiler/blob/add_struct/docs/LEARN.md">课堂指南</a>做三个对照实验，无需安装。要分析自己的程序，请使用仓库最新源码，0.1.310 预览版还没有 <code>learn</code> 命令。</p>
+          <p>第一次上课可以直接打开<a href="learn.html">编译实验室</a>，按<a href="https://github.com/youshengithub/y_compiler/blob/add_struct/docs/LEARN.md">课堂指南</a>做实验，也可以编辑自己的程序，点「运行 VM」查看结果。网页版无需安装。</p>
           <p>在本机运行示例需要 Python 3.11+。下载安装包和上面的 <a href="#examples"><code>collections.y</code> 示例</a>，然后在下载目录执行这些命令。原生构建还需要 Zig 或目标平台的 C/C++ 工具链。</p>
           <p><code>python -m ycompiler</code> 可以直接运行。系统能找到 <code>yc</code> 时，也可以把它用作简写。</p>
           <div class="quick-links"><a href="https://github.com/youshengithub/y_compiler/releases">下载安装包 <span>↗</span></a><a href="https://github.com/youshengithub/y_compiler/releases/download/v0.1.309-preview/Y-Developer-Manual.pdf">下载开发者手册 <span>↗</span></a><a href="https://github.com/youshengithub/y_compiler/blob/add_struct/docs/TOOLCHAIN.md">查看工具链说明 <span>↗</span></a></div>

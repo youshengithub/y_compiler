@@ -7,6 +7,9 @@ __pycache__
 !/editors/vscode/language-configuration.json
 !/editors/vscode/syntaxes/y.tmLanguage.json
 *.zip
+!/docs/lab/compiler.zip
+!/docs/lab/pyodide/python_stdlib.zip
+!/docs/lab/pyodide/pyodide-lock.json
 output/
 build/
 dist/

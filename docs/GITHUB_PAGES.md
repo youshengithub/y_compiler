@@ -4,13 +4,17 @@
 
 ## 预览
 
-`docs/learn.html` 是离线编译实验室。修改 `src/learn.*`、课堂示例或编译器行为后，在仓库根目录运行 `python main.py learn -o docs/learn.html` 重新生成，浏览器直接打开即可。这个页面只嵌入随仓库提供的课堂程序和它们的编译结果。
+`docs/learn.html` 同时包含静态课堂记录和浏览器编辑器。修改 `src/`、`lib/`、`browser_lab/`、`docs/lab/worker.mjs` 或课堂示例后，在仓库根目录运行 `python browser_lab/build.py`。请一起提交生成的 `docs/learn.html` 和 `docs/lab/compiler.zip`。本机 `yc learn` 导出的是单文件报告，只支持查看记录，不要用它覆盖网站入口。
+
+网页通过模块 Worker 加载同源的 [Pyodide](https://pyodide.org/en/stable/usage/webworker.html)，将 Y 编译器和标准库解包至浏览器的内存文件系统。每次提交的是源码字符串、输入和断点。暂停时 Worker 保留当前 VM 的执行位置，每次恢复只传回新增的指令记录。点击「停止」会终止 Worker，下次运行重新初始化。运行环境及来源见 [docs/lab/NOTICE.md](lab/NOTICE.md)。
 
 在仓库根目录运行下面的命令，然后访问 `http://127.0.0.1:8000/`。
 
 ```sh
 python -m http.server 8000 --bind 127.0.0.1 --directory docs
 ```
+
+访问 [本机实验室](http://127.0.0.1:8000/learn.html)，点「编辑源码」，输入 `outnum(6*7);` 并运行，确认输出 42。直接双击 HTML 时只展示课堂记录。部署到其他静态服务器时，保留 `lab/` 目录结构，并为 `.mjs` 和 `.wasm` 设置 JavaScript 和 WebAssembly 对应的 MIME 类型。
 
 示例源码和 VM 输出都在 `index.html` 中。修改示例时，把对应代码复制到一个 `.y` 文件，用 `yc 文件名.y --target vm` 核对输出，再更新网页。浏览器播放预先记录的输出，并提供复制和下载源文件。
 

@@ -36,21 +36,24 @@ def _layout(name, variable):
 class _Recorder(Runner):
     """Observe the VM at its normal instruction breakpoints, including the final transition."""
 
-    def __init__(self, limit):
+    def __init__(self, limit, *, stdin=""):
         self.output = StringIO()
-        super().__init__(verbose=False, stdin=StringIO(), stdout=self.output, stderr=self.output)
+        super().__init__(verbose=False, stdin=StringIO(stdin), stdout=self.output, stderr=self.output)
         self.limit = limit
         self.events = []
         self.previous_pc = None
         self.reason = None
         self.step_mode = True
 
+    def _blocked(self, name, args):
+        return name in {"HOST", "NCALL", "FCALL", "IN"}
+
     def _debug(self, pc, name, args):
         if self.previous_pc is not None:
             self._record(pc)
         if len(self.events) >= self.limit:
             self.reason = f"录制到第 {self.limit} 条指令，已达到步数上限。"
-        elif name in {"HOST", "NCALL", "FCALL", "IN"}:
+        elif self._blocked(name, args):
             self.reason = f"在 PC {pc} 停止。教学回放不执行宿主调用、外部函数或输入指令。"
         elif self.output.tell() >= 8192:
             self.reason = "输出已达到 8192 个字符，停止录制。"
@@ -147,7 +150,7 @@ def _instructions(ir, instructions, locations, symbols, source):
     return rows
 
 
-def build_lesson(source, *, run=False, max_steps=1000, project=None, include_dirs=(), strict=False,
+def build_lesson(source, *, run=False, max_steps=1000, recorder=None, project=None, include_dirs=(), strict=False,
                  title=None, focus=None, inputs=None, source_text=None):
     source = source.resolve()
     original = read_utf8_source(source) if source_text is None else source_text
@@ -201,7 +204,8 @@ def build_lesson(source, *, run=False, max_steps=1000, project=None, include_dir
     except NativeError as error:
         lesson["nativeError"] = str(error)
     if run:
-        lesson["vm"] = _Recorder(max_steps).replay(ir, instructions, symbols, variables, locations, blocks)
+        vm = recorder if recorder is not None else _Recorder(max_steps)
+        lesson["vm"] = vm.replay(ir, instructions, symbols, variables, locations, blocks)
     return lesson
 
 
@@ -223,13 +227,14 @@ def bundled_lessons(max_steps, inputs):
     return lessons
 
 
-def render(lessons):
+def render(lessons, *, web_script="", web_style=""):
     def asset(extension):
         return Path(__file__).with_suffix(extension).read_text(encoding="utf-8")
 
-    style, script = asset(".css"), asset(".js")
+    style, script = asset(".css") + web_style, asset(".js") + web_script
     data = json.dumps(lessons, ensure_ascii=False, separators=(",", ":")).translate(_SCRIPT_TEXT_ESCAPE)
     return Template(asset(".html")).substitute(style=style, script=script, data=data,
+                                                workers="worker-src 'self';" if web_script else "",
                                                 style_hash=_hash(style), script_hash=_hash(script))
 
 

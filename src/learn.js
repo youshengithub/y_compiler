@@ -43,6 +43,7 @@ let compact = true;
 let wholeTree = false;
 let allIr = false;
 let speed = 1;
+let liveLab;
 const folded = new Set();
 
 function element(tag, text, className) {
@@ -186,14 +187,14 @@ function choose(index, variant = false, nextStage = 1) {
     diagnostic.hidden = warnings.length === 0;
     diagnostic.textContent = warnings.join("\n");
     byId("challenge").replaceChildren();
-    if (lessons.length > 1) {
+    if (lessons.length > 1 && challenges[index]) {
         const [prompt, answer] = challenges[index];
         const details = element("details");
         details.append(element("summary", "查看答案"), answer);
         byId("challenge").append(element("strong", variant ? "回看原例" : "想一想"), element("p", prompt), details);
     }
     folded.clear();
-    step = 0;
+    step = liveLab?.selected(index) ?? 0;
     compact = true;
     wholeTree = false;
     watched = null;
@@ -601,12 +602,14 @@ function stepSource() {
 function replay() {
     if (!lesson.vm) {
         const body = element("div", undefined, "content");
-        body.append(element("p", "这份报告只编译了源码。要录制运行过程，请在源码目录执行以下命令，再打开新生成的 HTML。", "hint"),
+        if (liveLab) body.append(element("p", "编译完成。点「运行 VM」查看输出，或点「调试」从第一条源码语句开始。", "hint"));
+        else body.append(element("p", "这份报告只编译了源码。要录制运行过程，请在源码目录执行以下命令，再打开新生成的 HTML。", "hint"),
             element("pre", 'yc learn "' + lesson.file + '" --run', "rule"));
         view.append(body);
         return;
     }
-    if (!lesson.vm.steps.length) {
+    const paused = lesson.vm.paused !== undefined;
+    if (!lesson.vm.steps.length && !paused) {
         view.append(element("p", "没有可回放的指令。", "content hint"));
         return;
     }
@@ -614,6 +617,13 @@ function replay() {
     const controls = element("div", undefined, "transport");
     const start = button("播放", play, "primary");
     start.id = "play";
+    start.disabled = !lesson.vm.steps.length;
+    if (paused) {
+        const resume = button("继续", () => liveLab.resume("continue"));
+        resume.id = "resume";
+        resume.title = "从真实暂停位置继续运行";
+        controls.append(resume);
+    }
     const slider = element("input");
     slider.type = "range";
     slider.id = "progress";
@@ -632,9 +642,14 @@ function replay() {
     };
     const back = button("上一步", () => { stop(); showStep(step - 1); });
     back.id = "back";
-    const advance = button("下一步", () => { stop(); showStep(step + 1); });
+    const atPause = () => paused && step === lesson.vm.steps.length;
+    const advance = button("下一步", () => {
+        stop();
+        if (atPause()) liveLab.resume("step");
+        else showStep(step + 1);
+    });
     advance.id = "advance";
-    const byLine = button("走一行", stepSource);
+    const byLine = button("走一行", () => atPause() ? liveLab.resume("line") : stepSource());
     byLine.id = "by-line";
     byLine.title = "跳过非入口代码，走到下一组同一行连续指令的末尾";
     controls.append(start, back, advance, byLine, slider, count, speedControl);
@@ -659,9 +674,15 @@ function showStep(index) {
     byId("progress").value = step;
     byId("count").textContent = step + " / " + vm.steps.length;
     byId("back").disabled = !step;
-    byId("advance").disabled = step === vm.steps.length;
-    byId("by-line").disabled = step === vm.steps.length;
-    pc = event?.pc ?? vm.steps[0].pc;
+    const pending = step === vm.steps.length && vm.paused !== undefined;
+    if (vm.paused !== undefined) {
+        byId("view-title").textContent = pending ? "VM 调试 · 已暂停" : "VM 调试 · 回看记录";
+        byId("explanation").textContent = pending
+            ? "高亮的是即将执行的指令。下一步执行这条指令，走一行前进到入口文件的下一条语句。继续运行到下一个断点或程序结束。"
+            : "你正在查看过去的状态。下一步沿记录前进，继续会从真正的暂停位置恢复执行。";
+    }
+    byId("advance").disabled = byId("by-line").disabled = step === vm.steps.length && !pending;
+    pc = pending ? vm.paused : event?.pc ?? vm.steps[0].pc;
     const row = lesson.ir[pc];
     markSource(row.entry ? row.line : null);
     highlightInstructions(byId("trace"));
@@ -703,6 +724,12 @@ function showStep(index) {
     const output = Array.from(vm.output).slice(0, event?.written || 0).join("");
     state.append(element("h3", "程序输出"), element("pre", output || "▏", "console"));
     showHistory();
+    if (pending) {
+        const location = row.entry ? "第 " + row.line + " 行" : row.file || "编译器生成";
+        info.replaceChildren(element("strong", "暂停在 " + location + " · 即将执行 PC " + pc + "  " + row.code, "mono"),
+            element("p", "当前高亮的是尚未执行的指令。点「下一步」执行它，或「继续」运行到下一个断点。", "hint"));
+        return;
+    }
     if (event) describe(pc, event);
     else info.replaceChildren(element("p", "准备执行 PC " + pc + "。点「下一步」执行第一条指令。", "hint"));
     if (step === vm.steps.length) {
@@ -764,9 +791,9 @@ lessons.forEach((item, i) => selector.add(new Option(item.title, i)));
 selector.onchange = () => choose(Number(selector.value));
 byId("chooser").hidden = lessons.length < 2;
 byId("save").onclick = () => {
-    const url = URL.createObjectURL(new Blob([lesson.source], { type: "text/plain;charset=utf-8" }));
+    const url = URL.createObjectURL(new Blob([liveLab?.source() ?? lesson.source], { type: "text/plain;charset=utf-8" }));
     const link = element("a");
-    link.download = lesson.file;
+    link.download = liveLab?.editing() ? "main.y" : lesson.file;
     link.href = url;
     link.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);

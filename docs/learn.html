@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'sha256-I5DgNZAOU1oYqzm9sMM5sGfmHyTO+hYNVeEobPmyHrM='; script-src 'sha256-Ewt2Ws8XH8S7ikAmDCbUwIK8iIsPsFgXmDQ6pL1oOCY='; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'sha256-tQn3HfPbDqhSZIC30AhdBdnVKUBr4malC/Mj+7j8m6M='; script-src 'sha256-gEnD1V99gpMsww5yFYJximULmPJRjL9BwDg8iCTB+v0='; worker-src 'self'; base-uri 'none'; form-action 'none'">
 <title>Y 编译实验室</title>
 <style>* { box-sizing: border-box; }
 :root {
@@ -195,6 +195,35 @@ footer { padding: 20px 0 30px; gap: 15px; flex-wrap: wrap; }
   .work > #stage-content > :first-child { animation: enter .18s ease-out; }
   @keyframes enter { from { opacity: .45; transform: translateY(3px); } }
 }
+
+.lab-bar { display: flex; flex-wrap: wrap; gap: 6px; padding: 14px 15px 8px; }
+.lab-bar button { font-size: 13px; padding: 6px 10px; }
+.lab-status { color: var(--sub); background: var(--wash); border-radius: 6px; padding: 6px 10px; margin: 2px 15px 10px; font-size: 13px; overflow-wrap: anywhere; }
+.lab-status[data-kind=success] { background: #e8f8f3; color: var(--jade); }
+.lab-status[data-kind=busy] { background: var(--light); color: var(--accent); }
+.lab-preview { display: none; background: #20273d; color: #d3f7ea; margin: 0 15px 8px; padding: 6px 10px; overflow: auto; max-height: 80px; white-space: pre-wrap; overflow-wrap: anywhere; font: 14px/1.55 var(--code); border-radius: 6px; }
+.lab-status[data-kind=error],#cancel { background: #fff1df; color: #903c0a; }
+.prefs { padding: 10px 18px; font-size: 13px; margin: 0; border-top: 1px solid var(--edge); }
+.prefs label { display: flex; align-items: center; gap: 8px; justify-content: flex-end; }
+.prefs select { padding: 3px 7px; }
+.prefs textarea { margin: 10px 0 4px; width: 100%; min-height: 66px; padding: 7px; border: 1px solid var(--edge); border-radius: 7px; resize: vertical; font: 14px/1.6 var(--code); }
+.editor { display: flex; background: #fafbff; border-block: 1px solid var(--edge); }
+.gutter { flex: 0 0 44px; height: 288px; overflow: hidden; padding: 8px 0 30px; user-select: none; }
+#program { font: 14px/26px var(--code); color: var(--ink); width: 100%; min-width: 0; height: 288px; padding: 8px; margin: 0; border: none; border-left: 1px solid var(--edge); resize: none; tab-size: 4; outline-offset: -2px; }
+.gutter button { font: 13px/26px var(--code); height: 26px; border: 0; width: 100%; display: block; color: var(--sub); background: transparent; padding: 0 7px 0 0; text-align: right; }
+.gutter button:hover,.gutter button[aria-pressed=true],.line .ln.break { background: #fff0ee; color: #ba2031; }
+.gutter button[aria-pressed=true]::before,.line .ln.break::before { content: "●"; margin-right: 4px; font-size: 10px; }
+.source .ln { padding-right: 6px; margin-right: 6px; min-width: 41px; }
+.source .ln:hover { color: #ba2031; background: #fff0ee; }
+.work.stale #stage-content,.work.stale #info { opacity: .55; }
+.work.stale .bar::after { content: "上次编译结果"; color: #90480d; font-size: 13px; }
+#resume { color: var(--jade); border-color: #7ac5b5; }
+@media (max-width: 840px) {
+    .lab-preview:not([hidden]) { display: block; }
+    #program,.gutter { height: 215px; }
+    .lab-bar { padding: 10px 12px 6px; }
+    .lab-bar button { padding: 5px 8px; }
+}
 </style>
 </head>
 <body>
@@ -275,6 +304,7 @@ let compact = true;
 let wholeTree = false;
 let allIr = false;
 let speed = 1;
+let liveLab;
 const folded = new Set();
 
 function element(tag, text, className) {
@@ -418,14 +448,14 @@ function choose(index, variant = false, nextStage = 1) {
     diagnostic.hidden = warnings.length === 0;
     diagnostic.textContent = warnings.join("\n");
     byId("challenge").replaceChildren();
-    if (lessons.length > 1) {
+    if (lessons.length > 1 && challenges[index]) {
         const [prompt, answer] = challenges[index];
         const details = element("details");
         details.append(element("summary", "查看答案"), answer);
         byId("challenge").append(element("strong", variant ? "回看原例" : "想一想"), element("p", prompt), details);
     }
     folded.clear();
-    step = 0;
+    step = liveLab?.selected(index) ?? 0;
     compact = true;
     wholeTree = false;
     watched = null;
@@ -833,12 +863,14 @@ function stepSource() {
 function replay() {
     if (!lesson.vm) {
         const body = element("div", undefined, "content");
-        body.append(element("p", "这份报告只编译了源码。要录制运行过程，请在源码目录执行以下命令，再打开新生成的 HTML。", "hint"),
+        if (liveLab) body.append(element("p", "编译完成。点「运行 VM」查看输出，或点「调试」从第一条源码语句开始。", "hint"));
+        else body.append(element("p", "这份报告只编译了源码。要录制运行过程，请在源码目录执行以下命令，再打开新生成的 HTML。", "hint"),
             element("pre", 'yc learn "' + lesson.file + '" --run', "rule"));
         view.append(body);
         return;
     }
-    if (!lesson.vm.steps.length) {
+    const paused = lesson.vm.paused !== undefined;
+    if (!lesson.vm.steps.length && !paused) {
         view.append(element("p", "没有可回放的指令。", "content hint"));
         return;
     }
@@ -846,6 +878,13 @@ function replay() {
     const controls = element("div", undefined, "transport");
     const start = button("播放", play, "primary");
     start.id = "play";
+    start.disabled = !lesson.vm.steps.length;
+    if (paused) {
+        const resume = button("继续", () => liveLab.resume("continue"));
+        resume.id = "resume";
+        resume.title = "从真实暂停位置继续运行";
+        controls.append(resume);
+    }
     const slider = element("input");
     slider.type = "range";
     slider.id = "progress";
@@ -864,9 +903,14 @@ function replay() {
     };
     const back = button("上一步", () => { stop(); showStep(step - 1); });
     back.id = "back";
-    const advance = button("下一步", () => { stop(); showStep(step + 1); });
+    const atPause = () => paused && step === lesson.vm.steps.length;
+    const advance = button("下一步", () => {
+        stop();
+        if (atPause()) liveLab.resume("step");
+        else showStep(step + 1);
+    });
     advance.id = "advance";
-    const byLine = button("走一行", stepSource);
+    const byLine = button("走一行", () => atPause() ? liveLab.resume("line") : stepSource());
     byLine.id = "by-line";
     byLine.title = "跳过非入口代码，走到下一组同一行连续指令的末尾";
     controls.append(start, back, advance, byLine, slider, count, speedControl);
@@ -891,9 +935,15 @@ function showStep(index) {
     byId("progress").value = step;
     byId("count").textContent = step + " / " + vm.steps.length;
     byId("back").disabled = !step;
-    byId("advance").disabled = step === vm.steps.length;
-    byId("by-line").disabled = step === vm.steps.length;
-    pc = event?.pc ?? vm.steps[0].pc;
+    const pending = step === vm.steps.length && vm.paused !== undefined;
+    if (vm.paused !== undefined) {
+        byId("view-title").textContent = pending ? "VM 调试 · 已暂停" : "VM 调试 · 回看记录";
+        byId("explanation").textContent = pending
+            ? "高亮的是即将执行的指令。下一步执行这条指令，走一行前进到入口文件的下一条语句。继续运行到下一个断点或程序结束。"
+            : "你正在查看过去的状态。下一步沿记录前进，继续会从真正的暂停位置恢复执行。";
+    }
+    byId("advance").disabled = byId("by-line").disabled = step === vm.steps.length && !pending;
+    pc = pending ? vm.paused : event?.pc ?? vm.steps[0].pc;
     const row = lesson.ir[pc];
     markSource(row.entry ? row.line : null);
     highlightInstructions(byId("trace"));
@@ -935,6 +985,12 @@ function showStep(index) {
     const output = Array.from(vm.output).slice(0, event?.written || 0).join("");
     state.append(element("h3", "程序输出"), element("pre", output || "▏", "console"));
     showHistory();
+    if (pending) {
+        const location = row.entry ? "第 " + row.line + " 行" : row.file || "编译器生成";
+        info.replaceChildren(element("strong", "暂停在 " + location + " · 即将执行 PC " + pc + "  " + row.code, "mono"),
+            element("p", "当前高亮的是尚未执行的指令。点「下一步」执行它，或「继续」运行到下一个断点。", "hint"));
+        return;
+    }
     if (event) describe(pc, event);
     else info.replaceChildren(element("p", "准备执行 PC " + pc + "。点「下一步」执行第一条指令。", "hint"));
     if (step === vm.steps.length) {
@@ -996,14 +1052,310 @@ lessons.forEach((item, i) => selector.add(new Option(item.title, i)));
 selector.onchange = () => choose(Number(selector.value));
 byId("chooser").hidden = lessons.length < 2;
 byId("save").onclick = () => {
-    const url = URL.createObjectURL(new Blob([lesson.source], { type: "text/plain;charset=utf-8" }));
+    const url = URL.createObjectURL(new Blob([liveLab?.source() ?? lesson.source], { type: "text/plain;charset=utf-8" }));
     const link = element("a");
-    link.download = lesson.file;
+    link.download = liveLab?.editing() ? "main.y" : lesson.file;
     link.href = url;
     link.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
 };
 choose(0);
+
+// Local HTML reports remain usable without a server or a Worker.
+if (location.protocol === "http:" || location.protocol === "https:") enableLab();
+
+function enableLab() {
+    const workerURL = "lab/worker.mjs?v=d95074de0db29499";
+    const source = document.querySelector(".source");
+    const toolbar = element("div", undefined, "lab-bar");
+    const edit = button("编辑源码", () => {
+        toggleEditor(editor.hidden);
+        if (editor.hidden) {
+            byId("diagnostic").hidden = !byId("diagnostic").textContent;
+            if (Number(selector.value) === draftIndex) finishMessage();
+            else say(loaded ? "编译器已就绪。" : ready);
+        }
+    });
+    edit.id = "edit-source";
+    const compile = button("编译", () => send("compile"));
+    compile.id = "compile";
+    const run = button("▶ 运行 VM", () => send("run"), "primary");
+    run.id = "run";
+    run.title = "编译并运行当前程序 (Ctrl + Enter)";
+    const debug = button("调试", () => send("debug"));
+    debug.id = "debug";
+    debug.title = "从第一条源码语句开始单步调试";
+    const cancel = button("停止", () => terminate("已停止，源码仍然保留。"));
+    cancel.id = "cancel";
+    cancel.hidden = true;
+    toolbar.append(edit, compile, run, debug, cancel);
+    source.querySelector(".bar").after(toolbar);
+    const editor = element("div", undefined, "editor");
+    editor.hidden = true;
+    const gutter = element("div", undefined, "gutter");
+    const input = element("textarea");
+    input.id = "program";
+    input.spellcheck = false;
+    input.wrap = "off";
+    input.autocapitalize = "off";
+    input.setAttribute("aria-label", "编辑 Y 源码");
+    editor.append(gutter, input);
+    byId("lines").before(editor);
+    const prefs = element("details", undefined, "prefs");
+    const consoleInput = element("textarea");
+    consoleInput.id = "stdin";
+    consoleInput.setAttribute("aria-label", "虚拟机标准输入");
+    consoleInput.placeholder = "例如输入一行文字，按回车补上换行符。";
+    consoleInput.spellcheck = false;
+    const limit = element("select");
+    limit.id = "limit";
+    for (const n of [200, 1000, 5000]) limit.add(new Option(n + " 步", n, false, n === 1000));
+    const limitLabel = element("label", "最多执行 ");
+    limitLabel.append(limit);
+    prefs.append(element("summary", "标准输入与指令上限"), consoleInput, limitLabel);
+    const status = element("div", undefined, "lab-status");
+    status.id = "lab-status";
+    status.setAttribute("role", "status");
+    toolbar.after(status);
+    const preview = element("pre", undefined, "lab-preview");
+    preview.hidden = true;
+    status.after(preview);
+    source.querySelector(".source-foot").after(prefs);
+    const draftIndex = lessons.length;
+    const breaks = new Set();
+    let worker, watchdog, loaded, pending;
+    function say(text, kind = "") {
+        preview.hidden = true;
+        status.textContent = text;
+        status.dataset.kind = kind;
+    }
+    const ready = "在本机浏览器编译，首次运行需下载约 14 MB。";
+    const foot = source.querySelector(".source-foot span");
+    const work = document.querySelector(".work");
+    const experiment = byId("experiment");
+    const currentText = () => editor.hidden ? lesson.source : input.value;
+    const isPaused = () => lesson.vm?.paused !== undefined;
+    const dirty = () => !editor.hidden && input.value !== lesson.source;
+    const breakLabel = n => (breaks.has(n) ? "清除" : "设置") + "第 " + n + " 行断点";
+    function showBreaks() {
+        for (const [i, item] of Array.from(gutter.children).entries()) {
+            item.title = breakLabel(i + 1);
+            item.setAttribute("aria-pressed", String(breaks.has(i + 1)));
+            item.setAttribute("aria-label", item.title);
+        }
+        byId("lines").querySelectorAll(".ln").forEach((item, i) => {
+            item.classList.toggle("break", breaks.has(i + 1));
+            item.title = breakLabel(i + 1);
+        });
+        const marks = Array.from(breaks).sort((a, b) => a - b);
+        foot.textContent = marks.length ? "断点在第 " + marks.join("、") + " 行" :
+            (editor.hidden ? "点行号设断点，点代码追踪" : "点行号设断点 · Ctrl + Enter 运行");
+    }
+    function toggleBreak(number) {
+        if (pending) return;
+        if (breaks.has(number)) breaks.delete(number);
+        else breaks.add(number);
+        showBreaks();
+    }
+    byId("lines").addEventListener("click", event => {
+        const number = event.target.closest(".ln");
+        if (!number) return;
+        event.stopPropagation();
+        toggleBreak(Number(number.textContent));
+    }, true);
+    function updateLines() {
+        const count = Math.min(1000, input.value.split("\n").length);
+        for (const n of breaks) if (n > count) breaks.delete(n);
+        while (gutter.childElementCount > count) gutter.lastChild.remove();
+        while (gutter.childElementCount < count) {
+            const n = gutter.childElementCount + 1;
+            gutter.append(button(n, () => toggleBreak(n)));
+        }
+        gutter.scrollTop = input.scrollTop;
+        showBreaks();
+    }
+    function controls() {
+        const busy = !!pending;
+        for (const item of [edit, compile, run, debug, limit, consoleInput, experiment]) item.disabled = busy;
+        input.readOnly = busy;
+        consoleInput.disabled = limit.disabled = busy || isPaused() && !dirty();
+        selector.disabled = busy || dirty();
+        selector.title = dirty() ? "请先编译或撤销编辑，再切换示例" : "切换课堂示例";
+        cancel.hidden = !busy && !isPaused();
+        experiment.hidden = !editor.hidden || !lessons[Number(selector.value)]?.variant;
+        work.classList.toggle("stale", dirty());
+        work.inert = busy || dirty();
+        byId("stages").inert = byId("prev").inert = byId("next").inert = busy || dirty();
+    }
+    function toggleEditor(visible, focus = true) {
+        stop();
+        editor.hidden = !visible;
+        byId("lines").hidden = visible;
+        byId("filename").textContent = visible ? "main.y" : lesson.file;
+        byId("source-position").hidden = visible;
+        if (visible) {
+            input.value = lesson.source;
+            input.scrollTop = 0;
+            input.setSelectionRange(0, 0);
+            if (focus) input.focus();
+            updateLines();
+        }
+        edit.textContent = visible ? "返回源码" : "编辑源码";
+        controls();
+        showBreaks();
+    }
+    input.onscroll = () => { gutter.scrollTop = input.scrollTop; };
+    input.oninput = () => {
+        stop();
+        updateLines();
+        controls();
+        edit.textContent = dirty() ? "撤销编辑" : "返回源码";
+        byId("diagnostic").hidden = dirty() || !byId("diagnostic").textContent;
+        say(dirty() ? "源码已修改，编译后更新右侧视图。" : "源码与上次编译一致。");
+    };
+    input.onkeydown = event => {
+        if (event.isComposing || pending) return;
+        if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
+            event.preventDefault();
+            send("run");
+        } else if (event.key === "Tab" && !event.shiftKey) {
+            event.preventDefault();
+            input.setRangeText("    ", input.selectionStart, input.selectionEnd, "end");
+            input.oninput();
+        }
+    };
+    function pausedMessage(vm) {
+        const row = lesson.ir[vm.paused];
+        const place = row.entry ? "第 " + row.line + " 行" : "PC " + vm.paused;
+        return (vm.reason === "breakpoint" ? "命中断点" : "已暂停") + " · " + place + " 尚未执行当前指令。";
+    }
+    function finishMessage() {
+        const vm = lesson.vm;
+        const problem = lesson.error || vm?.error || vm?.stopped;
+        const missing = vm?.missing?.length ? " 第 " + vm.missing.join("、") + " 行没有可执行语句。" : "";
+        if (problem) say(problem.split("\n")[0].replace("/home/pyodide/", "") + missing, "error");
+        else if (!vm) say("编译通过 · 共 " + lesson.ir.length + " 条 IR 指令。", "success");
+        else if (isPaused()) say(pausedMessage(vm) + missing, "busy");
+        else say("运行结束 · " + vm.steps.length + " 步 · 退出码 " + vm.exit + missing, "success");
+        if (vm?.output) {
+            preview.hidden = false;
+            preview.textContent = "输出  " + vm.output;
+        }
+    }
+    function invalidate() {
+        const vm = lessons[draftIndex]?.vm;
+        if (vm?.paused !== undefined) {
+            delete vm.paused;
+            vm.stopped = "调试已结束，保留此前的执行记录。";
+        }
+    }
+    function terminate(text, error = false) {
+        clearTimeout(watchdog);
+        stop();
+        worker?.terminate();
+        worker = null;
+        loaded = false;
+        pending = null;
+        invalidate();
+        controls();
+        say(text, error ? "error" : "");
+        if (stage === 4) draw();
+    }
+    function received({ data }) {
+        if (data.status) {
+            say(data.status, "busy");
+            if (data.ready) {
+                loaded = true;
+                clearTimeout(watchdog);
+                watchdog = setTimeout(() => terminate("运行超过 30 秒，已停止。请缩小示例后重试。", true), 30000);
+            }
+            return;
+        }
+        clearTimeout(watchdog);
+        if (data.error) {
+            terminate("无法完成操作 · " + data.error + "。可重试或切换到课堂示例。", true);
+            return;
+        }
+        const { lesson: result, update } = data.result;
+        pending = null;
+        if (result) {
+            if (!lessons[draftIndex]) selector.add(new Option("我的程序", draftIndex));
+            lessons[draftIndex] = result;
+            selector.value = String(draftIndex);
+            choose(draftIndex, false, result.vm ? 4 : 1);
+            if (result.error) {
+                toggleEditor(true);
+                if (result.focus) {
+                    const rows = input.value.split("\n");
+                    const start = rows.slice(0, result.focus - 1).reduce((n, s) => n + s.length + 1, 0);
+                    input.setSelectionRange(start, start + (rows[result.focus - 1]?.length || 0));
+                    input.scrollTop = (result.focus - 3) * 26;
+                }
+            }
+        } else {
+            const events = lesson.vm.steps;
+            if (events.length !== update.start) return terminate("运行记录不匹配，请重新运行。", true);
+            update.steps.forEach((event, i) => {
+                if (!visits.has(event.pc)) visits.set(event.pc, []);
+                visits.get(event.pc).push(events.length + i + 1);
+            });
+            lesson.vm = { ...update, steps: events.concat(update.steps) };
+            step = lesson.vm.steps.length;
+            const messages = [...lesson.warnings, update.error, update.stopped].filter(Boolean);
+            byId("diagnostic").hidden = !messages.length;
+            byId("diagnostic").textContent = messages.join("\n");
+            go(4);
+        }
+        controls();
+        finishMessage();
+    }
+    function send(action) {
+        if (pending) return;
+        stop();
+        const resume = ["step", "line", "continue"].includes(action);
+        if (resume && (!worker || !isPaused())) return;
+        const message = { action, breaks: Array.from(breaks) };
+        if (!resume) {
+            message.source = currentText();
+            if (!message.source.trim()) return say("请输入 Y 源码。", "error");
+            if (message.source.length > 32768 || message.source.split("\n").length > 1000 || consoleInput.value.length > 8192) {
+                return say("课堂程序最多 1000 行、32768 个字符，标准输入最多 8192 个字符。", "error");
+            }
+            message.stdin = consoleInput.value;
+            message.limit = Number(limit.value);
+            invalidate();
+        }
+        pending = action;
+        controls();
+        say(loaded ? "正在处理…" : "正在加载浏览器运行环境，首次约 14 MB…", "busy");
+        watchdog = setTimeout(() => terminate("加载超时，请检查网络后重试。", true), 90000);
+        try {
+            if (!worker) {
+                worker = new Worker(workerURL, { type: "module" });
+                worker.onmessage = received;
+                worker.onerror = () => terminate("加载失败，请检查网络或换用新版浏览器后重试。", true);
+            }
+            worker.postMessage(message);
+        } catch (error) {
+            terminate(error.message, true);
+        }
+    }
+    liveLab = {
+        source: currentText,
+        editing: () => !editor.hidden,
+        resume: send,
+        selected(index) {
+            if (index !== draftIndex) {
+                breaks.clear();
+                consoleInput.value = "";
+                say(loaded ? "编译器已就绪。点击编辑源码，试试自己的程序。" : ready);
+            } else finishMessage();
+            toggleEditor(false);
+            return index === draftIndex ? lesson.vm?.steps.length || 0 : 0;
+        }
+    };
+    liveLab.selected(Number(selector.value));
+}
 </script>
 </body>
 </html>

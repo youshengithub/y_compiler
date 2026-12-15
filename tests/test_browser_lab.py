@@ -1,0 +1,110 @@
+"""Browser-facing compiler protocol and VM suspension, independent of a browser install."""
+
+import json
+from pathlib import Path
+import unittest
+from zipfile import ZipFile
+
+from browser_lab.session import Lab
+from src.learn import build_lesson
+from src.vm.runner import Runner
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class BrowserLabTests(unittest.TestCase):
+    def setUp(self):
+        self.lab = Lab()
+        self.addCleanup(lambda: self.lab.vm and self.lab.vm.close())
+
+    def ask(self, action, **args):
+        return json.loads(self.lab.handle(json.dumps({"action": action, **args})))
+
+    def test_compilation_does_not_run_and_source_is_data(self):
+        source = 'text s="🍐</script>";\nint c;\nc=in();\nout(c);'
+        lesson = self.ask("compile", source=source)["lesson"]
+        self.assertNotIn("vm", lesson)
+        self.assertIn("native_runtime.h", lesson["c"])
+        self.assertTrue(lesson["tree"]["nodes"])
+        self.assertEqual(lesson["source"], source)
+        self.assertIsNone(self.lab.vm)
+        self.assertEqual(self.ask("run", source=source, stdin="梨")["lesson"]["vm"]["output"], "梨")
+
+    def test_breakpoint_before_first_instruction_and_repeated_input(self):
+        source = "int c;\nc=in();\nout(c);\nc=in();\nout(c);"
+        vm = self.ask("debug", source=source, stdin="甲乙")["lesson"]["vm"]
+        self.assertEqual((vm["steps"], vm["paused"]), ([], 0))
+        machine = self.lab.vm.machine
+        first = self.ask("continue", breaks=[4])["update"]
+        self.assertIs(machine, self.lab.vm.machine)
+        self.assertEqual(first["output"], "甲")
+        self.assertEqual(first["steps"][-1]["next"], first["paused"])
+        last = self.ask("continue")["update"]
+        self.assertEqual(last["output"], "甲乙")
+        self.assertEqual(last["start"], len(first["steps"]))
+        self.assertEqual(last["exit"], 0)
+        self.assertIsNone(self.lab.vm.machine)
+        with self.assertRaises(ValueError):
+            self.ask("step")
+
+    def test_breakpoints_and_steps_match_uninterrupted_execution(self):
+        path = ROOT / "examples/lesson_loop.y"
+        expected = build_lesson(path, run=True)["vm"]
+        vm = self.ask("run", source=path.read_text(encoding="utf8"), breaks=[1, 5])["lesson"]["vm"]
+        self.assertEqual(vm["missing"], [1])
+        self.assertEqual(vm["reason"], "breakpoint")
+        events = vm["steps"]
+        self.assertEqual(len(events), 6)
+        for action, count in [("step", 7), ("line", 9), ("continue", 15), ("continue", 24), ("continue", 34)]:
+            update = self.ask(action, breaks=[5])["update"]
+            self.assertEqual(update["start"], len(events))
+            events.extend(update["steps"])
+            self.assertEqual(len(events), count)
+        self.assertEqual(update["output"], "6")
+        self.assertEqual(events, expected["steps"])
+
+    def test_run_limit_is_cumulative_and_new_program_releases_old_frame(self):
+        source = "int i=1;\nwhile(i){i=1;}"
+        vm = self.ask("debug", source=source, limit=3)["lesson"]["vm"]
+        self.assertIn("paused", vm)
+        self.ask("step")
+        last = self.ask("continue")["update"]
+        self.assertEqual(last["start"] + len(last["steps"]), 3)
+        self.assertIn("上限", last["stopped"])
+        self.ask("debug", source=source)
+        previous = self.lab.vm
+        self.assertIn("error", self.ask("compile", source="int x=;")["lesson"])
+        self.assertIsNone(previous.machine)
+        self.assertIsNone(self.lab.vm)
+        self.assertEqual(self.ask("run", source="outnum(42);")["lesson"]["vm"]["output"], "42")
+
+    def test_pause_then_runtime_fault(self):
+        self.ask("debug", source="int zero=0;\noutnum(9/zero);")
+        update = self.ask("continue")["update"]
+        self.assertIn("division by zero", update["error"])
+        self.assertNotIn("paused", update)
+        self.assertIsNone(self.lab.vm.machine)
+
+    def test_browser_disallows_system_and_external_calls(self):
+        from browser_lab.session import BrowserVM
+        for opcode, argument in [("HOST", 138), ("HOST", 127), ("NCALL", "fn"), ("FCALL", "fn")]:
+            with self.subTest(opcode=opcode, argument=argument):
+                vm = BrowserVM(10, "", [], "run")
+                result = vm.replay("NOP\n", [("NOP", ()), (opcode, (argument,))], {}, {}, {}, [])
+                self.assertIn(opcode, result["stopped"])
+                self.assertEqual(len(result["steps"]), 1)
+                self.assertIsNone(result["exit"])
+        self.assertEqual(Runner(verbose=False).RUN("EXIT 12"), 12)
+
+    def test_published_assets_are_complete(self):
+        folder = ROOT / "docs/lab"
+        with ZipFile(folder / "compiler.zip") as package:
+            self.assertIsNone(package.testzip())
+            self.assertTrue({"src/frontend/grammar.txt", "lib/stdio.y", "browser_lab/session.py",
+                             "src/vm/runner.py", "src/learn.py"}.issubset(package.namelist()))
+        self.assertEqual((folder / "pyodide/pyodide.asm.wasm").read_bytes()[:4], b"\0asm")
+        page = (ROOT / "docs/learn.html").read_text(encoding="utf8")
+        self.assertIn("worker-src 'self'", page)
+        self.assertIn("lab/worker.mjs?v=", page)
+        self.assertNotIn("__LAB_VERSION__", page)
