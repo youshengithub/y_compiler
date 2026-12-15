@@ -60,10 +60,20 @@ class _Recorder(Runner):
         registers = {name: str(int(self.memory[index])) for name, index in REGISTERS.items()}
         top = max(0, min(self.max_memory, self.memory[REGISTERS["ESP"]]))
         scope_pc = self.previous_pc if next_pc is None else next_pc
-        values = []
+        values, arrays = [], {}
         for name, variable in self.debug_scope_variables(scope_pc).items():
             if len(values) == 24:
                 break
+            if isinstance(variable, DebugArray) and not variable.indirect and variable.kind == "int":
+                # Show whole small arrays, including cells below the 16-slot stack preview.
+                if len(arrays) < 3 and len(variable.shape) == 1 and 0 < variable.shape[0] <= 12:
+                    selection = self.debug_selection(scope_pc, name)
+                    if selection is not None:
+                        start = selection.base + variable.slot
+                        end = start + variable.shape[0]
+                        if 0 <= start and end <= top:
+                            arrays[name] = [str(int(n)) for n in self.memory[start:end]]
+                continue
             if isinstance(variable, DebugArray) or getattr(variable, "shape", ()):
                 continue
             try:
@@ -84,6 +94,8 @@ class _Recorder(Runner):
             "memory": [str(int(value)) for value in self.memory[max(0, top - 16):top]],
             "written": min(self.output.tell(), 8192),
         })
+        if arrays:
+            self.events[-1]["arrays"] = arrays
         self.previous_pc = None
 
     def _run(self, lines, instructions, resources, coverage_hits):
@@ -231,6 +243,17 @@ def _lesson_pair(topic, spec, max_steps, inputs):
 
     original = compile_example(text)
     variant = compile_example(text.replace(spec.before, spec.after, 1))
+    if spec.algorithm:
+        trace = spec.algorithm
+        for item in (original, variant):
+            markers = [i for i, line in enumerate(item["source"].splitlines(), 1) if trace.anchor in line]
+            if len(markers) != 1:
+                raise ValueError(f"{path.name}: expected one line matching {trace.anchor!r}")
+            pc = next((i for i, row in enumerate(item["ir"]) if row.get("entry")
+                       and row["line"] == markers[0] and row["code"].startswith(trace.opcode)), None)
+            if pc is None:
+                raise ValueError(f"{path.name}: cannot locate algorithm step at line {markers[0]}")
+            item["algorithm"] = dict(trace._asdict(), key=spec.key, pc=pc)
     if spec.failure:
         phase, expected = spec.failure
         error = variant.get("error") if phase == "compile" else variant.get("vm", {}).get("error")

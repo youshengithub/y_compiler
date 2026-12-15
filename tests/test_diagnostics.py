@@ -188,7 +188,17 @@ class CompilerLessonTests(unittest.TestCase):
             "copy": ("5 7", "5 5"),
             "swap": ("8 3", "8 8"),
             "search": ("2", "-1"),
+            "binary": ("1", "-1"),
+            "pairs": ("0 3", "-1"),
+            "bubble": ("1 2 4 5", "5 4 2 1"),
+            "insertion": ("4", "0"),
+            "merge": ("LRLRRL", "LRRLRL"),
+            "prefix": ("8", "0"),
+            "window": ("11", "9"),
+            "stairs": ("13", "5"),
             "gcd": ("4", "5"),
+            "power": ("32", "64"),
+            "bfs": ("3", "1"),
             "defer": ("321", "231"),
             "catch": ("4", "-2"),
             "syntax": ("9", None),
@@ -204,7 +214,14 @@ class CompilerLessonTests(unittest.TestCase):
             lessons = self.export(directory)
         self.assertEqual([lesson["key"] for lesson in lessons], list(expected))
         self.assertEqual(len({lesson["title"] for lesson in lessons}), len(expected))
-        self.assertEqual(len({lesson["topic"] for lesson in lessons}), 6)
+        self.assertEqual(len({lesson["topic"] for lesson in lessons}), 7)
+        hits = {
+            "search": (3, 4), "binary": (2, 3), "pairs": (2, 4),
+            "bubble": (6, 6), "insertion": (3, 3), "merge": (6, 6),
+            "prefix": (5, 5), "window": (4, 5), "stairs": (5, 3),
+            "gcd": (3, 2), "power": (4, 4), "bfs": (5, 5),
+        }
+        self.assertEqual({entry["key"] for entry in lessons if entry["topic"] == "算法"}, hits.keys())
         for lesson in lessons:
             key = lesson["key"]
             self.assertIn(lesson["stage"], range(6))
@@ -224,6 +241,36 @@ class CompilerLessonTests(unittest.TestCase):
                     self.assertTrue(case["tree"]["nodes"] and case["ir"] and case["c"])
                     self.assertEqual(case["vm"]["exit"], 0)
                     self.assertEqual(case["vm"]["output"], output)
+                    if key in hits:
+                        trace = case["algorithm"]
+                        self.assertEqual(trace["key"], key)
+                        self.assertTrue(trace["time"] and trace["space"] and trace["group"])
+                        frames = [s for s in case["vm"]["steps"] if s["pc"] == trace["pc"]]
+                        self.assertEqual(len(frames), hits[key][i])
+                        for event in frames:
+                            names = {name for name, _, _ in event["values"]}
+                            self.assertLessEqual(set(trace["watch"].split()), names)
+                            self.assertLessEqual(trace["pointers"].keys(), event.get("arrays", {}).keys())
+
+    def test_algorithm_frames_preserve_state_before_and_after_writes(self):
+        from src.learn import bundled_lessons
+
+        items = {item["key"]: item for item in bundled_lessons(1000, set()) if "algorithm" in item}
+
+        def frames(case):
+            return [s for s in case["vm"]["steps"] if s["pc"] == case["algorithm"]["pc"]]
+
+        binary = frames(items["binary"]["variant"])
+        self.assertEqual([next(v for n, _, v in s["values"] if n == "mid") for s in binary], ["3", "5", "4"])
+        bubble = frames(items["bubble"])
+        self.assertEqual(bubble[0]["arrays"]["items"], ["5", "1", "4", "2"])
+        self.assertEqual(bubble[1]["arrays"]["items"], ["1", "5", "4", "2"])
+        self.assertEqual(frames(items["stairs"])[-1]["arrays"]["ways"], list("112358") + ["13"])
+        self.assertEqual([s["registers"]["EAX"] for s in frames(items["gcd"])], ["8", "4", "0"])
+        for case in (items["merge"], items["merge"]["variant"]):
+            self.assertEqual(case["vm"]["steps"][-1]["arrays"]["merged"], list("124456"))
+        self.assertEqual(frames(items["bfs"])[-1]["arrays"]["dist"], list("01123"))
+        self.assertEqual(frames(items["bfs"]["variant"])[-1]["arrays"]["dist"], list("01121"))
 
     def test_custom_source_does_not_execute_by_default_and_escapes_html(self):
         with work_directory("yc-learn-") as directory:

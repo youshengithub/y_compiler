@@ -32,6 +32,41 @@ header { background: white; border-bottom: 1px solid var(--edge); }
 .writing #course { display: none; }
 #course button { padding: 5px 10px; font-size: 13px; white-space: nowrap; }
 #open-catalog { background: var(--light); border-color: #d8d1ff; color: var(--accent); font-weight: 600; }
+#open-algorithms { color: var(--jade); background: #edf9f6; border-color: #bee5dd; font-weight: 600; }
+#catalog.algorithms #catalog-results { grid-template-columns: repeat(2,minmax(0,1fr)); }
+.catalog-entry small { margin-left: auto; color: var(--jade); white-space: nowrap; }
+#algorithm-board { padding: 13px 15px; margin-bottom: 16px; background: #f7f9fe; border: 1px solid #dce2f2; border-radius: 12px; }
+#algorithm-board:has(.algorithm-data:empty):not(:has(.algorithm-title)) { display: none; }
+.algorithm-title,.round-controls,.round-values,.bfs-layers,.bfs-layers div { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.algorithm-title strong { font-size: 15px; margin-right: auto; }
+.algorithm-title span { font-size: 12px; color: #435571; background: #e9eef9; border-radius: 5px; padding: 2px 6px; }
+.round-controls { margin: 10px 0; font-size: 13px; }
+.round-controls button { font-size: 13px; padding: 4px 9px; }
+#prev-round,#next-round { font: 19px/21px var(--code); }
+#play-rounds { color: white; background: var(--jade); border-color: var(--jade); }
+#last-round { margin-left: auto; }
+.array-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.array-row + .array-row { margin-top: 6px; }
+.array-row > strong { font-size: 13px; width: 4em; overflow-wrap: anywhere; }
+.array-cells { display: flex; gap: 5px; flex: 1; overflow-x: auto; }
+.array-cell { display: flex; flex-direction: column; justify-content: end; align-items: center; gap: 3px; flex: 1; min-width: 44px; padding: 5px 3px; background: white; border: 1px solid var(--edge); border-radius: 7px; font: 14px/1.25 var(--code); }
+.array-cell b { font-size: 18px; }
+.array-cell small { font-size: 11px; color: #65728c; }
+.array-cell.in-range { border-color: #b5c5ea; background: #f0f4ff; }
+.array-cell.inactive { color: #7f8ca2; background: #ecf0f6; border-style: dashed; }
+.array-cell.pointed { background: #eee9ff; color: #4931ad; border-color: #a998ed; }
+.array-cell.pointed small:last-child { color: #4931ad; font-weight: 600; }
+.array-cell.updated { box-shadow: inset 0 -3px var(--jade); }
+.array-cell.updated b { color: var(--jade); }
+.array-bar { background: #92a4cc; width: 42%; border-radius: 4px 4px 1px 1px; }
+.pointed .array-bar { background: var(--accent); }
+.round-values { font-size: 13px; margin-top: 9px; }
+.round-values span,.round-values strong { background: white; padding: 2px 7px; border: 1px solid var(--edge); border-radius: 6px; }
+.round-values strong { color: var(--jade); white-space: pre-wrap; }
+.algorithm-data .call-trail,.bfs-layers { margin: 10px 0 0; }
+.bfs-layers div { padding: 4px 7px; border-radius: 8px; background: #e6f5f1; color: #056356; gap: 4px; }
+.bfs-layers b { font: 600 14px/24px var(--code); background: white; width: 24px; text-align: center; border-radius: 50%; }
+.bfs-layers .current { color: white; background: var(--jade); }
 #chapter { font-size: 14px; font-weight: 600; white-space: nowrap; }
 #objective { font-size: 14px; color: var(--sub); flex: 1; }
 #course #observe { border: 0; color: var(--jade); }
@@ -222,6 +257,18 @@ footer { padding: 20px 0 30px; gap: 15px; flex-wrap: wrap; }
   .wrap { width: 94%; }
 }
 @media (max-width: 560px) {
+  #catalog.algorithms #catalog-results { grid-template-columns: minmax(0,1fr); }
+  #catalog.algorithms .catalog-entry { font-size: 13px; gap: 5px; padding: 6px 3px; }
+  #algorithm-board { padding: 10px; }
+  .algorithm-title strong { flex-basis: 100%; }
+  .round-controls { gap: 5px; }
+  .round-controls button { padding: 4px 6px; }
+  .array-row { display: block; }
+  .array-cell { min-width: 36px; }
+  .array-cells { gap: 3px; }
+  #course #chapter { order: 3; white-space: normal; }
+  #course #objective { flex-basis: 100%; }
+  #course .course-nav { margin-left: auto; }
   #catalog-results { grid-template-columns: minmax(0,1fr); padding: 12px; }
   #course-search { order: 3; flex-basis: 100%; margin-left: 0; }
   #chapter { font-size: 13px; }

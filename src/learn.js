@@ -50,6 +50,7 @@ let compact = true;
 let wholeTree = false;
 let allIr = false;
 let speed = 1;
+let playingRounds = false;
 let liveLab;
 const folded = new Set();
 
@@ -142,13 +143,14 @@ function onLine(address) {
     const row = lesson.ir[address];
     return row?.entry && row.line === selectedLine;
 }
-function choose(index, variant = false, nextStage = 1, result = null) {
+function choose(index, variant = false, nextStage = null, result = null) {
     stop();
     selector.value = String(index);
     const original = lessons[index];
     const sample = variant ? original.variant : original;
     lesson = result ?? sample;
     if (result) {
+        lesson.algorithm = sample.algorithm;
         if (!result.error) lesson.focus = sample.focus;
         if (result.error || result.vm?.error) lesson.expectedError = sample.expectedError;
     }
@@ -210,6 +212,7 @@ function choose(index, variant = false, nextStage = 1, result = null) {
     showCourse(index, original, variant);
     folded.clear();
     step = liveLab?.selected(index, !!result) ?? 0;
+    if (original.key && lesson.algorithm && !result) step = visits.get(lesson.algorithm.pc)?.[0] ?? 0;
     compact = true;
     wholeTree = false;
     watched = null;
@@ -217,7 +220,7 @@ function choose(index, variant = false, nextStage = 1, result = null) {
     markSource(lesson.focus ?? lesson.types[0]?.line ?? anchors.keys().next().value ?? 1);
     selectedNode = null;
     pc = anchors.get(selectedLine)?.[0] ?? null;
-    go(lesson.error && !tree ? 0 : nextStage);
+    go(lesson.error && !tree ? 0 : nextStage ?? (lesson.algorithm ? 4 : 1));
 }
 function go(index, address) {
     stop();
@@ -591,7 +594,9 @@ function nativeView() {
 function stop() {
     clearInterval(timer);
     timer = null;
+    playingRounds = false;
     if (byId("play")) byId("play").textContent = "播放";
+    if (byId("play-rounds")) byId("play-rounds").textContent = "播放关键步";
 }
 function play() {
     if (timer) {
@@ -615,6 +620,154 @@ function stepSource() {
     }
     showStep(end);
 }
+// These are visits to a real instruction, not a second implementation of the algorithm.
+function algorithmBoard() {
+    const { algorithm, vm } = lesson;
+    if (!algorithm && !vm.steps.some(event => event.arrays)) return null;
+    const board = element("section");
+    board.id = "algorithm-board";
+    board.setAttribute("aria-label", algorithm ? "算法关键步与数据变化" : "数组变化");
+    const data = element("div", undefined, "algorithm-data");
+    const hits = visits.get(algorithm?.pc) || [];
+    const end = vm.steps.length;
+    const controls = element("div", undefined, "round-controls");
+    const count = element("span", "", "mono");
+    const jump = target => { stop(); showStep(target); };
+    const next = () => hits.find(at => at > step) ?? end;
+    const previous = button("‹", () => jump(hits.findLast(at => at < step) ?? 0));
+    const advance = button("›", () => jump(next()));
+    previous.id = "prev-round";
+    advance.id = "next-round";
+    previous.setAttribute("aria-label", "上一个关键步");
+    advance.setAttribute("aria-label", "下一个关键步");
+    const play = button("播放关键步", () => {
+        if (timer) { stop(); return; }
+        if (step >= end || step < hits[0]) showStep(hits[0]);
+        play.textContent = "暂停";
+        playingRounds = true;
+        timer = setInterval(() => showStep(next()), 1200 / speed);
+    });
+    play.id = "play-rounds";
+    const finish = button(vm.paused === undefined ? "看结果" : "回到暂停", () => jump(end));
+    finish.id = "last-round";
+    if (algorithm) {
+        const heading = element("div", undefined, "algorithm-title");
+        if (algorithm.custom) {
+            heading.append(element("strong", "我的程序"), element("span", "跟踪第 " + lesson.ir[algorithm.pc].line + " 行"));
+        } else {
+            heading.append(element("strong", curriculum[Number(selector.value)].title),
+                element("span", "最坏时间 " + algorithm.time),
+                element("span", "额外空间 " + algorithm.space));
+        }
+        controls.append(previous, count, advance, play, finish);
+        board.append(heading, controls);
+        controls.hidden = !hits.length;
+    }
+    board.append(data);
+    board.update = (event, before) => {
+        const round = hits.filter(at => at <= step).length;
+        const complete = step === end && vm.exit !== undefined && vm.exit !== null;
+        const atHit = round && step === hits[round - 1];
+        if (algorithm) {
+            previous.disabled = step === 0;
+            advance.disabled = finish.disabled = step === end;
+            count.textContent = algorithm.action + " " + round + " / " + hits.length;
+        }
+        data.replaceChildren();
+        if (!event) {
+            data.append(element("p", "还没有执行第一条指令。", "sub"));
+            return;
+        }
+        const vars = new Map(event.values.map(([name, , value]) => [name, value]));
+        const compare = atHit && round > 1 ? vm.steps[hits[round - 2] - 1] : before;
+        for (const [name, values] of Object.entries(event.arrays || {})) {
+            const row = element("div", undefined, "array-row");
+            row.append(element("strong", name, "mono"));
+            const pointers = (algorithm?.pointers[name] || "").split(" ").filter(key => vars.has(key));
+            const bars = ["bubble", "insertion"].includes(algorithm?.key) && name === "items" &&
+                values.every(value => Number(value) >= 0);
+            const scale = Math.max(1, ...values.map(Number));
+            const cells = element("div", undefined, "array-cells");
+            values.forEach((value, index) => {
+                const tag = pointers.filter(key => vars.get(key) === String(index)).join("·");
+                const cell = element("div", undefined, "array-cell");
+                const old = compare?.arrays?.[name]?.[index];
+                if (old !== undefined && old !== value) {
+                    cell.classList.add("updated");
+                    cell.title = "原值 " + old + " → " + value;
+                }
+                if (tag) cell.classList.add("pointed");
+                if (algorithm?.key === "bfs" && name === "queue" && atHit &&
+                    (index < Number(vars.get("head")) || index >= Number(vars.get("tail")))) {
+                    cell.classList.add("inactive");
+                    cell.title = index < Number(vars.get("head")) ? "已出队" : "尚未入队";
+                }
+                if (name === "items" && algorithm && (
+                        vars.has("low") && index >= Number(vars.get("low")) && index <= Number(vars.get("high")) ||
+                        vars.has("left") && index >= Number(vars.get("left")) && index <= Number(vars.get("right")))) {
+                    cell.classList.add("in-range");
+                }
+                cell.append(element("small", "[" + index + "]"));
+                if (bars) {
+                    const bar = element("div", undefined, "array-bar");
+                    bar.style.height = 4 + 29 * Math.max(0, Number(value)) / scale + "px";
+                    cell.append(bar);
+                }
+                cell.append(element("b", value));
+                if (pointers.length) cell.append(element("small", tag || "\u00a0"));
+                cells.append(cell);
+            });
+            row.append(cells);
+            data.append(row);
+        }
+        if (!algorithm) return;
+        const readout = element("div", undefined, "round-values");
+        for (const key of algorithm.watch.split(" ")) {
+            if (vars.has(key)) readout.append(element("span", key + " = " + vars.get(key), "mono"));
+        }
+        if (atHit && !algorithm.custom && algorithm.key === "gcd") {
+            readout.append(element("strong", vars.get("a") + " % " + vars.get("b") + " = " + event.registers.EAX));
+        }
+        if (atHit && !algorithm.custom && algorithm.key === "stairs") {
+            const i = Number(vars.get("i")), ways = event.arrays.ways;
+            readout.append(element("strong", ways[i - 1] + " + " + ways[i - 2] + " = " + ways[i]));
+        }
+        if (complete) readout.append(element("strong", "输出 " + vm.output));
+        if (readout.childElementCount) data.append(readout);
+        if (atHit && algorithm.key === "bfs" && event.arrays?.dist && event.arrays?.queue) {
+            const layers = new Map();
+            event.arrays.dist.forEach((distance, vertex) => {
+                if (distance === "-1") return;
+                if (!layers.has(distance)) layers.set(distance, []);
+                layers.get(distance).push(vertex);
+            });
+            const levels = element("div", undefined, "bfs-layers");
+            for (const distance of [...layers.keys()].sort((a, b) => a - b)) {
+                const level = element("div");
+                level.append(element("small", "第 " + distance + " 层"));
+                for (const v of layers.get(distance)) {
+                    level.append(element("b", v, String(v) === vars.get("u") ? "current" : ""));
+                }
+                levels.append(level);
+            }
+            data.append(levels);
+        }
+        if (atHit && (algorithm.key === "gcd" || algorithm.key === "power")) {
+            const trail = element("div", undefined, "call-trail");
+            hits.slice(Math.max(0, round - 8), round).forEach(at => {
+                const frame = vm.steps[at - 1];
+                const label = frame.values.filter(([name]) => algorithm.watch.split(" ").includes(name))
+                    .map(([name, , value]) => name + "=" + value).join("  ");
+                const item = button(label, () => jump(at), "mini mono");
+                if (at === step) item.setAttribute("aria-current", "step");
+                trail.append(item);
+            });
+            data.append(trail);
+        }
+    };
+    return board;
+}
+
 function replay() {
     if (!lesson.vm) {
         const body = element("div", undefined, "content");
@@ -654,7 +807,10 @@ function replay() {
     for (const rate of [0.5, 1, 2, 4]) speedControl.add(new Option(rate + "×", rate, false, rate === speed));
     speedControl.onchange = () => {
         speed = Number(speedControl.value);
-        if (timer) { stop(); play(); }
+        if (!timer) return;
+        const control = byId(playingRounds ? "play-rounds" : "play");
+        stop();
+        control.click();
     };
     const back = button("上一步", () => { stop(); showStep(step - 1); });
     back.id = "back";
@@ -677,8 +833,10 @@ function replay() {
     grid.append(list, state);
     const history = element("div");
     history.id = "history";
+    const board = algorithmBoard();
+    if (board) body.append(board);
     body.append(controls);
-    if (curriculum[Number(selector.value)]) {
+    if (curriculum[Number(selector.value)] && !lesson.algorithm) {
         const calls = element("div", undefined, "call-trail");
         calls.append(element("span", "调用顺序", "sub"));
         lesson.vm.steps.forEach((event, i) => {
@@ -710,6 +868,7 @@ function showStep(index) {
     });
     byId("back").disabled = !step;
     const pending = step === vm.steps.length && vm.paused !== undefined;
+    byId("algorithm-board")?.update(event, before);
     if (vm.paused !== undefined) {
         byId("view-title").textContent = pending ? "VM 调试 · 已暂停" : "VM 调试 · 回看记录";
         byId("explanation").textContent = pending
@@ -823,6 +982,8 @@ byId("prev").onclick = () => go(stage - 1);
 byId("next").onclick = () => go((stage + 1) % stages.length);
 const selector = byId("lesson");
 const curriculum = lessons.filter(item => item.key);
+const algorithms = curriculum.filter(item => item.algorithm);
+byId("open-algorithms").hidden = !algorithms.length;
 const catalog = byId("catalog");
 const search = byId("course-search");
 const groups = new Map();
@@ -839,14 +1000,16 @@ const number = n => String(n + 1).padStart(2, "0");
 function showCourse(index, original, variant) {
     byId("course").hidden = !original.key;
     if (!original.key) return;
-    byId("chapter").textContent = original.topic;
+    byId("chapter").textContent = original.algorithm?.group || original.topic;
     byId("objective").textContent = original.hint;
     byId("ordinal").textContent = number(index) + " / " + curriculum.length;
     byId("prev-lesson").disabled = index === 0;
     byId("next-lesson").disabled = index === curriculum.length - 1;
-    byId("observe").textContent = "看" + stages[original.stage][0] + " →";
+    byId("observe").textContent = original.algorithm ? "看算法步骤 →" : "看" + stages[original.stage][0] + " →";
     byId("observe").onclick = () => {
-        if (original.stage === 4 && lesson.vm) step = lesson.vm.steps.length;
+        if (original.stage === 4 && lesson.vm) {
+            step = visits.get(original.algorithm?.pc)?.[0] ?? lesson.vm.steps.length;
+        }
         go(original.stage);
     };
     const challenge = byId("challenge");
@@ -883,12 +1046,16 @@ function filterCatalog() {
     const query = search.value.trim().toLowerCase();
     const sections = new Map();
     curriculum.forEach((item, i) => {
-        const fields = [item.topic, item.title, item.key, item.hint, item.question, item.source, number(i)];
+        const focused = catalog.classList.contains("algorithms");
+        if (focused && !item.algorithm) return;
+        const group = focused ? item.algorithm.group : item.topic;
+        const fields = [item.topic, item.title, item.key, item.hint, item.question, item.source, number(i),
+            item.algorithm?.group || "", item.algorithm?.time || ""];
         if (!fields.some(field => field.toLowerCase().includes(query))) return;
-        if (!sections.has(item.topic)) {
+        if (!sections.has(group)) {
             const section = element("section");
-            section.append(element("h3", item.topic));
-            sections.set(item.topic, section);
+            section.append(element("h3", group));
+            sections.set(group, section);
             container.append(section);
         }
         const entry = button(undefined, () => {
@@ -896,21 +1063,32 @@ function filterCatalog() {
             choose(i);
         }, "catalog-entry");
         entry.append(element("span", number(i)), element("strong", item.title));
+        if (focused) entry.append(element("small", item.algorithm.time, "mono"));
         entry.title = item.hint;
         if (Number(selector.value) === i) entry.setAttribute("aria-current", "page");
-        sections.get(item.topic).append(entry);
+        sections.get(group).append(entry);
     });
     if (!sections.size) container.append(element("p", "没有匹配的课程。可以试试「递归」或「数组」。", "hint"));
     container.scrollTop = 0;
 }
-byId("open-catalog").onclick = () => {
+function openCatalog(focused) {
     stop();
     search.value = "";
-    byId("catalog-title").textContent = "课程目录 · " + curriculum.length + " 课";
+    catalog.classList.toggle("algorithms", focused);
+    byId("catalog-title").textContent = focused ? "算法专题 · " + algorithms.length + " 课" : "课程目录 · " + curriculum.length + " 课";
     filterCatalog();
     catalog.showModal();
+    if (focused && /^https?:$/.test(location.protocol)) {
+        const previous = location.hash || location.pathname + location.search;
+        history.replaceState(null, "", "#algorithms");
+        catalog.addEventListener("close", () => {
+            if (location.hash === "#algorithms") history.replaceState(null, "", previous);
+        }, { once: true });
+    }
     search.focus();
-};
+}
+byId("open-catalog").onclick = () => openCatalog(false);
+byId("open-algorithms").onclick = () => openCatalog(true);
 search.oninput = filterCatalog;
 byId("close-catalog").onclick = () => catalog.close();
 byId("prev-lesson").onclick = () => choose(Number(selector.value) - 1);
@@ -927,6 +1105,11 @@ byId("save").onclick = () => {
 };
 function openLessonLink() {
     const [key, mode] = location.hash.slice(1).split("/");
+    if (key === "algorithms" && algorithms.length && !new URLSearchParams(location.search).has("write")) {
+        choose(curriculum.indexOf(algorithms[0]));
+        openCatalog(true);
+        return true;
+    }
     const index = curriculum.findIndex(item => item.key === key);
     if (index < 0) return false;
     choose(index, mode === "compare");
@@ -934,5 +1117,6 @@ function openLessonLink() {
 }
 if (!openLessonLink()) choose(0);
 window.addEventListener("hashchange", () => {
+    if (catalog.open) catalog.close();
     if (!selector.disabled && !byId("chooser").hidden) openLessonLink();
 });

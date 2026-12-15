@@ -1,6 +1,6 @@
 # 用 Y 看懂编译器
 
-[直接进入编译实验室](https://youshengithub.github.io/y_compiler/learn.html)。30 课各有两种写法，打开页面就能查看预先生成的对照记录。要改程序，点「编辑源码」。第一次编译时，浏览器从同一网站下载约 14 MB 的运行环境和编译器。随后的编译、执行和调试都在本机进行，源码和输入不会发到服务器。
+[直接进入编译实验室](https://youshengithub.github.io/y_compiler/learn.html)。40 课各有两种写法，打开页面就能查看预先生成的对照记录。要改程序，点「编辑源码」。第一次编译时，浏览器从同一网站下载约 14 MB 的运行环境和编译器。随后的编译、执行和调试都在本机进行，源码和输入不会发到服务器。
 
 ## 课堂目录
 
@@ -10,8 +10,9 @@
 2. **判断与循环**　[及格线与分支](https://youshengithub.github.io/y_compiler/learn.html#branch) · [逻辑与的短路求值](https://youshengithub.github.io/y_compiler/learn.html#short_circuit) · [跳过与提前结束](https://youshengithub.github.io/y_compiler/learn.html#skip) · [嵌套循环与计数](https://youshengithub.github.io/y_compiler/learn.html#nested) · [guard 与提前返回](https://youshengithub.github.io/y_compiler/learn.html#guard)
 3. **数组与文本**　[数组与逐项遍历](https://youshengithub.github.io/y_compiler/learn.html#array) · [数组切片与共享存储](https://youshengithub.github.io/y_compiler/learn.html#slice) · [二维数组的行列布局](https://youshengithub.github.io/y_compiler/learn.html#matrix) · [文本拼接与顺序](https://youshengithub.github.io/y_compiler/learn.html#join) · [Unicode 与文本切片](https://youshengithub.github.io/y_compiler/learn.html#unicode)
 4. **函数与类型**　[引用与独立副本](https://youshengithub.github.io/y_compiler/learn.html#reference) · [同名函数与重载](https://youshengithub.github.io/y_compiler/learn.html#overload) · [泛型函数的实例化](https://youshengithub.github.io/y_compiler/learn.html#generic) · [可变参数与遍历](https://youshengithub.github.io/y_compiler/learn.html#variadic) · [递归与调用深度](https://youshengithub.github.io/y_compiler/learn.html#recursion)
-5. **对象与算法**　[对象状态与方法](https://youshengithub.github.io/y_compiler/learn.html#method) · [数据类与命名复制](https://youshengithub.github.io/y_compiler/learn.html#copy) · [平行赋值与交换](https://youshengithub.github.io/y_compiler/learn.html#swap) · [线性查找与哨兵值](https://youshengithub.github.io/y_compiler/learn.html#search) · [辗转相除求最大公约数](https://youshengithub.github.io/y_compiler/learn.html#gcd)
-6. **错误与调试**　[defer 与清理顺序](https://youshengithub.github.io/y_compiler/learn.html#defer) · [try、catch 与错误传播](https://youshengithub.github.io/y_compiler/learn.html#catch) · [定位语法错误](https://youshengithub.github.io/y_compiler/learn.html#syntax) · [只读变量与语义错误](https://youshengithub.github.io/y_compiler/learn.html#readonly) · [数组越界与运行错误](https://youshengithub.github.io/y_compiler/learn.html#bounds)
+5. **对象与赋值**　[对象状态与方法](https://youshengithub.github.io/y_compiler/learn.html#method) · [数据类与命名复制](https://youshengithub.github.io/y_compiler/learn.html#copy) · [平行赋值与交换](https://youshengithub.github.io/y_compiler/learn.html#swap)
+6. **[算法专题](https://youshengithub.github.io/y_compiler/learn.html#algorithms)**　共 12 课，覆盖查找、排序、区间计算、动态规划、数论与图搜索。见下方[算法课的实验步骤](#算法课的实验步骤)。
+7. **错误与调试**　[defer 与清理顺序](https://youshengithub.github.io/y_compiler/learn.html#defer) · [try、catch 与错误传播](https://youshengithub.github.io/y_compiler/learn.html#catch) · [定位语法错误](https://youshengithub.github.io/y_compiler/learn.html#syntax) · [只读变量与语义错误](https://youshengithub.github.io/y_compiler/learn.html#readonly) · [数组越界与运行错误](https://youshengithub.github.io/y_compiler/learn.html#bounds)
 
 ### 三种讲课方法
 
@@ -20,6 +21,26 @@
 - **判断错误发生在哪一步。** 分发[语法错误](https://youshengithub.github.io/y_compiler/learn.html#syntax/compare)、[语义错误](https://youshengithub.github.io/y_compiler/learn.html#readonly/compare)和[运行错误](https://youshengithub.github.io/y_compiler/learn.html#bounds/compare)这三个链接。让学生分别确认有没有完整的语法树、有没有生成指令、VM 执行到了哪里。先自行修复，再与原例比较。三个对照版特意触发错误，原例都能正常运行。
 
 在网页上切换示例后，可以直接复制地址栏链接。链接中的 `#recursion` 指向原例，`#recursion/compare` 指向对照版。链接只记录课次和版本，学生自己的编辑、断点和标准输入不会包含在内。
+
+## 算法课的实验步骤
+
+点「算法专题」进入独立目录，也可以直接打开下面的任意一课。每课都从第一次关键操作开始。上方的「播放关键步」按算法的动作前进，例如比较相邻元素、写入表格或从队列取出节点。下方的「下一步」只执行一条 VM 指令。两套按钮使用同一份执行记录，随时可以切换。
+
+- **查找与双指针**　[线性查找与哨兵值](https://youshengithub.github.io/y_compiler/learn.html#search) · [二分查找](https://youshengithub.github.io/y_compiler/learn.html#binary) · [双指针求两数之和](https://youshengithub.github.io/y_compiler/learn.html#pairs)
+- **排序与归并**　[冒泡排序](https://youshengithub.github.io/y_compiler/learn.html#bubble) · [插入排序](https://youshengithub.github.io/y_compiler/learn.html#insertion) · [有序归并与稳定性](https://youshengithub.github.io/y_compiler/learn.html#merge)
+- **区间与动态规划**　[前缀和与区间查询](https://youshengithub.github.io/y_compiler/learn.html#prefix) · [滑动窗口求最大和](https://youshengithub.github.io/y_compiler/learn.html#window) · [动态规划爬台阶](https://youshengithub.github.io/y_compiler/learn.html#stairs)
+- **数论与图搜索**　[辗转相除求最大公约数](https://youshengithub.github.io/y_compiler/learn.html#gcd) · [分治与递归快速幂](https://youshengithub.github.io/y_compiler/learn.html#power) · [广度优先搜索 BFS](https://youshengithub.github.io/y_compiler/learn.html#bfs)
+
+紫色格子标出变量当前指向的下标，浅蓝色区域表示还在考察的区间。绿色下划线标记与上个关键步相比发生变化的值。按指令单步时，比较的是前一条指令。数组视图每帧最多显示三个长度不超过 12 的一维整型数组，其他内存仍可通过栈顶预览检查。
+
+1. **预测一次查找。** 在[二分查找](https://youshengithub.github.io/y_compiler/learn.html#binary)中，先记录 `low=0`、`mid=3`、`high=6`。中间值 7 比目标 3 大。请学生画出还可能包含答案的区间，再点右箭头验证。切到[改查 10](https://youshengithub.github.io/y_compiler/learn.html#binary/compare)，依次比较 7、11、9，最后点「看结果」，解释为什么输出 -1。
+2. **分清比较与移动。** [冒泡排序](https://youshengithub.github.io/y_compiler/learn.html#bubble)对四个数做六次相邻比较。停在第一次比较，用「下一步」观察临时变量和两次写入。再看[插入排序](https://youshengithub.github.io/y_compiler/learn.html#insertion)，切成有序输入。输出的 0 只统计右移次数，程序仍需比较相邻元素。最后对比归并的两种写法，记录两个 4 的来源次序。
+3. **先填表，再写递推式。** 在[爬台阶](https://youshengithub.github.io/y_compiler/learn.html#stairs)里先遮住后面的值，从 1、1 开始预测下一格。每一格按最后一步走一级或两级分类。切换到四级台阶只需算到下标 4，尚未使用的格子不参与结果。
+4. **区分队列位置和节点编号。** 在[广度优先搜索](https://youshengithub.github.io/y_compiler/learn.html#bfs)里，`queue[head]` 是本次出队的节点 `u`，`dist[u]` 才是它与起点的距离。队列虚线格子在当前有效区间之外。加入直达边后，再看节点 4 出现在第几层。讨论为何给节点标记距离的时机应在入队时。
+
+时间和额外空间按输入规模增长的最坏情况标注。数组长度通常用 n，归并两段分别用 m、n，图的顶点数用 V，快速幂中的 n 是指数。计数器统计当前输入命中某条关键指令的次数。一次运行无法证明渐近复杂度。前缀和课的时间包含建表，归并空间包含新数组，图搜索使用邻接矩阵，空间栏只计算输入矩阵以外的开销。
+
+想换一组数据时，在课堂页点「编辑源码」，修改数组或目标值，再点「运行 VM」。只要原来的关键语句仍能唯一定位，页面就会按新编译的行号和指令重新定位关键步。修改后的程序不再显示原例的复杂度。如果关键语句也改了，仍可逐行、逐指令调试。
 
 ## 先运行自己的程序
 
@@ -87,7 +108,7 @@ outnum(score);
 
 ## 用本机编译器生成离线报告
 
-在仓库根目录运行下面的命令。第一条把 30 课及对照版放到一个 HTML 文件里，第二条只编译，第三条运行并录制虚拟机，第四条读取项目配置。
+在仓库根目录运行下面的命令。第一条把 40 课及对照版放到一个 HTML 文件里，第二条只编译，第三条运行并录制虚拟机，第四条读取项目配置。
 
 ```sh
 python main.py learn

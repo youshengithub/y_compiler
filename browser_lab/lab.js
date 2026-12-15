@@ -248,6 +248,16 @@ function enableLab() {
             if (!writer && original && result.source === lesson.source) {
                 choose(index, result.source === original.variant.source, result.vm ? 4 : 1, result);
             } else {
+                // A numeric edit or a new input array can change both line numbers and PCs.
+                // Only keep guided stepping if the new program still has the same unique landmark.
+                if (!writer && lesson.algorithm && !result.error) {
+                    const { anchor, opcode } = lesson.algorithm;
+                    const matches = result.source.split("\n").flatMap((line, i) => line.includes(anchor) ? [i + 1] : []);
+                    const pc = result.ir.findIndex(row => row.entry && row.line === matches[0] && row.code.startsWith(opcode));
+                    if (matches.length === 1 && pc >= 0) {
+                        result.algorithm = { ...lesson.algorithm, pc, custom: true };
+                    }
+                }
                 if (!lessons[draftIndex]) selector.add(new Option("我的程序", draftIndex));
                 lessons[draftIndex] = result;
                 if (!writer && location.hash) history.replaceState(null, "", location.pathname + location.search);

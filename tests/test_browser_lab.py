@@ -120,6 +120,16 @@ class BrowserLabTests(unittest.TestCase):
                     self.assertEqual(actual.get("exit"), expected.get("exit"))
                     self.assertEqual(actual["output"], expected["output"])
                     self.assertEqual([s["pc"] for s in actual["steps"]], [s["pc"] for s in expected["steps"]])
+                    if "algorithm" in record:
+                        for a, b in zip(actual["steps"], expected["steps"], strict=True):
+                            self.assertEqual(a.get("arrays"), b.get("arrays"))
+
+    def test_array_snapshots_are_bounded_and_preserve_64_bit_values(self):
+        source = "auto small = [9007199254740993, 3]; int big[13]; small[1] = 8; outnum(small[0]);"
+        steps = self.ask("run", source=source)["lesson"]["vm"]["steps"]
+        self.assertEqual(steps[-1]["arrays"], {"small": ["9007199254740993", "8"]})
+        self.assertTrue(any(s.get("arrays", {}).get("small") == ["9007199254740993", "3"] for s in steps))
+        self.assertFalse(any("big" in s.get("arrays", {}) for s in steps))
 
     def test_published_assets_are_complete(self):
         folder = ROOT / "docs/lab"
@@ -139,6 +149,7 @@ class BrowserLabTests(unittest.TestCase):
 
         homepage = (ROOT / "docs/index.html").read_text(encoding="utf8")
         self.assertIn('href="learn.html?write=1"', homepage)
+        self.assertIn('href="learn.html#algorithms"', homepage)
         page = (ROOT / "docs/learn.html").read_text(encoding="utf8")
         writer = (ROOT / "browser_lab/writer.js").read_text(encoding="utf8")
         self.assertIn(writer, page)

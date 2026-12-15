@@ -4,7 +4,9 @@
 
 Y 是一门面向教学的 C 风格实验语言。打开[在线编辑器](https://youshengithub.github.io/y_compiler/learn.html?write=1)，输入 `outnum(6 * 7);`，按 Ctrl + Enter 就能看到 `42`。点行号设断点，点「调试」逐步观察变量、寄存器和栈内存。点代码还能追到语法规则、类型、IR 指令和生成的 C 代码。编译和运行都在浏览器本地完成，无需安装。
 
-[课堂目录](docs/LEARN.md#课堂目录)收录 6 个主题、30 个实验。试试[短路求值](https://youshengithub.github.io/y_compiler/learn.html#short_circuit)、[递归与调用深度](https://youshengithub.github.io/y_compiler/learn.html#recursion)和[数组越界找错练习](https://youshengithub.github.io/y_compiler/learn.html#bounds/compare)。每课都可以预测输出、改一处代码，再比较执行过程。
+[课堂目录](docs/LEARN.md#课堂目录)收录 7 个主题、40 个实验。试试[短路求值](https://youshengithub.github.io/y_compiler/learn.html#short_circuit)、[递归与调用深度](https://youshengithub.github.io/y_compiler/learn.html#recursion)和[数组越界找错练习](https://youshengithub.github.io/y_compiler/learn.html#bounds/compare)。每课都可以预测输出、改一处代码，再比较执行过程。
+
+[算法专题](https://youshengithub.github.io/y_compiler/learn.html#algorithms)有 12 课。打开[冒泡排序](https://youshengithub.github.io/y_compiler/learn.html#bubble)，点「播放关键步」看每次相邻比较，再切到单条指令观察交换。也可以跟踪[动态规划填表](https://youshengithub.github.io/y_compiler/learn.html#stairs)和[广度优先搜索的队列](https://youshengithub.github.io/y_compiler/learn.html#bfs)。
 
 从仓库运行 `python main.py learn`，用浏览器打开 `output/learn.html`。也可以用 `python main.py learn 路径/程序.y --run` 给自己的程序录制回放。[课堂实验和命令说明](docs/LEARN.md)
 
