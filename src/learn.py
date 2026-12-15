@@ -2,7 +2,6 @@
 
 import argparse
 from io import StringIO
-import json
 from pathlib import Path
 import sys
 from string import Template
@@ -13,7 +12,7 @@ from .frontend.preprocessor import SourceError, read_utf8_source
 from .ir import HOST_SERVICE_IDS, REGISTERS, DebugArray, DebugObject, static_target
 from .native import NativeError, emit_c
 from .parse_tree import _pack_units, _write_report
-from .parse_tree_html import _SCRIPT_TEXT_ESCAPE, _hash
+from .parse_tree_html import _hash, _script_json, viewer_template
 from .project import find_project, load_project, manifest_path
 from .vm.runner import ExecutionError, Runner
 
@@ -277,9 +276,13 @@ def render(lessons, *, web_script="", web_style=""):
     def asset(extension):
         return Path(__file__).with_suffix(extension).read_text(encoding="utf-8")
 
-    style, script = asset(".css") + web_style, asset(".js") + web_script
-    data = json.dumps(lessons, ensure_ascii=False, separators=(",", ":")).translate(_SCRIPT_TEXT_ESCAPE)
+    template, tree_style_hash, tree_script_hash, explain = viewer_template()
+    style = asset(".css") + web_style
+    viewer = explain + "\nconst treeTemplate = " + _script_json(template) + ";"
+    script = asset(".js").replace("/* tree-viewer */", viewer, 1) + web_script
+    data = _script_json(lessons)
     return Template(asset(".html")).substitute(style=style, script=script, data=data,
+                                                tree_style_hash=tree_style_hash, tree_script_hash=tree_script_hash,
                                                 workers="worker-src 'self';" if web_script else "",
                                                 style_hash=_hash(style), script_hash=_hash(script))
 

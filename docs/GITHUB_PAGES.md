@@ -23,3 +23,5 @@ python -m http.server 8000 --bind 127.0.0.1 --directory docs
 示例源码和 VM 输出都在 `index.html` 中。修改示例时，把对应代码复制到一个 `.y` 文件，用 `yc 文件名.y --target vm` 核对输出，再更新网页。浏览器播放预先记录的输出，并提供复制和下载源文件。
 
 首页的安装命令使用 0.1.310 预览版，开发者手册仍链接到附有 PDF 的 0.1.309 预览版。发布新版本后，核对 `index.html` 里的安装命令、课堂功能提示和下载链接。
+
+课堂和命令行导出的树文件复用 src/parse_tree_html.py 模板与 src/parse_tree_explain.js 的节点解读。修改相关 JS、CSS 或 grammar.txt 后，同样运行 browser_lab/build.py，同步更新页面中的内容安全策略哈希。网页预览使用隔离 iframe，导出的 HTML 包含同一份源码和解析报告。

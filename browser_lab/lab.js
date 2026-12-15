@@ -79,6 +79,9 @@ function enableLab() {
     const currentText = () => editor.hidden ? lesson.source : input.value;
     const isPaused = () => lesson.vm?.paused !== undefined;
     const dirty = () => !editor.hidden && input.value !== lesson.source;
+    const treeButton = byId("open-tree");
+    const needsParse = () => writer?.initial || dirty();
+    treeButton.onclick = () => needsParse() ? send("tree") : openTreeFile();
     const breakLabel = n => (breaks.has(n) ? "清除" : "设置") + "第 " + n + " 行断点";
     function showBreaks() {
         for (const [i, item] of Array.from(gutter.children).entries()) {
@@ -120,6 +123,8 @@ function enableLab() {
     }
     function controls() {
         const busy = !!pending;
+        treeButton.disabled = busy || (needsParse() ? !currentText().trim() : !tree);
+        treeButton.title = needsParse() ? "只编译当前源码并查看语法树，不运行程序" : "查看或下载本次编译的语法树和解读";
         for (const item of [edit, compile, run, debug, limit, consoleInput, experiment]) item.disabled = busy;
         input.readOnly = busy;
         consoleInput.disabled = limit.disabled = busy || isPaused() && !dirty();
@@ -240,6 +245,7 @@ function enableLab() {
             return;
         }
         const { lesson: result, update } = data.result;
+        const previewTree = pending === "tree";
         pending = null;
         if (result) {
             writer?.compiled();
@@ -290,13 +296,14 @@ function enableLab() {
         }
         controls();
         finishMessage();
+        if (previewTree && result?.tree) openTreeFile();
     }
     function send(action) {
         if (pending) return;
         stop();
         const resume = ["step", "line", "continue"].includes(action);
         if (resume && (!worker || !isPaused())) return;
-        const message = { action, breaks: Array.from(breaks) };
+        const message = { action: action === "tree" ? "compile" : action, breaks: Array.from(breaks) };
         if (!resume) {
             message.source = currentText();
             if (!message.source.trim()) return say("请输入 Y 源码。", "error");

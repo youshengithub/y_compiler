@@ -1,5 +1,7 @@
 "use strict";
 
+/* tree-viewer */
+
 const lessons = JSON.parse(document.getElementById("lesson-data").textContent);
 const byId = id => document.getElementById(id);
 const view = byId("stage-content");
@@ -313,7 +315,6 @@ function visibleChildren(ids) {
     return result;
 }
 function inspectNode(id) {
-    selectedNode = id;
     const node = tree.nodes[id];
     const match = tree.matches[node.match];
     const line = nodeLine(node);
@@ -321,16 +322,18 @@ function inspectNode(id) {
         markSource(line);
         pc = anchors.get(line)?.[0] ?? null;
     }
+    selectedNode = id;
     const old = view.querySelector('.tree-node[aria-pressed="true"]');
     if (old) old.setAttribute("aria-pressed", "false");
     byId("tree-" + id)?.setAttribute("aria-pressed", "true");
     const heading = element("div", undefined, "row");
     const name = node.name + "  ·  " + (snippet(id) || "隐式节点");
     heading.append(element("strong", name, "mono"));
+    heading.append(button("在文件中查看", openTreeFile, "mini"));
     if (pc !== null && nodeLine(node)) heading.append(button("看对应 IR →", () => go(3), "mini"));
     const place = node.start ? tree.files[node.start[0]] + " 第 " + node.start[1] + " 行" : "解析器补入";
-    const rule = match?.line ? "grammar.txt 第 " + match.line + " 行 · 分支 " + match.alternative : "表达式或内部规则";
-    info.replaceChildren(heading, element("p", place + "  ·  " + rule + "  ·  直接子节点 " + node.groups.flat().length + " 个", "sub"),
+    info.replaceChildren(heading, element("p", explainTreeNode(tree, id, snippet), "tree-reading"),
+        element("p", place + "  ·  " + matchOrigin(match) + "  ·  直接子节点 " + node.groups.flat().length + " 个", "sub"),
         element("pre", match?.rule || node.normalizedRule || "未记录匹配规则", "rule"));
 }
 function syntaxTree() {
@@ -1095,16 +1098,50 @@ byId("prev-lesson").onclick = () => choose(Number(selector.value) - 1);
 byId("next-lesson").onclick = () => choose(Number(selector.value) + 1);
 selector.onchange = () => choose(Number(selector.value));
 byId("chooser").hidden = lessons.length < 2;
-byId("save").onclick = () => {
-    const url = URL.createObjectURL(new Blob([liveLab?.source() ?? lesson.source], { type: "text/plain;charset=utf-8" }));
+function downloadText(name, text, type) {
+    const url = URL.createObjectURL(new Blob([text], { type: type + ";charset=utf-8" }));
     const link = element("a");
-    link.download = liveLab?.editing() ? "main.y" : lesson.file;
+    link.download = name;
     link.href = url;
     link.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+byId("save").onclick = () => downloadText(liveLab?.editing() ? "main.y" : lesson.file,
+    liveLab?.source() ?? lesson.source, "text/plain");
+
+const treeViewer = byId("tree-viewer");
+const treePreview = byId("tree-preview");
+function openTreeFile() {
+    if (!tree) return;
+    stop();
+    const focus = selectedNode ?? tree.nodes.findIndex(node => nodeLine(node) === selectedLine && node.name !== "SENTENCE");
+    const data = { ...tree, sourceName: lesson.file, parsed: lesson.parsed, diagnostic: lesson.error ?? null,
+        focus: focus < 0 ? null : focus };
+    const json = JSON.stringify(data).replace(/[<>&\u2028\u2029]/g,
+        ch => "\\u" + ch.charCodeAt(0).toString(16).padStart(4, "0"));
+    const name = lesson.file.replace(/\.y$/i, "") + ".parse.html";
+    byId("tree-filename").textContent = name;
+    // The preview and the saved report use exactly the same bytes.
+    treePreview.srcdoc = treeTemplate.replace("__Y_TREE_DATA__", () => json);
+    treeViewer.showModal();
+    const original = curriculum[Number(selector.value)];
+    if (original && /^https?:$/.test(location.protocol) && !new URLSearchParams(location.search).has("write")) {
+        const suffix = lesson.source === original.variant.source ? "/compare" : "";
+        history.replaceState(null, "", "#" + original.key + suffix + "/tree");
+    }
+}
+byId("open-tree").onclick = openTreeFile;
+byId("close-tree").onclick = () => treeViewer.close();
+treeViewer.onclose = () => {
+    if (treeViewer.open) return;
+    treePreview.removeAttribute("srcdoc");
+    if (location.hash.endsWith("/tree") && /^https?:$/.test(location.protocol)) {
+        history.replaceState(null, "", location.hash.slice(0, -5));
+    }
 };
+byId("download-tree").onclick = () => downloadText(byId("tree-filename").textContent, treePreview.srcdoc, "text/html");
 function openLessonLink() {
-    const [key, mode] = location.hash.slice(1).split("/");
+    const [key, ...modes] = location.hash.slice(1).split("/");
     if (key === "algorithms" && algorithms.length && !new URLSearchParams(location.search).has("write")) {
         choose(curriculum.indexOf(algorithms[0]));
         openCatalog(true);
@@ -1112,11 +1149,13 @@ function openLessonLink() {
     }
     const index = curriculum.findIndex(item => item.key === key);
     if (index < 0) return false;
-    choose(index, mode === "compare");
+    choose(index, modes.includes("compare"));
+    if (modes.includes("tree") && !new URLSearchParams(location.search).has("write")) openTreeFile();
     return true;
 }
 if (!openLessonLink()) choose(0);
 window.addEventListener("hashchange", () => {
     if (catalog.open) catalog.close();
+    if (treeViewer.open) treeViewer.close();
     if (!selector.disabled && !byId("chooser").hidden) openLessonLink();
 });

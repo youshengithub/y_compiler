@@ -1,8 +1,7 @@
-"""Offline HTML viewer for data emitted by ``yc parse-tree``."""
+"""Offline HTML viewer shared by yc parse-tree and the browser classroom."""
 
 from base64 import b64encode
 from hashlib import sha256
-from html import escape
 import json
 from pathlib import Path
 
@@ -14,70 +13,94 @@ def _hash(text):
     return b64encode(sha256(text.encode("utf-8")).digest()).decode("ascii")
 
 
-def render(source_name, report):
-    style = Path(__file__).with_name("parse_tree_graph.css").read_text(encoding="utf-8")
-    script = Path(__file__).with_name("parse_tree_graph.js").read_text(encoding="utf-8")
-    payload = json.dumps(report, ensure_ascii=False, separators=(",", ":")).translate(_SCRIPT_TEXT_ESCAPE)
-    diagnostic = report["diagnostic"]
-    status = (f'<details class="diagnostic" open><summary>Incomplete parse</summary><pre>{escape(diagnostic)}</pre></details>'
-              if diagnostic is not None else "")
-    return f'''<!doctype html>
-<html lang="en">
+def _script_json(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":")).translate(_SCRIPT_TEXT_ESCAPE)
+
+
+def viewer_template():
+    """Only the JSON data slot changes between files. Both safe hashes stay constant."""
+    base = Path(__file__).parent
+    style = (base / "parse_tree_graph.css").read_text(encoding="utf-8")
+    explain = (base / "parse_tree_explain.js").read_text(encoding="utf-8")
+    grammar = (base / "frontend/grammar.txt").read_text(encoding="utf-8")
+    graph = (base / "parse_tree_graph.js").read_text(encoding="utf-8")
+    script = f'"use strict";\nconst grammarText = {_script_json(grammar)};\n{explain}\n{graph}'
+    style_hash, script_hash = _hash(style), _hash(script)
+    template = f'''<!doctype html>
+<html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'sha256-{_hash(style)}'; script-src 'sha256-{_hash(script)}'; base-uri 'none'; form-action 'none'">
-<title>{escape(source_name)} · Y parse tree</title>
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'sha256-{style_hash}'; script-src 'sha256-{script_hash}'; base-uri 'none'; form-action 'none'">
+<title>Y 语法树</title>
 <style>{style}</style>
 </head>
 <body>
 <header>
-  <h1>Y parse tree</h1>
-  <p>{escape(source_name)} · {len(report["units"])} parsed units · {len(report["nodes"])} nodes</p>
+  <h1>Y 语法树</h1>
+  <p id="summary"></p>
 </header>
 <main>
-  {status}
+  <details class="diagnostic" open hidden><summary>语法识别未完成 · Incomplete parse</summary><pre></pre></details>
+  <nav id="views" aria-label="文件视图">
+    <button data-mode="graph" aria-pressed="true">交互树图</button>
+    <button data-mode="text" aria-pressed="false">文本树</button>
+    <button data-mode="json" aria-pressed="false">节点 JSON</button>
+    <button data-mode="grammar" aria-pressed="false">grammar.txt</button>
+    <button id="download-view" hidden>下载文件</button>
+  </nav>
   <div class="toolbar">
-    <label for="unit">Parsed unit<select id="unit"></select></label>
+    <label for="unit">解析单元<select id="unit"></select></label>
     <div class="search">
-      <label for="query">Find nodes<input type="search" id="query" placeholder="Node, rule, location or #ID" autocomplete="off"></label>
+      <label for="query">查找节点<input type="search" id="query" placeholder="节点、中文名称、源码或 #编号" autocomplete="off"></label>
       <div id="search-popover" hidden>
         <p id="search-status" role="status"></p>
-        <ol id="search-results" aria-label="Search results"></ol>
+        <ol id="search-results" aria-label="搜索结果"></ol>
       </div>
     </div>
-    <div class="controls" role="group" aria-label="Diagram controls">
-      <button id="zoom-out" type="button" aria-label="Zoom out">−</button>
-      <output id="zoom-level" aria-label="Zoom level"></output>
-      <button id="zoom-in" type="button" aria-label="Zoom in">+</button>
-      <button id="fit" type="button">Fit diagram</button>
-      <button id="expand-all" type="button">Expand all</button>
-      <button id="collapse" type="button">Collapse branches</button>
-      <button id="full-tree" type="button" hidden>Return to full tree</button>
+    <div class="controls" role="group" aria-label="图形控制">
+      <button id="zoom-out" type="button" aria-label="缩小">−</button>
+      <output id="zoom-level" aria-label="缩放比例"></output>
+      <button id="zoom-in" type="button" aria-label="放大">+</button>
+      <button id="fit" type="button">适应窗口</button>
+      <button id="expand-all" type="button">全部展开</button>
+      <button id="collapse" type="button">收起分支</button>
+      <button id="full-tree" type="button" hidden>返回整棵树</button>
     </div>
   </div>
   <div class="workspace">
     <section class="diagram-panel" aria-labelledby="diagram-title">
       <div class="panel-header">
-        <div><h2 id="diagram-title">Syntax diagram</h2><p>Click a node to inspect it. Use + to open its children.</p></div>
+        <div><h2 id="diagram-title">语法树</h2><p>点节点查看解读，用 + 和 − 展开或折叠。</p></div>
         <p id="visible-count"></p>
       </div>
-      <div id="viewport" tabindex="0" aria-label="Parse tree graph. Drag empty space to pan. Use arrow keys on a node to navigate.">
+      <div id="viewport" tabindex="0" aria-label="语法树。拖动空白处平移，方向键切换节点。">
         <canvas id="edges" aria-hidden="true"></canvas>
         <div id="scene"></div>
       </div>
       <div class="panel-footer">
-        <span>Drag empty space to pan · Scroll to zoom</span>
-        <span class="legend"><span class="grammar">Grammar</span><span class="expression">Expression</span><span class="selector">Selector</span><span class="implicit">Implicit</span></span>
-        <a class="details-link" href="#inspector">Selected node details ↓</a>
+        <span>拖动平移 · 滚轮缩放</span>
+        <span class="legend"><span class="grammar">语法</span><span class="expression">表达式</span><span class="selector">选择器</span><span class="implicit">补入</span></span>
+        <a class="details-link" href="#inspector">查看解读 ↓</a>
       </div>
     </section>
-    <aside id="inspector" aria-label="Selected node details"></aside>
+    <section id="file-panel" hidden aria-label="文件预览">
+      <h2 id="file-name"></h2>
+      <p id="file-help"></p>
+      <div id="file-lines" tabindex="0"></div>
+    </section>
+    <aside id="inspector" aria-label="节点解读"></aside>
   </div>
-  <noscript>The diagram needs local JavaScript to display nodes.</noscript>
+  <noscript>请开启 JavaScript 查看这份离线报告。</noscript>
 </main>
-<script id="report-data" type="application/json">{payload}</script>
+<script id="report-data" type="application/json">__Y_TREE_DATA__</script>
 <script>{script}</script>
 </body>
 </html>
 '''
+    return template, style_hash, script_hash, explain
+
+
+def render(source_name, report):
+    template, _, _, _ = viewer_template()
+    return template.replace("__Y_TREE_DATA__", _script_json(dict(report, sourceName=source_name)))

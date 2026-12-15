@@ -75,11 +75,127 @@ function utf16Offset(astral, offset) {
 }
 
 function spanText(node, limit = Infinity) {
+    if (!node.span) return "";
     const [first, end] = node.span;
     const unit = report.units[node.unit];
     const clipped = Math.min(end, first + limit);
     return unit.text.slice(utf16Offset(unit.astral, first), utf16Offset(unit.astral, clipped)) + (clipped < end ? "…" : "");
 }
+
+const filePanel = document.getElementById("file-panel");
+const fileLines = document.getElementById("file-lines");
+const saveView = document.getElementById("download-view");
+const diagram = document.querySelector(".diagram-panel");
+const grammarLines = grammarText.trimEnd().split("\n");
+const fileName = report.sourceName || report.units[0].name;
+let mode = "graph";
+document.title = fileName + " · Y 语法树";
+document.getElementById("summary").textContent =
+    fileName + " · " + report.units.length + " 个解析单元 · " + report.nodes.length + " 个节点";
+if (report.diagnostic) {
+    const notice = document.querySelector(".diagnostic");
+    if (report.parsed) notice.querySelector("summary").textContent = "语法识别已完成，后续编译阶段报告了错误";
+    notice.querySelector("pre").textContent = report.diagnostic;
+    notice.hidden = false;
+}
+
+// _pack_units stores each unit in preorder. Cap indentation even for deeply nested input.
+const depth = [];
+const ranges = report.units.map(() => []);
+for (const [id, node] of report.nodes.entries()) {
+    depth[id] = node.parent === null ? 0 : depth[node.parent] + 1;
+    ranges[node.unit].push(id);
+}
+function textRow(id) {
+    const node = report.nodes[id];
+    const sample = node.span ? spanText(node, 58).trim().replace(/\s+/g, " ") : "";
+    return "  ".repeat(Math.min(30, depth[id])) + (depth[id] > 30 ? "… " : "") +
+        "#" + (id + 1) + " " + node.name + (node.start ? "  " + address(node.start, true) : "") +
+        (sample ? "  " + sample : "");
+}
+function viewName() {
+    const base = fileName.replace(/\.y$/i, "");
+    return {text: base + ".parse.txt", json: base + ".parse.json", grammar: "grammar.txt"}[mode];
+}
+function fileView() {
+    const node = report.nodes[selected];
+    const match = report.matches[node?.match];
+    const help = document.getElementById("file-help");
+    document.getElementById("file-name").textContent = viewName();
+    fileLines.replaceChildren();
+    let active;
+    if (mode === "json") {
+        help.textContent = "预览选中节点和它引用的匹配记录。界面 #1 对应 nodes[0]。parent、groups 和 match 都从 0 计数。下载包含整份报告。";
+        const value = node ? {index: selected, node, match, text: node.span ? spanText(node, 400) : undefined}
+            : {unit: unitIndex, roots: currentUnit().roots};
+        fileLines.append(element("pre", JSON.stringify(value, null, 2)));
+    } else if (mode === "grammar") {
+        help.textContent = (match?.line ? "高亮第 " + match.line + " 行。本次选择分支 " + match.alternative + "、展开 " + match.expansion + "。"
+            : "当前节点没有直接匹配的语法行。" + (match ? "来源为" + matchOrigin(match) + "。" : "")) +
+            " $名称$ 引用子规则，# 分隔备选，<…|…> 表示展开选项，@…@ 包住正则表达式。";
+        let branch;
+        for (const [i, line] of grammarLines.entries()) {
+            const row = element("div", undefined, "grammar-line");
+            const code = element("code");
+            row.append(element("span", i + 1), code);
+            if (i + 1 === match?.line) {
+                active = row;
+                // Mirror _grammar_components: name, #-separated alternatives, trailing flags.
+                const start = line.indexOf(":") + 1, end = line.lastIndexOf(":");
+                const rules = line.slice(start, end).split("#");
+                code.append(line.slice(0, start));
+                rules.forEach((rule, n) => {
+                    if (n) code.append("#");
+                    if (n + 1 === match.alternative) {
+                        branch = element("mark", rule);
+                        code.append(branch);
+                    } else code.append(rule);
+                });
+                code.append(line.slice(end));
+            } else code.textContent = line;
+            fileLines.append(row);
+        }
+        if (branch) active = branch;
+    } else {
+        const ids = ranges[unitIndex];
+        const index = Math.max(0, selected - (ids[0] ?? 0));
+        const start = Math.max(0, Math.min(ids.length - 400, index - 160));
+        help.textContent = "缩进表示父子关系。点任意一行查看解读。" +
+            (ids.length > 400 ? "预览所选节点附近的 400 行，搜索可跳转。下载保留全部节点。" : "");
+        for (const id of ids.slice(start, start + 400)) {
+            const row = button(textRow(id), () => reveal(id), "text-line");
+            if (id === selected) active = row;
+            fileLines.append(row);
+        }
+        if (!ids.length) fileLines.append(element("p", "本单元没有已识别的节点。"));
+    }
+    if (active) {
+        active.setAttribute("aria-current", "true");
+        fileLines.scrollTop = active.offsetTop - fileLines.clientHeight / 3;
+        fileLines.scrollLeft = mode === "text" ? Math.max(0, depth[selected] * 15 - 50) : 0;
+    } else fileLines.scrollTop = fileLines.scrollLeft = 0;
+}
+function switchView(next) {
+    mode = next;
+    for (const tab of document.querySelectorAll("[data-mode]")) tab.setAttribute("aria-pressed", String(tab.dataset.mode === mode));
+    diagram.hidden = document.querySelector(".controls").hidden = mode !== "graph";
+    filePanel.hidden = saveView.hidden = mode === "graph";
+    if (mode === "graph") reveal(selected);
+    else {
+        saveView.textContent = {text: "下载文本树", json: "下载完整 JSON", grammar: "下载 grammar.txt"}[mode];
+        showInspector();
+    }
+}
+document.querySelectorAll("[data-mode]").forEach(tab => tab.onclick = () => switchView(tab.dataset.mode));
+saveView.onclick = () => {
+    const content = mode === "json" ? JSON.stringify(report, null, 2) : mode === "grammar" ? grammarText :
+        report.units.map((unit, i) => unit.name + "\n" + ranges[i].map(textRow).join("\n")).join("\n\n");
+    const link = element("a");
+    link.href = URL.createObjectURL(new Blob([content], {type: mode === "json" ? "application/json" : "text/plain;charset=utf-8"}));
+    link.download = viewName();
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+};
 
 function diagramPositions() {
     const result = new Map();
@@ -203,13 +319,22 @@ function showInspector() {
     const count = childIds(id).length;
     const node = report.nodes[id];
     const match = node && report.matches[node.match];
-    const meta = id === sourceRoot ? currentUnit().path : `#${id + 1} · ${count} ${count === 1 ? "child" : "children"}`;
-    inspector.replaceChildren(element("h2", nodeName(id)), element("p", meta, "muted"));
+    if (mode !== "graph") fileView();
+    const meta = id === sourceRoot ? currentUnit().path : "#" + (id + 1) + " · " + count + " 个直接子节点";
+    const role = treeRoles[node?.name];
+    inspector.replaceChildren(element("h2", nodeName(id) + (role ? " · " + role : "")), element("p", meta, "muted"));
+    const note = element("div", undefined, "reading");
+    note.append(element("strong", report.diagnostic && !report.parsed ? "局部匹配解读 · 语法树不完整" : "节点解读"), element("p", node ?
+        explainTreeNode(report, id, i => spanText(report.nodes[i], 40)) :
+        "文件的顶层语句按源码顺序列出。选一个语句，再沿着子节点看它是怎么组成的。"));
+    inspector.append(note);
     const nav = element("div", undefined, "inspector-nav");
     if (id !== sourceRoot) {
         const parent = parentId(id);
-        nav.append(button("Parent · " + nodeName(parent), () => reveal(parent)));
-        if (count && branch !== id) nav.append(button("Focus branch", () => {
+        nav.append(button("上一级 · " + nodeName(parent), () => reveal(parent)));
+        if (mode !== "graph") nav.append(button("在树图中定位", () => switchView("graph")));
+        if (match?.line && mode !== "grammar") nav.append(button("看规则原文", () => switchView("grammar")));
+        if (mode === "graph" && count && branch !== id) nav.append(button("聚焦分支", () => {
             branch = id;
             openNodes().add(id);
             renderDiagram();
@@ -218,32 +343,27 @@ function showInspector() {
             focusCard(id);
         }));
     }
-    if (count) nav.append(button(openNodes().has(id) ? "Collapse children" : "Expand children", () => toggleChildren(id)));
+    if (mode === "graph" && count) nav.append(button(openNodes().has(id) ? "收起子节点" : "展开子节点", () => toggleChildren(id)));
     if (nav.childElementCount) inspector.append(nav);
     if (node) {
         const list = element("dl");
-        if (match?.kind === "grammar") {
-            field(list, "Grammar branch", `${match.component} · grammar.txt:${match.line} · alternative ${match.alternative} · expansion ${match.expansion}`);
-            field(list, "Matched rule", match.rule);
-            if (node.normalizedRule) field(list, "AST rule after normalization", node.normalizedRule);
-        } else {
-            const labels = {expression: "Expression parser", selector: "Selector parser", implicit: "Implicit parser node"};
-            field(list, "Matched by", match ? labels[match.kind] : "Rule information unavailable");
-            if (match) field(list, "Detail", match.rule);
-        }
-        if (node.start) field(list, "Start in source", address(node.start));
-        if (node.end && address(node.end) !== address(node.start)) field(list, "Last character", address(node.end));
-        if (node.span) field(list, "Normalized offsets", `[${node.span[0]}, ${node.span[1]})`);
-        if (node.captures) field(list, "Captured values", JSON.stringify(node.captures));
+        field(list, "匹配来源", matchOrigin(match));
+        if (match?.component) field(list, "规则名", match.component);
+        if (match) field(list, "匹配规则", match.rule);
+        if (node.normalizedRule) field(list, "规范化规则", node.normalizedRule);
+        if (node.start) field(list, "源码起点", address(node.start));
+        if (node.end && address(node.end) !== address(node.start)) field(list, "最后一个字符", address(node.end));
+        if (node.span) field(list, "文本区间", `[${node.span[0]}, ${node.span[1]})`);
+        if (node.captures) field(list, "捕获内容", JSON.stringify(node.captures));
         inspector.append(list);
-        if (node.span) inspector.append(element("h3", "Normalized match"), element("pre", spanText(node) || "Empty match."));
+        if (node.span) inspector.append(element("h3", "预处理后的匹配文本"), element("pre", spanText(node) || "空匹配"));
     }
     if (!count) return;
-    inspector.append(element("h3", "Direct children"));
+    inspector.append(element("h3", "直接子节点"));
     const groups = node?.groups ?? [childIds(id)];
     for (const [index, ids] of groups.entries()) {
         if (!ids.length) continue;
-        if (groups.length > 1) inspector.append(element("p", "Group " + (index + 1), "muted"));
+        if (groups.length > 1) inspector.append(element("p", "第 " + (index + 1) + " 组", "muted"));
         const list = element("ul", undefined, "node-links");
         for (const child of ids) {
             const item = element("li");
@@ -282,7 +402,7 @@ function syncCards(include) {
         item.style.top = y + "px";
         const card = button(undefined, () => select(id), "graph-card");
         const preview = node?.span && spanText(node, 28).replace(/\s+/g, " ");
-        const detail = id === sourceRoot ? "Source · " + childIds(id).length + " top-level nodes"
+        const detail = id === sourceRoot ? childIds(id).length + " 个顶层节点"
             : [`#${id + 1}`, preview || kind || address(node.start, true)].filter(Boolean).join(" · ");
         card.title = [nodeName(id), detail, address(node?.start, true)].filter(Boolean).join(" · ");
         card.append(element("span", nodeName(id), "node-name"), element("span", detail, "node-meta"));
@@ -293,7 +413,7 @@ function syncCards(include) {
         if (childIds(id).length) {
             const isOpen = openNodes().has(id);
             const toggle = button(isOpen ? "−" : "+", () => toggleChildren(id), "node-disclosure");
-            toggle.setAttribute("aria-label", `${isOpen ? "Collapse" : "Expand"} ${nodeName(id)} children`);
+            toggle.setAttribute("aria-label", (isOpen ? "收起 " : "展开 ") + nodeName(id));
             toggle.setAttribute("aria-expanded", String(isOpen));
             item.append(toggle);
         }
@@ -310,7 +430,7 @@ function renderDiagram() {
     if (positions.size <= cardLimit) syncCards(() => true);
     fullTree.hidden = branch === undefined;
     const count = positions.size - Number(positions.has(sourceRoot));
-    visibleCount.textContent = count + " visible " + (count === 1 ? "node" : "nodes");
+    visibleCount.textContent = "显示 " + count + " 个节点";
     showInspector();
     paint();
 }
@@ -333,7 +453,7 @@ function toggleChildren(id) {
     paint();
 }
 
-function reveal(id) {
+function reveal(id, focus = true) {
     const unit = id === sourceRoot ? unitIndex : report.nodes[id].unit;
     if (unit !== unitIndex) branch = undefined;
     unitSelect.value = unitIndex = unit;
@@ -343,10 +463,15 @@ function reveal(id) {
     if (branch !== id && !ancestors.includes(branch)) branch = undefined;
     for (const parent of ancestors) openNodes().add(parent);
     selected = id;
+    if (mode !== "graph") {
+        inspector.scrollTop = 0;
+        showInspector();
+        return;
+    }
     renderDiagram();
     inspector.scrollTop = 0;
     centerOn(id);
-    focusCard(id);
+    if (focus) focusCard(id);
 }
 
 function chooseUnit(index) {
@@ -364,6 +489,7 @@ function chooseUnit(index) {
         }
     }
     initialized.add(index);
+    if (mode !== "graph") return showInspector();
     renderDiagram();
     fitDiagram();
     if (camera.zoom < 0.48) centerOn(selected, 0.72);
@@ -379,7 +505,8 @@ function search() {
     for (const [id, node] of report.nodes.entries()) {
         const match = report.matches[node.match];
         const matches = byId ? id + 1 === Number(text.slice(1))
-            : [node.name, match?.component, match?.rule, address(node.start)].join(" ").toLowerCase().includes(text);
+            : [node.name, treeRoles[node.name], match?.component, match?.rule, address(node.start),
+                node.span && spanText(node, 100)].join(" ").toLowerCase().includes(text);
         if (!matches) continue;
         count++;
         if (count > 50) continue;
@@ -390,10 +517,11 @@ function search() {
         }));
         results.append(entry);
     }
-    status.textContent = count + " matching " + (count === 1 ? "node" : "nodes") + (count > 50 ? " · showing the first 50" : "");
+    status.textContent = "匹配 " + count + " 个节点" + (count > 50 ? " · 显示前 50 个" : "");
 }
 
 for (const [index, unit] of report.units.entries()) unitSelect.add(new Option(unit.name, index));
+unitSelect.closest("label").hidden = report.units.length === 1;
 unitSelect.addEventListener("change", () => chooseUnit(Number(unitSelect.value)));
 query.addEventListener("input", search);
 query.addEventListener("focus", search);
@@ -429,6 +557,10 @@ document.getElementById("collapse").addEventListener("click", () => {
 });
 fullTree.addEventListener("click", () => { branch = undefined; reveal(selected); });
 document.getElementById("fit").addEventListener("click", fitDiagram);
+document.querySelector(".details-link").onclick = event => {
+    event.preventDefault();
+    inspector.scrollIntoView({block: "start"});
+};
 document.getElementById("zoom-out").addEventListener("click", () => zoomBy(1 / 1.24));
 document.getElementById("zoom-in").addEventListener("click", () => zoomBy(1.24));
 
@@ -470,6 +602,16 @@ viewport.addEventListener("keydown", event => {
     if (next !== null && next !== undefined) reveal(next);
 });
 
-new ResizeObserver(paint).observe(viewport);
+let lastWidth = viewport.clientWidth;
+new ResizeObserver(() => {
+    if (viewport.clientWidth && lastWidth !== viewport.clientWidth && positions.has(selected)) {
+        lastWidth = viewport.clientWidth;
+        centerOn(selected, camera.zoom);
+    } else paint();
+}).observe(viewport);
 matchMedia("(prefers-color-scheme: dark)").addEventListener("change", paint);
 chooseUnit(0);
+if (Number.isInteger(report.focus) && report.nodes[report.focus]) {
+    openNodes().add(report.focus);
+    reveal(report.focus, false);
+}

@@ -65,6 +65,29 @@ class BrowserLabTests(unittest.TestCase):
         self.assertEqual(update["output"], "6")
         self.assertEqual(events, expected["steps"])
 
+    def test_tree_export_preserves_unicode_and_distinguishes_incomplete_syntax(self):
+        from src.parse_tree_html import render, viewer_template
+        template, style_hash, script_hash, _ = viewer_template()
+        self.assertEqual(template.count("__Y_TREE_DATA__"), 1)
+        grammar = json.loads(re.search(r"const grammarText = (.*);", template)[1])
+        self.assertEqual(grammar, (ROOT / "src/frontend/grammar.txt").read_text(encoding="utf8"))
+        page = (ROOT / "docs/learn.html").read_text(encoding="utf8")
+        self.assertIn("sha256-" + style_hash, page)
+        self.assertIn("sha256-" + script_hash, page)
+        for source, parsed in [('text s="🍐</script><img>"; int a=1+2*3;', True),
+                               ("int a=1;\nint broken=;", False), ("missing=1;", True)]:
+            with self.subTest(source=source):
+                lesson = self.ask("compile", source=source)["lesson"]
+                self.assertEqual(lesson["parsed"], parsed)
+                self.assertNotIn("vm", lesson)
+                report = dict(lesson["tree"], parsed=parsed, diagnostic=lesson.get("error"))
+                html = render("main.y", report)
+                saved = json.loads(re.search(r'id="report-data" type="application/json">(.*?)</script>', html, re.S)[1])
+                self.assertEqual(saved, dict(report, sourceName="main.y"))
+                self.assertEqual(html.count("</script>"), 2)
+                self.assertNotIn("<img>", html)
+                self.assertNotIn("<script src=", html)
+
     def test_run_limit_is_cumulative_and_new_program_releases_old_frame(self):
         source = "int i=1;\nwhile(i){i=1;}"
         vm = self.ask("debug", source=source, limit=3)["lesson"]["vm"]

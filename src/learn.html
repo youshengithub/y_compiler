@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'sha256-$style_hash'; script-src 'sha256-$script_hash'; $workers base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'sha256-$style_hash' 'sha256-$tree_style_hash'; script-src 'sha256-$script_hash' 'sha256-$tree_script_hash'; frame-src 'self' about:; $workers base-uri 'none'; form-action 'none'">
 <title>Y 编译实验室</title>
 <style>$style</style>
 </head>
@@ -13,6 +13,7 @@
     <h1><span class="logo" aria-hidden="true">Y</span>编译实验室</h1>
     <div class="tools">
       <label id="chooser">课堂示例<select id="lesson" aria-label="切换课堂示例"></select></label>
+      <button id="open-tree" aria-haspopup="dialog">语法树文件</button>
       <button id="save" title="下载当前示例的 Y 源码">下载源码 ↓</button>
     </div>
   </div>
@@ -38,6 +39,14 @@
       <button id="close-catalog" aria-label="关闭目录">关闭</button>
     </div>
     <div id="catalog-results"></div>
+  </dialog>
+  <dialog id="tree-viewer" aria-labelledby="tree-filename">
+    <div class="bar">
+      <h2 id="tree-filename"></h2>
+      <button id="download-tree" class="primary">下载 HTML</button>
+      <button id="close-tree" autofocus>关闭</button>
+    </div>
+    <iframe id="tree-preview" title="语法树文件与节点解读" sandbox="allow-scripts allow-downloads"></iframe>
   </dialog>
   <noscript>请启用 JavaScript，离线浏览这份编译记录。</noscript>
   <div id="diagnostic" role="status" hidden></div>
