@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'sha256-$style_hash'; script-src 'sha256-$script_hash'; base-uri 'none'; form-action 'none'">
+<title>Y 编译实验室</title>
+<style>$style</style>
+</head>
+<body>
+<header>
+  <div class="wrap head">
+    <h1><span class="logo" aria-hidden="true">Y</span>编译实验室</h1>
+    <div class="tools">
+      <label id="chooser">课堂示例<select id="lesson" aria-label="切换课堂示例"></select></label>
+      <button id="save" title="下载当前示例的 Y 源码">下载源码 ↓</button>
+    </div>
+  </div>
+</header>
+<main class="wrap">
+  <nav id="stages" aria-label="编译和运行阶段"></nav>
+  <noscript>请启用 JavaScript，离线浏览这份编译记录。</noscript>
+  <div id="diagnostic" role="status" hidden></div>
+  <div class="desk">
+    <div class="left">
+      <section class="panel source">
+        <div class="bar"><h2><span class="file-icon">Y</span><span id="filename"></span></h2><span id="source-position"></span></div>
+        <div id="lines" aria-label="按源码行查看编译结果"></div>
+        <div class="source-foot"><span>点击行号追踪代码</span><button id="experiment" class="mini" hidden></button></div>
+        <div id="comparison" hidden></div>
+      </section>
+      <section class="panel guide"><h2 id="question"></h2><p id="explanation"></p><div id="challenge"></div></section>
+    </div>
+    <section class="panel work">
+      <div class="bar"><h2 id="view-title"></h2><div id="options"></div></div>
+      <div id="stage-content"></div>
+      <div id="info"></div>
+    </section>
+  </div>
+  <footer><span id="route"></span><div class="tools"><button id="prev">← 上一阶段</button><button class="primary" id="next"></button></div></footer>
+</main>
+<script type="application/json" id="lesson-data">$data</script>
+<script>$script</script>
+</body>
+</html>

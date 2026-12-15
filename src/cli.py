@@ -107,7 +107,7 @@ def compile_source(source, verbose=False, *, symbols=None, variables=None, parse
                    include_dirs=(), warning_handler=None, source_text=None, overlays=None, included_files=None,
                    declaration_types=None, syntax_handler=None, cancelled=None, project=None, debug_type_names=None,
                    selected_overloads=None, debug_byte_types=None, entry_override=None, trim_native=False,
-                   compact_ir=False):
+                   compact_ir=False, track_parse_matches=False):
     if variables is not None and symbols is None:
         symbols = {}
 
@@ -118,7 +118,7 @@ def compile_source(source, verbose=False, *, symbols=None, variables=None, parse
     def new_compiler(track_statements):
         compiler = Compiler(trace=sys.stderr if verbose else None, track_statements=track_statements,
                             track_blocks=blocks is not None, track_declarations=declaration_types is not None,
-                            track_overloads=selected_overloads is not None,
+                            track_overloads=selected_overloads is not None, track_parse_matches=track_parse_matches,
                             cancelled=cancelled, entry=entry, entry_source=entry_source if implicit_entry else None,
                             track_unsafe=trim_native or compact_ir)
         compiler.construct_componets(str(ROOT / FRONTEND_GRAMMAR))

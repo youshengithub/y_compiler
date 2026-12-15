@@ -1,12 +1,16 @@
 # y_compiler
 
-[项目网站与交互示例](https://youshengithub.github.io/y_compiler/) · [下载预览版](https://github.com/youshengithub/y_compiler/releases)
+[编译实验室](https://youshengithub.github.io/y_compiler/learn.html) · [项目网站与交互示例](https://youshengithub.github.io/y_compiler/) · [下载预览版](https://github.com/youshengithub/y_compiler/releases)
+
+Y 是一门面向教学的 C 风格实验语言。打开编译实验室，点一行源码就能追到语法规则、类型、IR 指令和生成的 C 代码。切换到 VM 回放，可以逐步观察变量、寄存器和栈内存。
+
+从仓库运行 `python main.py learn`，用浏览器打开 `output/learn.html`。也可以用 `python main.py learn 路径/程序.y --run` 给自己的程序录制回放。[课堂实验和命令说明](docs/LEARN.md)
 
 [易用性更新与可运行示例](docs/USABILITY.md)介绍 `let`、`guard`、可变参数、分块与滑窗、数值与系统库，以及 `yc doc`。
 
 用 `yc parse-tree` 导出可缩放、可搜索的 HTML 节点图，点开每个节点即可查看匹配的语法分支和子节点。[解析树导出说明](docs/PARSE_TREE.md)
 
-Y 是一门面向原生应用开发的 C 风格实验语言。它希望让已有 C/C++ 库更容易接入，用类型推导和统一工具链减少应用代码、构建配置和项目设置，让开发者可以构建、测试并调试体积小的原生程序。
+Y 也支持原生应用开发。可以接入已有的 C/C++ 库，用类型推导减少重复声明，在同一套工具里构建、测试并调试程序。
 
 编译器接受 Y 源码或文本 IR，可生成 Windows x64、Linux x64 和 Linux ARM64 原生程序，也可用自带的 Python VM 执行 IR。
 

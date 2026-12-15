@@ -1,5 +1,7 @@
 # Y Language Tools
 
+Open a saved Y file and run **Y: Open Compiler Lab** to see preprocessing, syntax, types, IR and native C side by side with the source. **Y: Record VM Replay in Compiler Lab** also runs the file in the teaching VM. Step forward or backward and inspect register values, stack slots and output after each instruction. These commands require a compiler with `yc learn` support.
+
 Open a `.y` file to use completion, signature help, source navigation, the Outline view and compiler diagnostics. Use **Find All References** to locate uses across the workspace or **Rename Symbol** to rename a local variable, parameter, or function declared in the workspace. For debugging, choose **Y VM** and open a Y source file or configure a project in `launch.json`.
 
 While the Y VM is paused, hover to inspect a variable or edit a scalar value in **Variables** or **Watch**. **Loaded Scripts** lists the Y files represented in the running program, including the included source files with executable statements.

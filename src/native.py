@@ -1023,7 +1023,7 @@ def _foreign_wrapper_code(wrappers, c_headers, cpp_imports, binding_locations):
 
 def emit_c(ir, *, instructions=None, locations=None, gui_backend="tk", cpp_imports=None, c_headers=(), native_debug=False,
            binding_locations=None, constant_checks=(), startup_checks=(),
-           segment_size=_SEGMENT_SIZE, segment_threshold=_SEGMENT_THRESHOLD):
+           segment_size=_SEGMENT_SIZE, segment_threshold=_SEGMENT_THRESHOLD, instruction_lines=None):
     """Translate opcodes at build time. Dispatch is only used for dynamic jumps."""
     if instructions is None:
         try:
@@ -1221,6 +1221,8 @@ def emit_c(ir, *, instructions=None, locations=None, gui_backend="tk", cpp_impor
             lowered.insert(0, f"y_pc = {pc};")
         if materialize_pc:
             lowered.insert(1, "y_mem[Y_EIP] = y_pc;")
+        if instruction_lines is not None and lowered:
+            instruction_lines[pc] = lowered
         if location is not None and lowered:
             escaped, line = location
             code.extend([f"#line {line} {escaped}", "        " + " ".join(lowered)])

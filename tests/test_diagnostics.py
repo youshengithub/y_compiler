@@ -122,6 +122,109 @@ class ParseTreeCommandTests(unittest.TestCase):
             self.assertEqual(report["matches"][exported["match"]]["component"], "MODULE_EXPORT")
 
 
+class CompilerLessonTests(unittest.TestCase):
+    def export(self, directory, *args, status=0):
+        output = directory / "课堂.html"
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            code = cli_main(["learn", *map(str, args), "-o", str(output)])
+        self.assertEqual(code, status, stderr.getvalue())
+        html = output.read_text(encoding="utf-8")
+        self.assertEqual(html.count("</script>"), 2)
+        self.assertNotIn("<script src=", html)
+        data = re.search(r'<script type="application/json" id="lesson-data">(.*?)</script>', html, re.S)
+        return json.loads(data[1])
+
+    def test_lessons_connect_real_trees_instructions_and_vm_steps(self):
+        with work_directory("yc-learn-") as directory:
+            expression, loop, function = self.export(directory)
+        self.assertEqual([example["vm"]["output"] for example in (expression, loop, function)], ["7", "6", "8"])
+        self.assertEqual([example["variant"]["vm"]["output"] for example in (expression, loop, function)],
+                         ["9", "15", "14"])
+        self.assertIn("auto score=1+seed*3;", [line["text"] for line in expression["normalized"]])
+        self.assertEqual(expression["types"], [{"name": "score", "line": 5, "kinds": ["int"]}])
+        tree = expression["tree"]
+        mul = next(node for node in tree["nodes"] if node["name"] == "MUL")
+        self.assertEqual(tree["nodes"][mul["parent"]]["name"], "ADD")
+        self.assertIn("precedence", tree["matches"][mul["match"]]["rule"])
+        step = next(event for event in expression["vm"]["steps"] if expression["ir"][event["pc"]]["code"].startswith("MUL "))
+        row = expression["ir"][step["pc"]]
+        self.assertEqual((row["line"], step["registers"]["EAX"]), (5, "6"))
+        self.assertTrue(row["c"])
+        self.assertTrue(all(line in expression["c"] for line in row["c"]))
+        tests = [event for event in loop["vm"]["steps"] if loop["ir"][event["pc"]]["code"].startswith("LE ")]
+        self.assertEqual([event["registers"]["EFG"] for event in tests], ["0", "0", "0", "1"])
+        frames = function["vm"]["steps"]
+        call = next(event for event in frames if function["ir"][event["pc"]]["code"].startswith("CALL "))
+        self.assertEqual(call["frame"], "twice")
+        self.assertEqual(int(call["memory"][int(call["registers"]["EBP"]) - 1]), call["pc"] + 1)
+        self.assertEqual(frames[-1]["frame"], "")
+        self.assertEqual(frames[-1]["written"], 1)
+        self.assertIsNone(frames[-1]["next"])
+
+    def test_custom_source_does_not_execute_by_default_and_escapes_html(self):
+        with work_directory("yc-learn-") as directory:
+            source = directory / "学习 示例.y"
+            source.write_text('text word="梨🍐</script><img>";\nauto n=9007199254740993;\noutnum(n);', encoding="utf-8")
+            with patch.object(Runner, "RUN", side_effect=AssertionError("unexpected execution")):
+                report, = self.export(directory, source)
+            self.assertNotIn("vm", report)
+            self.assertIn("梨🍐</script><img>", report["source"])
+            recorded, = self.export(directory, source, "--run")
+            self.assertEqual(recorded["vm"]["output"], "9007199254740993")
+            self.assertIn("9007199254740993", recorded["vm"]["steps"][-1]["memory"])
+
+    def test_partial_results_and_limits_keep_completed_steps(self):
+        with work_directory("yc-learn-") as directory:
+            source = directory / "partial.y"
+            source.write_text("int good=7;\nint broken=;", encoding="utf-8")
+            report, = self.export(directory, source, status=1)
+            self.assertIn("invalid syntax", report["error"])
+            self.assertTrue(report["tree"]["nodes"])
+            self.assertEqual(report["focus"], 2)
+            source.write_text("int i=1; while(i){i=1;}", encoding="utf-8")
+            report, = self.export(directory, source, "--run", "--max-steps", "7", status=1)
+            self.assertEqual(len(report["vm"]["steps"]), 7)
+            self.assertTrue(report["vm"]["stopped"])
+            source.write_text("int zero=0; outnum(3/zero);", encoding="utf-8")
+            report, = self.export(directory, source, "--run", status=1)
+            self.assertIn("division by zero", report["vm"]["error"])
+            self.assertEqual(report["vm"]["steps"][-1]["next"], report["vm"]["pc"])
+
+    def test_replay_stops_before_input_and_accepts_exact_step_budget(self):
+        with work_directory("yc-learn-") as directory:
+            source = directory / "interactive.y"
+            source.write_text("outnum(7); int ch; ch=in(); outnum(ch);", encoding="utf-8")
+            report, = self.export(directory, source, "--run", status=1)
+            vm = report["vm"]
+            self.assertEqual(vm["output"], "7")
+            self.assertIsNone(vm["exit"])
+            self.assertIn("输入", vm["stopped"])
+            self.assertTrue(report["ir"][vm["steps"][-1]["next"]]["code"].startswith("IN "))
+            source.write_text("outnum(4);", encoding="utf-8")
+            report, = self.export(directory, source, "--run", "--max-steps", "1")
+            self.assertEqual(report["vm"]["exit"], 0)
+            self.assertEqual(report["vm"]["output"], "4")
+
+    def test_project_sources_and_include_protection(self):
+        with work_directory("yc-learn-") as directory:
+            (directory / "yproject.toml").write_text(
+                '[project]\nsource="main.y"\n[modules]\nprovider="helper.y"\n', encoding="utf-8")
+            helper = directory / "helper.y"
+            helper.write_text("export int value(){return 42;}", encoding="utf-8")
+            (directory / "main.y").write_text("import provider as p;\noutnum(p::value());", encoding="utf-8")
+            report, = self.export(directory, "--project", directory, "--run")
+            self.assertEqual(report["vm"]["output"], "42")
+            self.assertTrue(any(not row.get("entry") and row.get("file") == "helper.y" for row in report["ir"]))
+            alias = directory / "alias.html"
+            os.link(helper, alias)
+            stderr = io.StringIO()
+            with redirect_stderr(stderr):
+                self.assertEqual(cli_main(["learn", "--project", str(directory), "-o", str(alias)]), 1)
+            self.assertIn("overwrite the input", stderr.getvalue())
+            self.assertEqual(helper.read_text(encoding="utf-8"), "export int value(){return 42;}")
+
+
 class ParseIsolationTests(unittest.TestCase):
     def test_assertion_uses_the_normalized_condition_when_message_is_omitted(self):
         from src.source_format import format_source

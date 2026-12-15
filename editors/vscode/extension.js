@@ -441,6 +441,40 @@ function activate(context) {
         return task("Run Y Project", project ? ["run"] : ["run", uri.fsPath]);
     }
 
+    async function openCompilerLab(record) {
+        const document = vscode.window.activeTextEditor?.document;
+        if (!document || !isY(document)) {
+            vscode.window.showInformationMessage("Open a saved Y source file to inspect its compilation.");
+            return;
+        }
+        if (document.isDirty && !await document.save()) return;
+        const { command, args, profile, project } = compiler(document.uri);
+        const source = document.uri.fsPath;
+        let directory;
+        try {
+            directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), "yc-lesson-"));
+            const report = path.join(directory, "lesson.html");
+            const flags = [...args, "learn", source, "-o", report];
+            if (profile) flags.push("--build-profile", profile);
+            if (record) flags.push("--run");
+            try {
+                await execute(command, flags, { cwd: project ?? path.dirname(source), windowsHide: true });
+            } catch (error) {
+                // Syntax and VM errors still produce an inspectable partial report.
+                if (error.code !== 1 || !fs.existsSync(report)) throw error;
+            }
+            const html = await fs.promises.readFile(report, "utf8");
+            const panel = vscode.window.createWebviewPanel("y.compilerLab", "Y · " + path.basename(source),
+                vscode.ViewColumn.Beside, { enableScripts: true, localResourceRoots: [] });
+            panel.webview.html = html;
+        } catch (error) {
+            output.appendLine(error.message);
+            vscode.window.showErrorMessage("Y Compiler Lab: " + (error.stderr || error.message).trim().slice(0, 500));
+        } finally {
+            if (directory) await fs.promises.rm(directory, { recursive: true, force: true });
+        }
+    }
+
     async function selectEnvironment() {
         const active = vscode.window.activeTextEditor?.document.uri ?? vscode.workspace.workspaceFolders?.[0]?.uri;
         const { command, baseArgs, project } = compiler(active);
@@ -1002,6 +1036,8 @@ function activate(context) {
         vscode.commands.registerCommand("y.stepOverSource", () => nativeLocals.stepSource("stepOver")),
         vscode.commands.registerCommand("y.stepIntoSource", () => nativeLocals.stepSource("stepInto")),
         vscode.commands.registerCommand("y.stepOutOfSource", () => nativeLocals.stepSource("stepOut")),
+        vscode.commands.registerCommand("y.compilerLab", () => openCompilerLab(false)),
+        vscode.commands.registerCommand("y.compilerLabReplay", () => openCompilerLab(true)),
         vscode.commands.registerCommand("y.runProject", runProject),
         vscode.commands.registerCommand("y.checkEnvironment", () => task("Check Native Toolchain", ["doctor", "--check-native"])),
         vscode.commands.registerCommand("y.checkLocks", () => task("Check Project Locks", ["doctor", "--check-locks"])),

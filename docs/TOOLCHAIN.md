@@ -6,6 +6,8 @@
 
 ## 开始使用
 
+想先看懂编译过程，可以在仓库运行 `python main.py learn`。打开 `output/learn.html`，从同一行源码查看语法树、推导结果、IR 和两条后端路径。[课堂实验指南](LEARN.md)
+
 用 Python 3.11 或更新版本安装发行目录里的 `.whl`。安装完成后，使用 `yc --version` 检查；也可以用 `python -m ycompiler --version` 确认当前 Python 环境中的版本。在 VS Code 扩展视图中选择 **Install from VSIX** 安装同一发行目录里的 `.vsix`。
 
 从空目录开始可以生成一个项目，并分别验证 VM 和本机程序。

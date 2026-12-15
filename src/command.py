@@ -49,6 +49,10 @@ def main(argv=None, *, default_output=Path("output"), announce_native=True):
         from .api_docs import main as generate_docs
 
         return generate_docs(argv[1:])
+    if argv and argv[0] == "learn":
+        from .learn import main as learn
+
+        return learn(argv[1:])
     if argv and argv[0] == "parse-tree":
         from .parse_tree import main as export_parse_tree
 
@@ -87,7 +91,7 @@ def main(argv=None, *, default_output=Path("output"), announce_native=True):
         epilog=("Arguments after -- are passed to the Y program." if run_mode else
                  "Pass a source file for a native executable. Omit it for a complete project application."
                  if build_mode else None if check_mode else
-                     "More commands: yc run, yc build, yc check, yc init, yc test, yc doc, yc parse-tree, yc doctest, yc fmt, yc doctor, yc sync, yc env, yc lib, yc lsp, "
+                     "More commands: yc run, yc build, yc check, yc init, yc test, yc doc, yc learn, yc parse-tree, yc doctest, yc fmt, yc doctor, yc sync, yc env, yc lib, yc lsp, "
                  "yc debug-adapter, yc debug-native, yc bind-header.")
     )
     parser.add_argument("--version", action="version", version=f"y_compiler {__version__}")

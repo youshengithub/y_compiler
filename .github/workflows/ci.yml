@@ -81,6 +81,8 @@ jobs:
           cd output/installed-smoke
           yc --version
           python -P -m ycompiler --version
+          yc learn -o classroom.html
+          grep -Fq 'id="lesson-data"' classroom.html
           yc ../../examples/terminal.y --target ir -o sample.ir
           yc --from-ir sample.ir --target native -o '${{ matrix.executable }}'
           test "$(printf 'Y\n' | './${{ matrix.executable }}')" = 'Enter your name: Hello, Y'

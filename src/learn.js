@@ -1,0 +1,774 @@
+"use strict";
+
+const lessons = JSON.parse(document.getElementById("lesson-data").textContent);
+const byId = id => document.getElementById(id);
+const view = byId("stage-content");
+const info = byId("info");
+const options = byId("options");
+const stages = [
+    ["预处理", "预处理后的源码", "编译器读到了什么？", "预处理器展开宏和包含文件，去掉注释，规范化空白。下方的末端节点来自语法识别器，点击可查看它们的规则。"],
+    ["语法树", "语法树", "表达式是怎么分组的？", "连线表示包含关系。选一个节点，查看它匹配了哪条规则。精简视图隐藏空白和部分单子节点，完整视图保留识别器的原始层次。"],
+    ["语义分析", "类型与作用域", "名字如何对应内存？", "编译器先确定类型，再安排存储位置。全局变量从全局区起点计数，局部变量相对于当前栈帧的基址计数。不同函数可以复用同一个偏移。"],
+    ["中间表示", "IR 指令", "一行源码对应几条指令？", "PC 是从 0 开始的指令编号。浅紫色标出同一行的指令，深紫边框表示当前指令。跳转偏移量加上当前 PC，就是目标位置。"],
+    ["虚拟机", "VM 执行回放", "程序运行时发生了什么？", "下一步执行一条指令，走一行停在同一行的最后一条连续指令。绿色标出本条指令后变化或出现的值。点变量追踪它的变化，点指令看下一次执行。"],
+    ["原生 C", "IR 到 C 代码", "同一条指令如何生成 C？", "原生后端直接翻译同一份 IR。每块显示该指令实际生成的 C 语句。C 编译器再把生成的代码与 Y 运行库编译、链接为原生程序。"]
+];
+const challenges = [
+    ["如果把 1 + seed * FACTOR 改成 (1 + seed) * FACTOR，输出会怎样？", "原式先算 2 × 3，再加 1，得到 7。加括号后先算 1 + 2，再乘 3，得到 9。看 IR 中 MUL 和 ADD 的先后顺序。"],
+    ["循环体执行三次，为什么条件判断会执行四次？", "i 依次取 1、2、3、4。最后一次比较结果为假，JPIF 跳到输出指令。到回放里点选 LE，可以逐次查看每次命中。"],
+    ["参数 n 和全局变量 result 的偏移都是 0，会互相覆盖吗？", "它们的基址不同。执行 CALL 后观察 EBP 和 n 的实际槽号，再看 RET 如何恢复原来的基址。返回地址保存在新栈帧基址的前一个槽。"]
+];
+const opNotes = {
+    ALLOC: "为当前栈帧预留空间。观察栈顶 ESP 的变化。",
+    MOV: "把右边的值写入左边的寄存器或内存槽。", MUL: "把左边的值乘以右边的值，结果写回左边。",
+    ADD: "把两个操作数相加，结果写回左边。", SUB: "从左边减去右边，结果写回左边。",
+    DIV: "用左边的整数除以右边的整数，商向下取整。", MOD: "求余数，结果写回左边。",
+    OUTNUM: "把整数写入输出流。", OUT: "把数值作为 Unicode 码点输出。", TOUT: "输出文本。",
+    PUSH: "把值写入栈顶，再将 ESP 加 1。", POP: "取出栈顶的值并写到目标位置。",
+    FRAME: "在栈上保存调用者的状态，为返回地址留出一个槽，并把 ETP 指向新帧。",
+    CALL: "记录下一条指令的地址，切换 EBP，跳到被调函数。", RET: "恢复调用者的栈顶和基址，跳回保存的返回地址。",
+    JMP: "无条件跳转。", JPIF: "EFG 为 1 时跳转。Y 的比较指令在条件不成立时置 1。",
+    JPNIF: "EFG 为 0 时跳转。Y 的比较指令在条件成立时置 0。",
+    NOP: "空操作。它可以保留可跳转的位置。", EXIT: "结束程序，返回退出码。", TEXT: "把文本常量的句柄写入 EAX。"
+};
+for (const op of ["LE", "GE", "LESS", "GREATER", "EQUAL"]) {
+    opNotes[op] = "比较两个操作数。条件成立时 EFG 为 0，不成立时为 1。";
+}
+const symbols = { ADD: "+", SUB: "−", MUL: "×", DIV: "÷", MOD: "%", EQUAL: "=", DIM: "声明",
+    RETURN: "返回", FUNC: "函数", CALL: "调用", WHILE: "循环", IF: "条件", JUDGE: "比较", OUTNUM: "输出" };
+const wrappers = new Set(["SENTENCE", "VALUE", "OP", "OPN", "UNARY", "COND", "LOGICAL_AND", "COND_ATOM", "FUNCNAME"]);
+let lesson, tree, characters, lines, anchors, visits, selectedLine, selectedNode, pc, step, timer;
+let stage = 1;
+let compact = true;
+let wholeTree = false;
+let allIr = false;
+let speed = 1;
+const folded = new Set();
+
+function element(tag, text, className) {
+    const item = document.createElement(tag);
+    if (text !== undefined) item.textContent = text;
+    if (className) item.className = className;
+    return item;
+}
+function button(text, action, className) {
+    const item = element("button", text, className);
+    item.type = "button";
+    item.addEventListener("click", action);
+    return item;
+}
+function option(text, action, pressed) {
+    const item = button(text, action);
+    if (pressed !== undefined) item.setAttribute("aria-pressed", String(pressed));
+    options.append(item);
+    return item;
+}
+function snippet(id) {
+    const span = tree.nodes[id].span;
+    if (!span) return "";
+    const [start, end] = span;
+    return characters.slice(start, Math.min(end, start + 120)).join("") + (end - start > 120 ? "…" : "");
+}
+function nodeLine(node) {
+    return node.start && node.start[0] === tree.entry ? node.start[1] : null;
+}
+function markSource(line) {
+    if (line !== selectedLine) selectedNode = null;
+    selectedLine = line;
+    const old = byId("lines").querySelector('[aria-pressed="true"]');
+    if (old) old.setAttribute("aria-pressed", "false");
+    const active = byId("lines").children[line - 1];
+    byId("source-position").textContent = active ? "第 " + line + " 行" : "编译器生成";
+    if (active) {
+        active.setAttribute("aria-pressed", "true");
+        reveal(byId("lines"), active);
+    }
+}
+function reveal(box, child) {
+    const bounds = box.getBoundingClientRect();
+    const area = child.getBoundingClientRect();
+    if (area.top < bounds.top || area.bottom > bounds.bottom) {
+        box.scrollTop += area.top - bounds.top - (bounds.height - area.height) / 2;
+    }
+    if (area.left < bounds.left || area.right > bounds.right) {
+        box.scrollLeft += area.left - bounds.left - (bounds.width - area.width) / 2;
+    }
+}
+function codeLine(line) {
+    const fragment = document.createDocumentFragment();
+    const parts = line.split(/(\/\/.*|"(?:\\.|[^"\\])*"|#\w+|\b(?:auto|let|int|text|real|bool|void|if|else|while|for|in|return|true|false|class|struct|const)\b|\b\d+\b|\b\w+(?=\s*\())/g);
+    parts.forEach((part, i) => {
+        if (i % 2 === 0) fragment.append(part);
+        else {
+            let kind = "kw";
+            if (part.startsWith("//")) kind = "comment";
+            else if (/^["\d]/.test(part)) kind = "lit";
+            else if (/^\s*\(/.test(parts[i + 1])) kind = "fn";
+            fragment.append(element("span", part, kind));
+        }
+    });
+    return fragment;
+}
+function selectLine(line) {
+    stop();
+    if (stage === 4 && lesson.vm) {
+        const index = lesson.vm.steps.findIndex(event => {
+            const row = lesson.ir[event.pc];
+            return row.entry && row.line === line;
+        });
+        if (index >= 0) {
+            showStep(index + 1);
+            return;
+        }
+        info.replaceChildren(element("p", "第 " + line + " 行没有已录制的指令。时间轴仍停在上一次查看的位置。", "hint"));
+        return;
+    }
+    markSource(line);
+    selectedNode = null;
+    pc = anchors.get(line)?.[0] ?? null;
+    if (stage === 1) folded.clear();
+    draw();
+}
+function onLine(address) {
+    const row = lesson.ir[address];
+    return row?.entry && row.line === selectedLine;
+}
+function choose(index, variant = false, nextStage = 1) {
+    stop();
+    const original = lessons[index];
+    lesson = variant ? original.variant : original;
+    tree = lesson.tree;
+    characters = Array.from(tree?.units[0].text || "");
+    lines = lesson.source.split("\n");
+    if (lines.at(-1) === "") lines.pop();
+    anchors = new Map();
+    visits = new Map();
+    lesson.ir.forEach((row, i) => {
+        if (!row.entry) return;
+        if (!anchors.has(row.line)) anchors.set(row.line, []);
+        anchors.get(row.line).push(i);
+    });
+    lesson.vm?.steps.forEach((event, i) => {
+        if (!visits.has(event.pc)) visits.set(event.pc, []);
+        visits.get(event.pc).push(i + 1);
+    });
+    const source = byId("lines");
+    source.replaceChildren();
+    lines.forEach((line, i) => {
+        const item = button(undefined, () => selectLine(i + 1), "line");
+        const code = element("span");
+        code.append(codeLine(line));
+        item.append(element("span", i + 1, "ln"), code);
+        item.setAttribute("aria-label", "第 " + (i + 1) + " 行 " + line);
+        source.append(item);
+    });
+    byId("filename").textContent = lesson.file;
+    const experiment = byId("experiment");
+    experiment.hidden = !original.variant;
+    experiment.textContent = variant ? "恢复原例 ↺" : original.experiment;
+    experiment.onclick = () => choose(index, !variant, stage);
+    const comparison = byId("comparison");
+    comparison.hidden = !variant;
+    if (variant && original.vm && lesson.vm) {
+        comparison.replaceChildren(element("strong", "两次编译的差异"));
+        const code = item => item.ir.filter(row => row.entry && row.line === item.focus).map(row => row.code);
+        const before = code(original), after = code(lesson);
+        for (let i = 0; i < Math.max(before.length, after.length); i++) {
+            if (before[i] !== after[i]) comparison.append(element("pre", (before[i] || "∅") + "  →  " + (after[i] || "∅")));
+        }
+        if (!original.vm.stopped && !lesson.vm.stopped) {
+            comparison.append(element("p", "执行步数 " + original.vm.steps.length + " → " + lesson.vm.steps.length +
+                "　输出 " + original.vm.output + " → " + lesson.vm.output));
+        }
+    }
+    const diagnostic = byId("diagnostic");
+    const warnings = [lesson.error, ...lesson.warnings, lesson.vm?.error, lesson.vm?.stopped].filter(Boolean);
+    diagnostic.hidden = warnings.length === 0;
+    diagnostic.textContent = warnings.join("\n");
+    byId("challenge").replaceChildren();
+    if (lessons.length > 1) {
+        const [prompt, answer] = challenges[index];
+        const details = element("details");
+        details.append(element("summary", "查看答案"), answer);
+        byId("challenge").append(element("strong", variant ? "回看原例" : "想一想"), element("p", prompt), details);
+    }
+    folded.clear();
+    step = 0;
+    compact = true;
+    wholeTree = false;
+    watched = null;
+    allIr = false;
+    markSource(lesson.focus ?? lesson.types[0]?.line ?? anchors.keys().next().value ?? 1);
+    selectedNode = null;
+    pc = anchors.get(selectedLine)?.[0] ?? null;
+    go(lesson.error && !tree ? 0 : nextStage);
+}
+function go(index, address) {
+    stop();
+    stage = index;
+    if (address !== undefined) pc = address;
+    if (stage === 4 && lesson.vm && address !== undefined) {
+        step = visits.get(address)?.[0] ?? 0;
+    }
+    const tabs = byId("stages").querySelectorAll(".stage");
+    tabs.forEach((tab, i) => {
+        if (i === stage) tab.setAttribute("aria-current", "step");
+        else tab.removeAttribute("aria-current");
+    });
+    reveal(byId("stages"), tabs[stage]);
+    byId("prev").disabled = stage === 0;
+    byId("next").textContent = stage === stages.length - 1 ? "回到预处理 ↺" : stages[stage + 1][0] + " →";
+    byId("route").textContent = stage > 3 ? "同一份 IR 分别通往虚拟机与原生 C 后端" : "源码  →  前端  →  IR  →  虚拟机 / 原生 C";
+    draw();
+}
+function draw() {
+    view.replaceChildren();
+    info.replaceChildren();
+    options.replaceChildren();
+    const [, title, question, explanation] = stages[stage];
+    byId("view-title").textContent = title;
+    byId("question").textContent = question;
+    byId("explanation").textContent = explanation;
+    if (lesson.error && (stage > 1 || !tree)) {
+        view.append(element("p", "编译在这里之前停止了。根据上方诊断修改源码，再生成一次报告。", "content hint"));
+        return;
+    }
+    [normalization, syntaxTree, semantics, irView, replay, nativeView][stage]();
+}
+function normalization() {
+    const body = element("div", undefined, "content");
+    const expanded = lesson.normalized.filter(row => row.entry && row.line === selectedLine);
+    const before = element("div", undefined, "transform");
+    before.append(element("span", "原始源码", "sub"), element("pre", lines[selectedLine - 1] ?? ""));
+    const after = element("div", undefined, "transform after");
+    after.append(element("span", "交给解析器", "sub"),
+        element("pre", expanded.map(row => row.text).join("") || "这一行没有保留下来的字符"));
+    body.append(before, element("div", "↓", "down"), after);
+    const words = element("div", undefined, "tokens");
+    tree.nodes.forEach((node, id) => {
+        if (nodeLine(node) !== selectedLine || node.groups.some(group => group.length) || !snippet(id).trim()) return;
+        const item = button(undefined, () => {
+            selectedNode = id;
+            compact = false;
+            folded.clear();
+            go(1);
+        }, "token");
+        item.append(element("strong", snippet(id)), element("small", node.name, "mono"));
+        words.append(item);
+    });
+    if (words.childElementCount) body.append(element("h3", "解析器识别出的末端节点"), words);
+    const full = element("details");
+    full.append(element("summary", "展开完整的规范化文本"), element("pre", tree.units[0].text, "rule"));
+    body.append(full);
+    view.append(body);
+    info.append(element("p", "每一行按预处理器保留的来源位置分组。宏展开后，原来的列号可能无法还原。", "hint"));
+}
+function branchRoot() {
+    const ids = new Set();
+    tree.nodes.forEach((node, id) => {
+        if (nodeLine(node) !== selectedLine || (node.name !== "SENTENCE" && node.parent !== null)) return;
+        let parent = node.parent;
+        while (parent !== null) {
+            if (ids.has(parent)) return;
+            parent = tree.nodes[parent].parent;
+        }
+        ids.add(id);
+    });
+    if (ids.size) return [...ids];
+    let id = tree.nodes.findIndex(node => nodeLine(node) === selectedLine);
+    if (id < 0) return [];
+    while (tree.nodes[id].parent !== null && tree.nodes[id].name !== "SENTENCE") id = tree.nodes[id].parent;
+    return [id];
+}
+function visibleChildren(ids) {
+    const result = [];
+    for (let id of ids) {
+        let node = tree.nodes[id];
+        while (compact && wrappers.has(node.name) && node.groups.flat().length === 1) {
+            id = node.groups.flat()[0];
+            node = tree.nodes[id];
+        }
+        if (!compact || node.name !== "EMPTY") result.push(id);
+    }
+    return result;
+}
+function inspectNode(id) {
+    selectedNode = id;
+    const node = tree.nodes[id];
+    const match = tree.matches[node.match];
+    const line = nodeLine(node);
+    if (line) {
+        markSource(line);
+        pc = anchors.get(line)?.[0] ?? null;
+    }
+    const old = view.querySelector('.tree-node[aria-pressed="true"]');
+    if (old) old.setAttribute("aria-pressed", "false");
+    byId("tree-" + id)?.setAttribute("aria-pressed", "true");
+    const heading = element("div", undefined, "row");
+    const name = node.name + "  ·  " + (snippet(id) || "隐式节点");
+    heading.append(element("strong", name, "mono"));
+    if (pc !== null && nodeLine(node)) heading.append(button("看对应 IR →", () => go(3), "mini"));
+    const place = node.start ? tree.files[node.start[0]] + " 第 " + node.start[1] + " 行" : "解析器补入";
+    const rule = match?.line ? "grammar.txt 第 " + match.line + " 行 · 分支 " + match.alternative : "表达式或内部规则";
+    info.replaceChildren(heading, element("p", place + "  ·  " + rule + "  ·  直接子节点 " + node.groups.flat().length + " 个", "sub"),
+        element("pre", match?.rule || node.normalizedRule || "未记录匹配规则", "rule"));
+}
+function syntaxTree() {
+    const diagram = element("div", undefined, "diagram");
+    const forest = element("div", undefined, "forest");
+    diagram.append(forest);
+    view.append(diagram);
+    option("精简", () => { compact = true; draw(); }, compact);
+    option("完整", () => { compact = false; draw(); }, !compact);
+    option(wholeTree ? "当前行" : "全文", () => { wholeTree = !wholeTree; draw(); });
+    option("全部展开", () => { folded.clear(); draw(); });
+    const roots = visibleChildren(wholeTree ? tree.units[0].roots : branchRoot());
+    if (!roots.length) {
+        forest.append(element("p", "这一行没有语法节点。试试点击其他源码行。", "hint"));
+        return;
+    }
+    const pending = roots.map(id => ({ id, parent: forest })).reverse();
+    while (pending.length) {
+        const { id, parent } = pending.pop();
+        const node = tree.nodes[id];
+        const children = visibleChildren(node.groups.flat());
+        const branch = element("div", undefined, "branch");
+        const box = element("div", undefined, "node-box");
+        const card = button(undefined, () => inspectNode(id), "tree-node");
+        card.id = "tree-" + id;
+        if (nodeLine(node) === selectedLine) card.dataset.currentLine = "true";
+        card.dataset.kind = children.length ? (symbols[node.name] ? "operator" : "grammar") : "literal";
+        card.append(element("strong", [node.name, symbols[node.name]].filter(Boolean).join("  ")),
+            element("small", snippet(id) || "∅"));
+        box.append(card);
+        branch.append(box);
+        parent.append(branch);
+        if (!children.length) continue;
+        const closed = folded.has(id);
+        const toggle = button(closed ? "+" : "−", () => {
+            if (closed) folded.delete(id);
+            else folded.add(id);
+            selectedNode = id;
+            draw();
+            byId("tree-" + id).nextSibling.focus({ preventScroll: true });
+        }, "fold");
+        toggle.setAttribute("aria-expanded", String(!closed));
+        toggle.setAttribute("aria-label", (closed ? "展开 " : "折叠 ") + node.name);
+        box.append(toggle);
+        if (closed) continue;
+        const container = element("div", undefined, "children");
+        branch.append(container);
+        for (const child of children.reverse()) pending.push({ id: child, parent: container });
+    }
+    const first = forest.querySelector(".tree-node[data-current-line]");
+    const preferred = forest.querySelector(".tree-node[data-current-line][data-kind=operator]");
+    const chosen = byId("tree-" + selectedNode) || preferred || first;
+    if (chosen) {
+        inspectNode(Number(chosen.id.slice(5)));
+        reveal(diagram, chosen);
+    } else {
+        info.append(element("p", "当前行没有可见的语法节点。请选择其他源码行，或展开折叠的分支。", "hint"));
+    }
+}
+function table(labels, rows) {
+    const box = element("div", undefined, "stage-table");
+    const grid = element("table");
+    const header = grid.createTHead().insertRow();
+    for (const label of labels) header.append(element("th", label));
+    const body = grid.createTBody();
+    for (const cells of rows) {
+        const row = body.insertRow();
+        for (const cell of cells) {
+            const td = row.insertCell();
+            td.append(cell);
+        }
+    }
+    box.append(grid);
+    return box;
+}
+function semantics() {
+    const body = element("div", undefined, "content");
+    const chooseLine = line => button("第 " + line + " 行", () => selectLine(line), "mini" + (line === selectedLine ? " selected" : ""));
+    body.append(element("h3", "编译器推导出的类型"));
+    if (lesson.types.length) {
+        body.append(table(["源码", "变量名", "推导结果"], lesson.types.map(item =>
+            [chooseLine(item.line), item.name, element("span", item.kinds.join(" / "), "chip")])));
+    } else body.append(element("p", "入口文件没有需要记录的推导声明。", "hint"));
+    if (lesson.calls.length) {
+        body.append(element("h3", "重载选择"), table(["调用位置", "匹配的声明"], lesson.calls.map(call =>
+            [chooseLine(call.line), call.targets.join("、")])));
+    }
+    body.append(element("h3", "调试符号与内存布局"));
+    if (lesson.layout.length) {
+        body.append(table(["变量", "类型", "作用域", "槽偏移"], lesson.layout.map(item =>
+            [item.name, item.type, item.scope || "全局", "+" + item.slot])));
+    } else body.append(element("p", "这里没有可见的变量。", "hint"));
+    view.append(body);
+    info.append(element("p", "槽号以 Y 虚拟机的 64 位单元为单位。调试符号记录了布局，变量的运行值要在执行后观察。", "hint"));
+}
+
+function describe(address, vmStep) {
+    const row = lesson.ir[address];
+    if (!row) {
+        info.replaceChildren(element("p", "这行没有对应的 IR 指令。选择一条指令，查看它的来源和作用。", "hint"));
+        return;
+    }
+    const op = row.code.split(/\s/)[0];
+    const heading = element("div", undefined, "row");
+    heading.append(element("strong", "PC " + address + "   " + row.code, "mono"));
+    const hits = visits.get(address) || [];
+    if (stage === 3 && hits.length) {
+        heading.append(button("回放这条指令 →", () => go(4, address), "mini"));
+    }
+    if (stage === 3 && lesson.ir[row.target]) {
+        heading.append(button("跳到 PC " + row.target, () => {
+            const target = lesson.ir[row.target];
+            markSource(target.entry ? target.line : null);
+            go(3, row.target);
+        }, "mini"));
+    }
+    if (stage === 4 && hits.length > 1) {
+        const i = hits.indexOf(step);
+        heading.append(button("第 " + (i + 1) + " / " + hits.length + " 次命中 ↻", () => {
+            stop();
+            showStep(hits[(i + 1) % hits.length]);
+        }, "mini"));
+    }
+    info.replaceChildren(heading);
+    if (opNotes[op]) info.append(element("p", opNotes[op], "hint"));
+    const detail = [];
+    if (row.file) detail.push(row.file + " 第 " + row.line + " 行");
+    if (row.scope) detail.push(row.scope);
+    if (row.target !== undefined) detail.push("目标 PC " + row.target);
+    if (vmStep) detail.push(vmStep.next === null ? "程序结束" : "下一条 PC " + vmStep.next);
+    else if (lesson.vm) detail.push("录制中执行 " + hits.length + " 次");
+    info.append(element("p", detail.join("  ·  "), "sub"));
+}
+function instructionList(mode) {
+    const grid = element("div", undefined, "list");
+    const inVm = mode === "vm";
+    const native = mode === "native";
+    const filtered = !allIr && !inVm && lesson.ir.length > 80 && anchors.size;
+    if (!inVm && lesson.ir.length > 80 && anchors.size) {
+        option(allIr ? "只看入口文件" : "全部指令", () => { allIr = !allIr; draw(); });
+    }
+    lesson.ir.forEach((row, i) => {
+        if (filtered && !row.entry && pc !== i) return;
+        const item = button(undefined, () => {
+            if (inVm) {
+                stop();
+                const hits = visits.get(i);
+                if (hits) showStep(hits.find(hit => hit > step) ?? hits[0]);
+                else info.replaceChildren(element("p", "此次录制没有执行 PC " + i + "。", "hint"));
+                return;
+            }
+            pc = i;
+            markSource(row.entry ? row.line : null);
+            highlightInstructions(grid);
+            describe(i);
+        }, native ? "c-row" : "ir-row");
+        item.dataset.pc = i;
+        if (native) {
+            item.append(element("b", "PC " + i + "  ·  " + row.code),
+                element("pre", row.c?.join("\n") || "没有单独生成 C 语句"));
+        } else {
+            const [op, ...args] = row.code.split(/\s+/);
+            const code = element("span");
+            code.append(element("b", op), " " + args.join(" "));
+            item.append(element("span", i, "pc"), code);
+            if (!inVm) {
+                const location = row.file ? (row.entry ? "第 " + row.line + " 行" : row.file + " · " + row.line) : "—";
+                if (lesson.vm) item.append(element("span", "×" + (visits.get(i)?.length ?? 0), "hits"));
+                item.append(element("span", location, "loc"));
+            }
+        }
+        grid.append(item);
+    });
+    return grid;
+}
+function highlightInstructions(grid) {
+    for (const item of grid.children) {
+        const i = Number(item.dataset.pc);
+        item.classList.toggle("related", onLine(i));
+        item.setAttribute("aria-pressed", String(pc === i));
+        if (pc === i) reveal(grid, item);
+    }
+    const canvas = view.querySelector(".jumps");
+    if (canvas) drawJumps(canvas, grid);
+}
+function irView() {
+    options.append(element("span", lesson.ir.length + " 条指令", "sub"));
+    const list = instructionList("ir");
+    view.append(list);
+    if (lesson.ir.some(item => item.target !== undefined)) {
+        const canvas = element("canvas", undefined, "jumps");
+        canvas.setAttribute("aria-hidden", "true");
+        list.classList.add("with-jumps");
+        view.prepend(canvas);
+        list.addEventListener("scroll", () => drawJumps(canvas, list));
+        resizeObserver.observe(view);
+    }
+    highlightInstructions(list);
+    describe(pc);
+}
+const resizeObserver = new ResizeObserver(() => {
+    const canvas = view.querySelector(".jumps");
+    if (canvas) drawJumps(canvas, view.querySelector(".list"));
+});
+function drawJumps(canvas, list) {
+    const scale = window.devicePixelRatio || 1;
+    const width = 50;
+    const height = list.clientHeight;
+    canvas.width = width * scale;
+    canvas.height = height * scale;
+    canvas.style.height = height + "px";
+    const ctx = canvas.getContext("2d");
+    ctx.scale(scale, scale);
+    const top = list.getBoundingClientRect().top;
+    const position = item => {
+        const box = item.getBoundingClientRect();
+        return box.top - top + box.height / 2;
+    };
+    const items = new Map();
+    for (const item of list.children) {
+        items.set(Number(item.dataset.pc), item);
+    }
+    let lane = 0;
+    for (const [address, item] of items) {
+        const target = lesson.ir[address].target;
+        if (target === undefined) continue;
+        const end = items.get(target);
+        if (!end) continue;
+        const startY = position(item), endY = position(end);
+        const x = 10 + (lane++ % 4) * 8;
+        const highlighted = address === pc;
+        ctx.lineWidth = highlighted ? 2.5 : 1.5;
+        ctx.strokeStyle = highlighted ? "#5841cf" : "#8c9cba";
+        ctx.beginPath();
+        ctx.moveTo(48, startY);
+        ctx.lineTo(x, startY);
+        ctx.lineTo(x, endY);
+        ctx.lineTo(48, endY);
+        ctx.moveTo(42, endY - 4);
+        ctx.lineTo(48, endY);
+        ctx.lineTo(42, endY + 4);
+        ctx.stroke();
+    }
+}
+function nativeView() {
+    if (lesson.nativeError) {
+        view.append(element("pre", lesson.nativeError, "content"));
+        return;
+    }
+    option("完整 C 源码", () => {
+        view.replaceChildren(element("pre", lesson.c, "full-code"));
+        options.replaceChildren();
+        option("返回指令对照", draw);
+        info.replaceChildren(element("p", "生成的 C 源码依赖 Y 原生运行库。用 yc build 构建可执行文件。", "hint"));
+    });
+    const list = instructionList("native");
+    view.append(list);
+    highlightInstructions(list);
+    describe(pc);
+}
+function stop() {
+    clearInterval(timer);
+    timer = null;
+    if (byId("play")) byId("play").textContent = "播放";
+}
+function play() {
+    if (timer) {
+        stop();
+        return;
+    }
+    if (step === lesson.vm.steps.length) showStep(0);
+    byId("play").textContent = "暂停";
+    timer = setInterval(() => showStep(step + 1), 850 / speed);
+}
+function stepSource() {
+    stop();
+    const steps = lesson.vm.steps;
+    let end = step;
+    let line;
+    while (end < steps.length) {
+        const row = lesson.ir[steps[end].pc];
+        if (line !== undefined && (!row.entry || row.line !== line || steps[end].pc !== steps[end - 1].pc + 1)) break;
+        if (row.entry) line = row.line;
+        end++;
+    }
+    showStep(end);
+}
+function replay() {
+    if (!lesson.vm) {
+        const body = element("div", undefined, "content");
+        body.append(element("p", "这份报告只编译了源码。要录制运行过程，请在源码目录执行以下命令，再打开新生成的 HTML。", "hint"),
+            element("pre", 'yc learn "' + lesson.file + '" --run', "rule"));
+        view.append(body);
+        return;
+    }
+    if (!lesson.vm.steps.length) {
+        view.append(element("p", "没有可回放的指令。", "content hint"));
+        return;
+    }
+    const body = element("div", undefined, "content");
+    const controls = element("div", undefined, "transport");
+    const start = button("播放", play, "primary");
+    start.id = "play";
+    const slider = element("input");
+    slider.type = "range";
+    slider.id = "progress";
+    slider.min = 0;
+    slider.max = lesson.vm.steps.length;
+    slider.setAttribute("aria-label", "回放到第几步");
+    slider.oninput = () => { stop(); showStep(Number(slider.value)); };
+    const count = element("output");
+    count.id = "count";
+    const speedControl = element("select");
+    speedControl.setAttribute("aria-label", "回放倍速");
+    for (const rate of [0.5, 1, 2, 4]) speedControl.add(new Option(rate + "×", rate, false, rate === speed));
+    speedControl.onchange = () => {
+        speed = Number(speedControl.value);
+        if (timer) { stop(); play(); }
+    };
+    const back = button("上一步", () => { stop(); showStep(step - 1); });
+    back.id = "back";
+    const advance = button("下一步", () => { stop(); showStep(step + 1); });
+    advance.id = "advance";
+    const byLine = button("走一行", stepSource);
+    byLine.id = "by-line";
+    byLine.title = "跳过非入口代码，走到下一组同一行连续指令的末尾";
+    controls.append(start, back, advance, byLine, slider, count, speedControl);
+    const grid = element("div", undefined, "vm-grid");
+    const state = element("div");
+    state.id = "state";
+    const list = instructionList("vm");
+    list.id = "trace";
+    grid.append(list, state);
+    const history = element("div");
+    history.id = "history";
+    body.append(controls, grid, history);
+    view.append(body);
+    showStep(step);
+}
+function showStep(index) {
+    const vm = lesson.vm;
+    step = Math.max(0, Math.min(index, vm.steps.length));
+    const event = vm.steps[step - 1];
+    const before = vm.steps[step - 2];
+    if (step === vm.steps.length) stop();
+    byId("progress").value = step;
+    byId("count").textContent = step + " / " + vm.steps.length;
+    byId("back").disabled = !step;
+    byId("advance").disabled = step === vm.steps.length;
+    byId("by-line").disabled = step === vm.steps.length;
+    pc = event?.pc ?? vm.steps[0].pc;
+    const row = lesson.ir[pc];
+    markSource(row.entry ? row.line : null);
+    highlightInstructions(byId("trace"));
+    const state = byId("state");
+    state.replaceChildren(element("h3", "当前栈帧 · " + (event?.frame || "全局")));
+    const variables = element("div", undefined, "values");
+    for (const [name, slot, value] of event?.values || []) {
+        const previous = before?.values.find(item => item[0] === name && item[1] === slot);
+        const changed = !previous || previous[2] !== value;
+        const chip = button(name + " = " + value + "  [" + slot + "]", () => {
+            stop();
+            watched = { name, slot, frame: event.frame };
+            showHistory();
+        }, "kbd mono" + (changed ? " changed" : ""));
+        chip.title = "查看 " + name + " 在这个槽的值变化";
+        variables.append(chip);
+    }
+    if (!variables.childElementCount) variables.append(element("span", "当前帧暂无可展示的标量", "sub"));
+    const registers = element("div", undefined, "registers");
+    const notes = { EAX: "累加器和返回值", EBX: "辅助寄存器", EIP: "指令指针", EFG: "条件标志", EBP: "当前帧基址", ESP: "栈顶", ETP: "待调用帧的基址" };
+    for (const [name, note] of Object.entries(notes)) {
+        const value = event?.registers[name] ?? "0";
+        const changed = value !== (before?.registers[name] ?? "0");
+        const reg = element("div", name, "reg" + (changed ? " changed" : ""));
+        reg.title = name + " · " + note;
+        reg.append(element("strong", value));
+        registers.append(reg);
+    }
+    state.append(variables, element("h3", "寄存器"), registers);
+    const memory = element("div", undefined, "memory");
+    event?.memory.forEach((value, i) => {
+        const address = event.base + i;
+        const changed = value !== before?.memory[address - before.base];
+        const slot = element("div", "[" + address + "]", "slot" + (changed ? " changed" : ""));
+        slot.append(element("strong", value));
+        memory.append(slot);
+    });
+    if (memory.childElementCount) state.append(element("h3", "栈内存" + (event.base ? " · 栈顶 16 个槽" : "")), memory);
+    const output = Array.from(vm.output).slice(0, event?.written || 0).join("");
+    state.append(element("h3", "程序输出"), element("pre", output || "▏", "console"));
+    showHistory();
+    if (event) describe(pc, event);
+    else info.replaceChildren(element("p", "准备执行 PC " + pc + "。点「下一步」执行第一条指令。", "hint"));
+    if (step === vm.steps.length) {
+        const status = vm.error || vm.stopped || "执行结束，退出码 " + vm.exit;
+        info.append(element("p", status, "hint"));
+    }
+}
+
+let watched;
+function showHistory() {
+    const box = byId("history");
+    if (!watched) {
+        box.replaceChildren();
+        return;
+    }
+    if (!box.hasChildNodes()) {
+        const { name, slot, frame } = watched;
+        const changes = element("div", undefined, "changes");
+        const close = button("收起", () => { watched = null; showHistory(); }, "mini");
+        const title = element("div", undefined, "row");
+        title.append(element("h3", (frame || "全局") + " · " + name + " [" + slot + "] 的值变化"), close);
+        box.replaceChildren(title, changes);
+        let last;
+        watched.active = null;
+        watched.changes = [];
+        lesson.vm.steps.forEach((snapshot, i) => {
+            if (snapshot.frame !== frame) return;
+            const value = snapshot.values.find(v => v[0] === name && v[1] === slot)?.[2];
+            if (value !== undefined && value !== last) {
+                const item = button(undefined, () => { stop(); showStep(i + 1); }, "mini mono");
+                item.append(element("small", "第 " + (i + 1) + " 步"), element("strong", value));
+                changes.append(item);
+                watched.changes.push({ at: i + 1, item });
+            }
+            last = value;
+        });
+    }
+    const current = watched.changes.findLast(change => change.at <= step);
+    if (current !== watched.active) {
+        watched.active?.item.removeAttribute("aria-current");
+        watched.active = current;
+        if (current) {
+            current.item.setAttribute("aria-current", "step");
+            reveal(current.item.parentNode, current.item);
+        }
+    }
+}
+
+stages.forEach(([label], i) => {
+    if (i) byId("stages").append(element("span", i === 5 ? "/" : "→", "arrow"));
+    const tab = button(undefined, () => go(i), "stage");
+    tab.append(element("span", i < 4 ? i + 1 : i === 4 ? "5a" : "5b"), label);
+    byId("stages").append(tab);
+});
+byId("prev").onclick = () => go(stage - 1);
+byId("next").onclick = () => go((stage + 1) % stages.length);
+const selector = byId("lesson");
+lessons.forEach((item, i) => selector.add(new Option(item.title, i)));
+selector.onchange = () => choose(Number(selector.value));
+byId("chooser").hidden = lessons.length < 2;
+byId("save").onclick = () => {
+    const url = URL.createObjectURL(new Blob([lesson.source], { type: "text/plain;charset=utf-8" }));
+    const link = element("a");
+    link.download = lesson.file;
+    link.href = url;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+};
+choose(0);

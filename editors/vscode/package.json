@@ -67,6 +67,8 @@
       { "key": "shift+f11", "command": "y.stepOutOfSource", "when": "y.nativeDebugActive && debugState == stopped" }
     ],
     "commands": [
+      { "command": "y.compilerLab", "title": "Y: Open Compiler Lab", "enablement": "editorLangId == y" },
+      { "command": "y.compilerLabReplay", "title": "Y: Record VM Replay in Compiler Lab", "enablement": "editorLangId == y" },
       { "command": "y.runtimeInspector", "title": "Y: Open Runtime Inspector" },
       { "command": "y.stepOverSource", "title": "Y: Step Over Source" },
       { "command": "y.stepIntoSource", "title": "Y: Step Into Source" },

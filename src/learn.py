@@ -1,0 +1,289 @@
+"""Trace Y source through the compiler and export an offline interactive lesson."""
+
+import argparse
+from io import StringIO
+import json
+from pathlib import Path
+import sys
+from string import Template
+
+from .cli import ROOT, check_output, compile_source
+from .frontend.modules import ModuleSources
+from .frontend.preprocessor import SourceError, read_utf8_source
+from .ir import REGISTERS, DebugArray, DebugObject, static_target
+from .native import NativeError, emit_c
+from .parse_tree import _pack_units, _write_report
+from .parse_tree_html import _SCRIPT_TEXT_ESCAPE, _hash
+from .project import find_project, load_project, manifest_path
+from .vm.runner import ExecutionError, Runner
+
+
+LESSONS = (
+    ("lesson_expression.y", "表达式与优先级", "1 + seed * FACTOR", "(1 + seed) * FACTOR", "给加法加括号"),
+    ("lesson_loop.y", "循环与跳转", "i <= 3", "i <= 5", "把上限改成 5"),
+    ("lesson_function.y", "函数与栈帧", "twice(4)", "twice(7)", "把参数改成 7"),
+)
+
+
+def _layout(name, variable):
+    kind = getattr(variable, "kind", "int")
+    if getattr(variable, "length_slot", None) is not None:
+        kind += "[]"
+    kind += "".join(f"[{n}]" for n in getattr(variable, "shape", ()))
+    return {"name": name, "type": kind, "slot": getattr(variable, "slot", variable)}
+
+
+class _Recorder(Runner):
+    """Observe the VM at its normal instruction breakpoints, including the final transition."""
+
+    def __init__(self, limit):
+        self.output = StringIO()
+        super().__init__(verbose=False, stdin=StringIO(), stdout=self.output, stderr=self.output)
+        self.limit = limit
+        self.events = []
+        self.previous_pc = None
+        self.reason = None
+        self.step_mode = True
+
+    def _debug(self, pc, name, args):
+        if self.previous_pc is not None:
+            self._record(pc)
+        if len(self.events) >= self.limit:
+            self.reason = f"录制到第 {self.limit} 条指令，已达到步数上限。"
+        elif name in {"HOST", "NCALL", "FCALL", "IN"}:
+            self.reason = f"在 PC {pc} 停止。教学回放不执行宿主调用、外部函数或输入指令。"
+        elif self.output.tell() >= 8192:
+            self.reason = "输出已达到 8192 个字符，停止录制。"
+        if self.reason:
+            return False
+        self.previous_pc = pc
+        return True
+
+    def _record(self, next_pc):
+        # Keep 64-bit values as strings. JavaScript numbers cannot represent every Y integer.
+        registers = {name: str(int(self.memory[index])) for name, index in REGISTERS.items()}
+        top = max(0, min(self.max_memory, self.memory[REGISTERS["ESP"]]))
+        scope_pc = self.previous_pc if next_pc is None else next_pc
+        values = []
+        for name, variable in self.debug_scope_variables(scope_pc).items():
+            if len(values) == 24:
+                break
+            if isinstance(variable, DebugArray) or getattr(variable, "shape", ()):
+                continue
+            try:
+                slot, _, item = self._variable_location(scope_pc, name)
+                if slot is None or not 0 <= slot < top:
+                    continue
+                if isinstance(item, DebugObject):
+                    value = self.debug_object_text(item, slot)
+                else:
+                    value = self.debug_value_text(getattr(item, "kind", "int"), self.memory[slot])
+                values.append([name, slot, value[:120]])
+            except ValueError:
+                # A borrowed reference can be unbound during the function prologue.
+                continue
+        self.events.append({
+            "pc": self.previous_pc, "next": next_pc, "registers": registers, "values": values,
+            "frame": self._function_name_at(scope_pc), "base": max(0, top - 16),
+            "memory": [str(int(value)) for value in self.memory[max(0, top - 16):top]],
+            "written": min(self.output.tell(), 8192),
+        })
+        self.previous_pc = None
+
+    def _run(self, lines, instructions, resources, coverage_hits):
+        status = super()._run(lines, instructions, resources, coverage_hits)
+        if self.previous_pc is not None:
+            self._record(None)
+        return status
+
+    def replay(self, ir, instructions, symbols, variables, locations, blocks):
+        self.set_debug(symbols=symbols, variables=variables, locations=locations, blocks=blocks)
+        try:
+            status = self.RUN(ir, instructions=instructions)
+        except ExecutionError as error:
+            return {"error": str(error), "pc": self._pc, "steps": self.events,
+                    "output": self.output.getvalue()[:8192]}
+        return {"steps": self.events, "output": self.output.getvalue()[:8192],
+                "stopped": self.reason, "exit": None if self.reason else status or 0}
+
+
+def _normalized_lines(source, processor, text):
+    """Keep the actual expanded text and group consecutive characters by their source line."""
+    lines = []
+    start = 0
+    previous = None
+    for offset in range(len(text)):
+        location = processor.source_location(text, offset)
+        key = location[:2] if location else (None, None)
+        if key != previous:
+            if previous is not None:
+                lines.append((*previous, text[start:offset]))
+            start, previous = offset, key
+    if previous is not None:
+        lines.append((*previous, text[start:]))
+    return [{"text": value, "file": Path(path).name if path else None,
+             "line": number, "entry": bool(path and Path(path) == source)} for path, number, value in lines]
+
+
+def _instructions(ir, instructions, locations, symbols, source):
+    # Source anchors belong only to the enclosing function. Use the same rule as DebugView.
+    lines = [code.strip() for raw in ir.splitlines() if (code := raw.partition("//")[0]).strip()]
+    scopes = [""] * len(lines)
+    for name, (start, end) in sorted(symbols.items(), key=lambda pair: pair[1][0]):
+        scopes[start:end] = [name] * (end - start)
+    anchor = None
+    rows = []
+    for pc, ((op, args), code) in enumerate(zip(instructions, lines, strict=True)):
+        if pc in locations:
+            anchor = pc
+        row = {"code": code, "scope": scopes[pc]}
+        if anchor is not None and scopes[anchor] == scopes[pc]:
+            path, line = locations[anchor]
+            row.update(file=Path(path).name, line=line, entry=Path(path) == source)
+        target = static_target(op, args, pc)
+        if target is not None:
+            row["target"] = target
+        rows.append(row)
+    return rows
+
+
+def build_lesson(source, *, run=False, max_steps=1000, project=None, include_dirs=(), strict=False,
+                 title=None, focus=None, inputs=None, source_text=None):
+    source = source.resolve()
+    original = read_utf8_source(source) if source_text is None else source_text
+    lesson = {"title": title or source.name, "file": source.name, "source": original,
+              "focus": focus, "warnings": [], "ir": [], "layout": [], "types": [], "calls": []}
+    symbols, variables, locations, declarations, overloads = {}, {}, {}, {}, {}
+    instructions, blocks = [], []
+
+    def syntax(compiler, processor, text, valid, roots):
+        if isinstance(processor, ModuleSources):
+            entry = processor.sources[-1]
+            processor, text, roots = entry.preprocessor, entry.text, entry.statements
+        tree = _pack_units([(source, source.name, text, processor, roots)])
+        tree["units"][0]["path"] = source.name
+        tree["entry"] = next((i for i, path in enumerate(tree["files"]) if Path(path) == source), None)
+        tree["files"] = [Path(path).name for path in tree["files"]]
+        lesson.update(tree=tree, normalized=_normalized_lines(source, processor, text), parsed=valid)
+
+    def warning(path, line, column, detail):
+        lesson["warnings"].append(f"{path}:{line}:{column or '?'}  {detail}")
+
+    try:
+        ir = compile_source(source, source_text=original, project=project, include_dirs=include_dirs,
+                            strict_includes=strict, included_files=inputs, syntax_handler=syntax,
+                            track_parse_matches=True, symbols=symbols, variables=variables, locations=locations,
+                            blocks=blocks, parsed=instructions, declaration_types=declarations,
+                            selected_overloads=overloads, warning_handler=warning, compact_ir=True)
+    except (SourceError, NativeError) as error:
+        lesson["error"] = str(error)
+        if isinstance(error, SourceError) and error.path and Path(error.path) == source:
+            lesson["focus"] = error.line
+        return lesson
+
+    lesson["ir"] = _instructions(ir, instructions, locations, symbols, source)
+    lesson["types"] = [{"name": name, "line": line, "kinds": sorted(kinds)}
+                       for (path, line, _, name), kinds in declarations.items() if Path(path) == source]
+    lesson["calls"] = [{"line": line, "column": column, "targets": sorted(
+        f"{Path(target).name}:{number}" for target, number, _ in targets)}
+        for (path, line, column), targets in overloads.items() if Path(path) == source and targets]
+    for scope, names in variables.items():
+        for name, variable in names.items():
+            lesson["layout"].append(dict(_layout(name, variable), scope=scope))
+    for block in blocks:
+        for name, variable in block.variables.items():
+            lesson["layout"].append(dict(_layout(name, variable), scope=f"PC {block.start}–{block.end - 1}"))
+    try:
+        lowered = {}
+        lesson["c"] = emit_c(ir, instructions=instructions, instruction_lines=lowered)
+        for pc, lines in lowered.items():
+            lesson["ir"][pc]["c"] = lines
+    except NativeError as error:
+        lesson["nativeError"] = str(error)
+    if run:
+        lesson["vm"] = _Recorder(max_steps).replay(ir, instructions, symbols, variables, locations, blocks)
+    return lesson
+
+
+def bundled_lessons(max_steps, inputs):
+    lessons = []
+    for name, title, original, changed, label in LESSONS:
+        path = ROOT / "examples" / name
+        text = read_utf8_source(path)
+        focus = text.count("\n", 0, text.index(original)) + 1
+
+        def compile_example(code):
+            return build_lesson(path, source_text=code, title=title, focus=focus, run=True,
+                                max_steps=max_steps, inputs=inputs)
+
+        lesson = compile_example(text)
+        lesson["experiment"] = label
+        lesson["variant"] = compile_example(text.replace(original, changed, 1))
+        lessons.append(lesson)
+    return lessons
+
+
+def render(lessons):
+    def asset(extension):
+        return Path(__file__).with_suffix(extension).read_text(encoding="utf-8")
+
+    style, script = asset(".css"), asset(".js")
+    data = json.dumps(lessons, ensure_ascii=False, separators=(",", ":")).translate(_SCRIPT_TEXT_ESCAPE)
+    return Template(asset(".html")).substitute(style=style, script=script, data=data,
+                                                style_hash=_hash(style), script_hash=_hash(script))
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(prog="yc learn", description=__doc__)
+    parser.add_argument("source", nargs="?", type=Path, help="Y source (default: three bundled lessons)")
+    parser.add_argument("--run", action="store_true", help="execute the source in the teaching VM and save a replay")
+    parser.add_argument("--max-steps", type=int, default=1000, help="maximum replay instructions, 1–5000")
+    parser.add_argument("--project", type=Path, help="project directory or yproject.toml")
+    parser.add_argument("--build-profile", metavar="NAME", help="use a project profile")
+    parser.add_argument("-I", "--include-dir", action="append", type=Path, default=[])
+    parser.add_argument("--strict-includes", action="store_true")
+    parser.add_argument("-o", "--output", type=Path, help="standalone HTML file")
+    args = parser.parse_args(argv)
+    if not 1 <= args.max_steps <= 5000:
+        parser.error("--max-steps must be between 1 and 5000")
+    try:
+        source = args.source
+        inputs = {ROOT / "src/frontend/grammar.txt"}
+        if source or args.project:
+            manifest = manifest_path(args.project) if args.project else find_project(source)
+            if args.build_profile and not manifest:
+                parser.error("--build-profile requires a yproject.toml")
+            project = load_project(manifest, profile=args.build_profile) if manifest else None
+            if project:
+                inputs.add(manifest)
+                source = source or project.source
+            if not source:
+                parser.error("choose a Y source file or set project.source in yproject.toml")
+            inputs.add(source)
+            includes = [path.resolve() for path in args.include_dir]
+            if project:
+                includes.extend(project.include_dirs)
+            lessons = [build_lesson(source, run=args.run, max_steps=args.max_steps, project=project,
+                                    include_dirs=includes, strict=args.strict_includes or bool(project and project.strict_includes),
+                                    inputs=inputs)]
+        else:
+            if args.build_profile or args.include_dir or args.strict_includes:
+                parser.error("choose a source file or --project to use project and include options")
+            lessons = bundled_lessons(args.max_steps, inputs)
+        output = (args.output or Path("output") / (f"{source.stem}.learn.html" if source else "learn.html")).resolve()
+        if output.suffix.lower() not in (".htm", ".html"):
+            raise ValueError("the lesson output must have an .html or .htm extension")
+        for path in inputs:
+            check_output(Path(path), output)
+        _write_report(output, render(lessons))
+        print(output)
+        for lesson in lessons + [entry["variant"] for entry in lessons if "variant" in entry]:
+            vm = lesson.get("vm", {})
+            problem = lesson.get("error") or vm.get("error") or vm.get("stopped")
+            if problem:
+                print(problem, file=sys.stderr)
+                return 1
+        return 0
+    except (OSError, NativeError, ValueError, RecursionError) as error:
+        print(f"yc learn: {error}", file=sys.stderr)
+        return 1

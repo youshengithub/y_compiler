@@ -1,0 +1,1009 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'sha256-I5DgNZAOU1oYqzm9sMM5sGfmHyTO+hYNVeEobPmyHrM='; script-src 'sha256-Ewt2Ws8XH8S7ikAmDCbUwIK8iIsPsFgXmDQ6pL1oOCY='; base-uri 'none'; form-action 'none'">
+<title>Y 编译实验室</title>
+<style>* { box-sizing: border-box; }
+:root {
+  --ink: #1b2339; --sub: #616d85; --edge: #dfe3ec; --paper: #fff; --wash: #f5f7fb;
+  --accent: #5841cf; --light: #efedff; --jade: #087465; --code: "Cascadia Mono", "SFMono-Regular", Consolas, monospace;
+}
+body { margin: 0; background: var(--wash); color: var(--ink); font: 15px/1.6 "Segoe UI", "Microsoft YaHei", sans-serif; }
+h1,h2,h3,p,pre { margin: 0; }
+h1,h2,.tools,.head,.bar,footer,#options,#chooser,.row,.transport { display: flex; align-items: center; gap: 10px; }
+h1 { font-size: 20px; letter-spacing: .02em; }
+h2 { font-size: 16px; }
+h3 { font-size: 14px; margin: 20px 0 10px; }
+button,select,input { font: inherit; color: inherit; }
+button,select {
+  background: white; border: 1px solid var(--edge); border-radius: 8px; padding: 7px 13px;
+  cursor: pointer; font-size: 14px; font-weight: 500; transition: background .15s, border-color .15s;
+}
+button:hover:not(:disabled),select:hover { color: var(--accent); border-color: #a69ce9; background: #f7f6ff; }
+button:focus-visible, select:focus-visible, input:focus-visible,summary:focus-visible { outline: 3px solid #9584f0; outline-offset: 2px; }
+button:disabled { opacity: .45; cursor: default; }
+button.primary, button.primary:hover:not(:disabled) { background: var(--accent); color: white; border-color: var(--accent); }
+button.primary:hover:not(:disabled) { background: #4532b7; }
+[hidden] { display: none !important; }
+.wrap { width: min(1450px,94%); margin: 0 auto; }
+header { background: white; border-bottom: 1px solid var(--edge); }
+.head,.bar,footer { justify-content: space-between; }
+.head { min-height: 73px; }
+.logo { background: #22263e; color: #bbafff; border-radius: 11px; font: 800 26px/37px var(--code); text-align: center; width: 37px; }
+#chooser,.sub,.bar > span,footer,.source-foot { color: var(--sub); font-size: 13px; }
+#lesson { color: var(--ink); font-weight: 600; }
+#stages { display: flex; align-items: center; gap: 9px; margin: 24px 0; }
+.stage { padding: 10px 14px; display: flex; flex: 1; justify-content: center; align-items: center; gap: 10px; border: 1px solid transparent; background: transparent; white-space: nowrap; }
+.stage span { color: var(--sub); background: #e7eaf2; border-radius: 50%; font: bold 13px/26px var(--code); width: 26px; }
+.stage[aria-current] { background: white; color: var(--accent); border-color: #b5a9f7; font-weight: 650; box-shadow: 0 2px 5px #352e7320; }
+.stage[aria-current] span { background: var(--accent); color: white; }
+.arrow { color: #8993ad; font-size: 17px; }
+.desk { display: grid; grid-template-columns: minmax(320px, 33%) minmax(0, 1fr); gap: 20px; }
+.panel { background: white; border: 1px solid var(--edge); border-radius: 15px; box-shadow: 0 3px 8px #25345805; min-width: 0; overflow: hidden; }
+.left,.work { display: flex; flex-direction: column; min-width: 0; }
+.left { gap: 18px; }
+.bar { min-height: 63px; border-bottom: 1px solid var(--edge); padding: 12px 22px; flex-wrap: wrap; }
+#options { gap: 6px; flex-wrap: wrap; }
+#options button,.mini { padding: 5px 10px; font-size: 13px; }
+#options button[aria-pressed=true],button.selected { border-color: #d5cfff; background: var(--light); color: var(--accent); }
+.file-icon { width: 23px; text-align: center; background: var(--light); color: var(--accent); font: bold 15px/23px var(--code); border-radius: 5px; }
+#filename,#source-position { font-family: var(--code); overflow-wrap: anywhere; }
+#lines,.mono,pre,code,.ir-row,.c-row,.tree-node,.reg strong,.slot strong,td { font-family: var(--code); font-variant-ligatures: none; }
+#lines { padding: 17px 0; min-height: 268px; max-height: 50vh; overflow: auto; font-size: 14px; }
+.line { text-align: left; width: max-content; min-width: 100%; border: none; border-left: 3px solid transparent; padding: 0 18px 0 0; display: flex; border-radius: 0; white-space: pre; line-height: 33px; tab-size: 4; }
+.ln { user-select: none; text-align: right; width: 40px; padding-right: 15px; color: #8892a5; flex-shrink: 0; }
+.line[aria-pressed=true] { background: var(--light); border-color: var(--accent); }
+.line[aria-pressed=true] .ln { color: var(--accent); font-weight: bold; }
+.kw { color: #7945be; font-weight: 650; }
+.lit { color: #b45415; }
+.comment { color: #667994; }
+.fn { color: #046f71; }
+.source-foot { border-top: 1px solid var(--edge); padding: 12px 20px; display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; gap: 8px; }
+#experiment { color: var(--accent); background: var(--light); border-color: #d8d1ff; }
+#comparison { border-top: 1px solid var(--edge); background: #f6fffc; color: var(--jade); font-size: 13px; padding: 12px 20px; }
+#comparison pre { margin: 6px 0; }
+.guide { padding: 22px 23px; flex: 1; }
+.guide h2 { font-size: 17px; align-items: start; }
+.guide p,.hint,details { color: #4f5d76; line-height: 1.85; font-size: 14px; }
+.guide p { margin-top: 10px; }
+#challenge:not(:empty) { margin-top: 18px; border-top: 1px solid var(--edge); padding-top: 15px; font-size: 14px; }
+summary,.link { color: var(--accent); cursor: pointer; }
+details { margin-top: 6px; }
+#stage-content { flex: 1; min-width: 0; position: relative; }
+#info:not(:empty) { padding: 17px 22px; border-top: 1px solid var(--edge); }
+#info .row { justify-content: space-between; flex-wrap: wrap; }
+#info p { overflow-wrap: anywhere; margin-top: 5px; }
+.content { padding: 20px 24px; }
+.content > :first-child { margin-top: 0; }
+.content > .hint:first-child { margin-bottom: 15px; }
+#diagnostic,.alert { margin-bottom: 16px; padding: 12px 17px; background: #fff5e7; color: #85461a; border: 1px solid #ebd5b8; border-radius: 10px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 160px; overflow: auto; }
+.diagram {
+  background-color: #fbfcff; background-image: radial-gradient(#dbe0eb 1px, transparent 1px);
+  background-size: 18px 18px; min-height: 392px; height: 100%; max-height: 62vh; position: relative; overflow: auto;
+}
+.forest { display: flex; justify-content: center; align-items: center; gap: 32px; width: max-content; min-width: 100%; min-height: 100%; padding: 26px; }
+.branch,.children { display: flex; position: relative; }
+.branch { flex-direction: column; align-items: center; padding: 0 7px; }
+.children { padding-top: 21px; }
+.children > .branch { padding-top: 21px; }
+.children::before,.children > .branch::after,.children > .branch::before { content: ""; position: absolute; border-color: #a5b2ca; border-style: solid; border-width: 0; }
+.children::before { height: 21px; border-left-width: 2px; left: 50%; top: 0; }
+.children > .branch::after { height: 20px; border-left-width: 2px; top: 0; left: 50%; }
+.children > .branch::before { height: 0; width: 100%; border-top-width: 2px; top: 0; left: 0; }
+.children > .branch:first-child::before { width: 50%; left: 50%; }
+.children > .branch:last-child::before { width: 50%; }
+.children > .branch:only-child::before { display: none; }
+.tree-node { min-width: 98px; max-width: 222px; display: flex; flex-direction: column; align-items: center; padding: 7px 13px; border: 1px solid #c7d1e1; box-shadow: 0 2px 4px #2236600a; border-radius: 10px; position: relative; }
+.tree-node strong { font-size: 14px; display: block; }
+.tree-node small { color: #5e6b81; font-size: 13px; max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tree-node[data-kind=operator] { background: #eef0ff; border-color: #b2b6ee; color: #4445ad; }
+.tree-node[data-kind=literal] { background: #eaf8f5; border-color: #a7d8cf; color: var(--jade); }
+.tree-node[aria-pressed=true], .tree-node[aria-pressed=true]:hover { color: white; background: var(--accent); border-color: var(--accent); box-shadow: 0 3px 12px #5143c52b; }
+.tree-node[aria-pressed=true] small { color: #f2f1ff; }
+.fold { background: white; margin-left: 6px; color: #534abe; font: 600 12px/16px var(--code); border-radius: 50%; border: 1px solid #c1bee6; width: 18px; padding: 0; position: absolute; top: -6px; right: -5px; }
+.node-box { position: relative; }
+.rule { margin-top: 10px; padding: 9px 13px; overflow: auto; border-radius: 6px; font-size: 13px; background: #f3f5fa; color: #334362; max-height: 116px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.kbd,.chip { background: #eef1f7; padding: 3px 8px; font-size: 13px; color: #495672; border-radius: 5px; }
+.chip { color: var(--jade); background: #e8f6f3; }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.stage-table { max-height: 55vh; overflow: auto; }
+table { border-collapse: collapse; width: 100%; font-size: 14px; text-align: left; }
+td,th { border-bottom: 1px solid #edf0f6; padding: 10px 12px; overflow-wrap: anywhere; }
+th { background: var(--wash); color: var(--sub); font-weight: 500; font-size: 13px; }
+.tokens { display: flex; flex-wrap: wrap; gap: 10px; margin: 14px 0; }
+.token { display: grid; gap: 2px; padding: 10px 14px; text-align: left; }
+.token strong { font: 600 16px/1.4 var(--code); }
+.token small { color: var(--jade); }
+.transform { border-radius: 10px; border: 1px solid var(--edge); padding: 15px 18px; }
+.transform pre { font-size: 16px; line-height: 1.6; margin-top: 8px; }
+.transform.after { background: #f3f1ff; border-color: #dad4ff; }
+.down { text-align: center; color: var(--accent); font-size: 22px; }
+.list { max-height: 55vh; overflow: auto; padding: 10px 0; }
+.jumps { width: 50px; position: absolute; inset: 0 auto auto 0; pointer-events: none; }
+.with-jumps .ir-row { padding-left: 50px; }
+.hits { color: #6a5eba; margin-left: auto; font-size: 13px; }
+.ir-row .hits + .loc { margin-left: 0; min-width: 5em; }
+.ir-row,.c-row { display: flex; border: 0; background: none; align-items: baseline; gap: 14px; text-align: left; padding: 7px 18px; width: 100%; border-left: 3px solid transparent; border-radius: 0; overflow-wrap: anywhere; }
+.ir-row b,.c-row b { font-weight: 600; color: var(--jade); }
+.pc { min-width: 4ch; text-align: right; color: #727f95; }
+.ir-row .loc { font: 13px/1.4 "Segoe UI",sans-serif; text-align: right; margin-left: auto; color: var(--sub); }
+.ir-row.related,.c-row.related { background: #f6f6ff; }
+.ir-row[aria-pressed=true],.c-row[aria-pressed=true] { background: var(--light); border-left-color: var(--accent); }
+.ir-row[aria-pressed=true] b { color: var(--accent); }
+.c-row { flex-direction: column; gap: 6px; padding: 12px 20px; }
+.c-row pre { color: #344467; font-size: 13px; }
+.full-code { max-height: 60vh; overflow: auto; font-size: 13px; padding: 20px; }
+.transport { flex-wrap: wrap; margin-bottom: 18px; }
+.transport input { cursor: pointer; flex: 1; min-width: 70px; accent-color: var(--accent); }
+.transport output { font: 14px var(--code); white-space: nowrap; }
+.transport button,.transport select { padding: 5px 10px; }
+.vm-grid { display: grid; grid-template-columns: minmax(155px, .85fr) minmax(190px, 1.15fr); gap: 18px; }
+.vm-grid .list { max-height: 380px; border: 1px solid var(--edge); border-radius: 9px; }
+.vm-grid .ir-row { gap: 10px; padding: 6px 10px; font-size: 13px; }
+.vm-grid h3 { margin: 14px 0 7px; }
+.vm-grid h3:first-child { margin-top: 0; }
+.registers,.memory { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
+.reg,.slot { flex: 1; background: var(--wash); border: 1px solid var(--edge); border-radius: 6px; color: var(--sub); min-width: 55px; overflow-wrap: anywhere; padding: 6px; text-align: center; font: 12px var(--code); }
+.reg strong,.slot strong { display: block; font-size: 15px; color: var(--ink); margin-top: 5px; }
+.changed,.changed strong { color: var(--jade); background: #e5f7f1; border-color: #91cdbb; }
+.values { display: flex; gap: 5px; flex-wrap: wrap; overflow-wrap: anywhere; }
+.values button { overflow-wrap: anywhere; text-align: left; }
+#history:not(:empty) { margin-top: 16px; border-top: 1px solid var(--edge); padding-top: 12px; }
+#history h3 { margin: 0; overflow-wrap: anywhere; }
+.changes { display: flex; overflow-x: auto; gap: 8px; padding: 10px 2px 4px; }
+.changes button { min-width: 76px; flex-shrink: 0; max-width: 160px; overflow-wrap: anywhere; }
+.changes strong { display: block; font-size: 16px; }
+.changes button[aria-current] { color: var(--accent); background: var(--light); border-color: #a69ce9; }
+.console { background: #20273d; color: #d3f7ea; max-height: 130px; overflow: auto; padding: 10px 14px; border-radius: 8px; min-height: 44px; }
+#info .mono { overflow-wrap: anywhere; }
+#info strong { font-size: 15px; }
+footer { padding: 20px 0 30px; gap: 15px; flex-wrap: wrap; }
+@media (max-width: 1080px) {
+  .stage { padding: 10px 5px; gap: 6px; }
+  #stages { gap: 4px; }
+  .desk { gap: 13px; }
+  .vm-grid { grid-template-columns: 1fr; }
+  .vm-grid .list { max-height: 176px; }
+  .content,.guide { padding: 16px; }
+}
+@media (max-width: 840px) {
+  .desk { grid-template-columns: 1fr; }
+  .head { flex-wrap: wrap; gap: 12px; padding: 14px 0; }
+  #stages { overflow-x: auto; margin: 12px 0; padding: 3px; }
+  .stage { padding: 8px; }
+  #lines { min-height: 0; max-height: 250px; padding: 8px 0; }
+  .line { line-height: 27px; }
+  .guide { flex: auto; }
+  .left { display: contents; }
+  .guide { order: 3; }
+  .bar { padding: 10px 15px; min-height: 52px; }
+  .diagram { min-height: 310px; max-height: 465px; }
+  .tree-node { min-width: 75px; padding: 6px 9px; }
+  .branch { padding: 0 5px; }
+  .children,.children > .branch { padding-top: 16px; }
+  .children::before,.children > .branch::after { height: 16px; }
+  #info:not(:empty) { padding: 15px; }
+  #chooser { font-size: 0; gap: 0; }
+  .tools { flex-wrap: wrap; }
+  .ir-row { padding: 7px 10px; gap: 8px; }
+  .ir-row .loc { max-width: 32%; }
+  .wrap { width: 94%; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .work > #stage-content > :first-child { animation: enter .18s ease-out; }
+  @keyframes enter { from { opacity: .45; transform: translateY(3px); } }
+}
+</style>
+</head>
+<body>
+<header>
+  <div class="wrap head">
+    <h1><span class="logo" aria-hidden="true">Y</span>编译实验室</h1>
+    <div class="tools">
+      <label id="chooser">课堂示例<select id="lesson" aria-label="切换课堂示例"></select></label>
+      <button id="save" title="下载当前示例的 Y 源码">下载源码 ↓</button>
+    </div>
+  </div>
+</header>
+<main class="wrap">
+  <nav id="stages" aria-label="编译和运行阶段"></nav>
+  <noscript>请启用 JavaScript，离线浏览这份编译记录。</noscript>
+  <div id="diagnostic" role="status" hidden></div>
+  <div class="desk">
+    <div class="left">
+      <section class="panel source">
+        <div class="bar"><h2><span class="file-icon">Y</span><span id="filename"></span></h2><span id="source-position"></span></div>
+        <div id="lines" aria-label="按源码行查看编译结果"></div>
+        <div class="source-foot"><span>点击行号追踪代码</span><button id="experiment" class="mini" hidden></button></div>
+        <div id="comparison" hidden></div>
+      </section>
+      <section class="panel guide"><h2 id="question"></h2><p id="explanation"></p><div id="challenge"></div></section>
+    </div>
+    <section class="panel work">
+      <div class="bar"><h2 id="view-title"></h2><div id="options"></div></div>
+      <div id="stage-content"></div>
+      <div id="info"></div>
+    </section>
+  </div>
+  <footer><span id="route"></span><div class="tools"><button id="prev">← 上一阶段</button><button class="primary" id="next"></button></div></footer>
+</main>
+<script type="application/json" id="lesson-data">[{"title":"表达式与优先级","file":"lesson_expression.y","source":"// 先算乘法，还是先算加法？\n#define FACTOR 3\n\nint seed = 2;\nauto score = 1 + seed * FACTOR;\noutnum(score);\n","focus":5,"warnings":[],"ir":[{"code":"ALLOC 1","scope":"","file":"lesson_expression.y","line":4,"entry":true,"c":["y_pc = 0;","value = y_add(y_add(y_mem[Y_EBP], INT64_C(1), y_pc), 1, y_pc);","if (value \u003e= Y_MEMORY_SIZE) y_fail(y_pc, \"stack overflow\");","if (value \u003e y_mem[Y_ESP]) y_mem[Y_ESP] = value;"]},{"code":"MOV $0 2","scope":"","file":"lesson_expression.y","line":4,"entry":true,"c":["cell = \u0026y_mem[INT64_C(0)];","value = INT64_C(2);","*cell = value;"]},{"code":"ALLOC 2","scope":"","file":"lesson_expression.y","line":5,"entry":true,"c":["y_pc = 2;","value = y_add(y_add(y_mem[Y_EBP], INT64_C(2), y_pc), 1, y_pc);","if (value \u003e= Y_MEMORY_SIZE) y_fail(y_pc, \"stack overflow\");","if (value \u003e y_mem[Y_ESP]) y_mem[Y_ESP] = value;"]},{"code":"MOV EAX $0","scope":"","file":"lesson_expression.y","line":5,"entry":true,"c":["cell = \u0026y_mem[(-INT64_C(1))];","value = y_mem[INT64_C(0)];","*cell = value;"]},{"code":"MUL EAX 3","scope":"","file":"lesson_expression.y","line":5,"entry":true,"c":["y_pc = 4;","cell = \u0026y_mem[(-INT64_C(1))];","value = y_mul(*cell, INT64_C(3), y_pc);","*cell = value;"]},{"code":"ADD EAX 1","scope":"","file":"lesson_expression.y","line":5,"entry":true,"c":["y_pc = 5;","cell = \u0026y_mem[(-INT64_C(1))];","value = y_add(*cell, INT64_C(1), y_pc);","*cell = value;"]},{"code":"MOV $1 EAX","scope":"","file":"lesson_expression.y","line":5,"entry":true,"c":["cell = \u0026y_mem[INT64_C(1)];","value = y_mem[(-INT64_C(1))];","*cell = value;"]},{"code":"OUTNUM $1","scope":"","file":"lesson_expression.y","line":6,"entry":true,"c":["y_pc = 7;","y_write_number(y_mem[INT64_C(1)], y_pc);"]}],"layout":[{"name":"seed","type":"int","slot":0,"scope":""},{"name":"score","type":"int","slot":1,"scope":""}],"types":[{"name":"score","line":5,"kinds":["int"]}],"calls":[],"tree":{"units":[{"path":"lesson_expression.y","name":"lesson_expression.y","text":"int seed=2;auto score=1+seed*3;outnum(score);","roots":[0,10,28],"astral":[]}],"nodes":[{"unit":0,"name":"SENTENCE","parent":null,"groups":[[1]],"match":0,"span":[0,11],"start":[0,4,1],"end":[0,4,13]},{"unit":0,"name":"DIM","parent":0,"groups":[[2],[3],[4],[5]],"match":1,"span":[0,10],"start":[0,4,1],"end":[0,4,12]},{"unit":0,"name":"TYPE","parent":1,"groups":[],"match":2,"span":[0,3],"start":[0,4,1],"end":[0,4,3],"captures":["int"]},{"unit":0,"name":"EMPTY","parent":1,"groups":[],"match":3,"span":[3,4],"start":[0,4,4],"end":[0,4,4]},{"unit":0,"name":"TOKEN","parent":1,"groups":[],"match":4,"span":[4,8],"start":[0,4,5],"end":[0,4,8],"captures":["seed"]},{"unit":0,"name":"VALUE","parent":1,"groups":[[6]],"match":5,"span":[9,10],"start":[0,4,12],"end":[0,4,12]},{"unit":0,"name":"OP","parent":5,"groups":[[7]],"match":6,"span":[9,10],"start":[0,4,12],"end":[0,4,12]},{"unit":0,"name":"UNARY","parent":6,"groups":[[8]],"match":7,"span":[9,10],"start":[0,4,12],"end":[0,4,12]},{"unit":0,"name":"OPN","parent":7,"groups":[[9]],"match":8,"span":[9,10],"start":[0,4,12],"end":[0,4,12]},{"unit":0,"name":"CONST","parent":8,"groups":[],"match":9,"span":[9,10],"start":[0,4,12],"end":[0,4,12],"captures":["2"]},{"unit":0,"name":"SENTENCE","parent":null,"groups":[[11]],"match":0,"span":[11,31],"start":[0,5,null],"end":[0,5,null]},{"unit":0,"name":"DIM","parent":10,"groups":[[12],[13],[14],[15]],"match":1,"span":[11,30],"start":[0,5,null],"end":[0,5,null]},{"unit":0,"name":"TYPE","parent":11,"groups":[],"match":10,"span":[11,15],"start":[0,5,null],"end":[0,5,null],"captures":["auto"]},{"unit":0,"name":"EMPTY","parent":11,"groups":[],"match":3,"span":[15,16],"start":[0,5,null],"end":[0,5,null]},{"unit":0,"name":"TOKEN","parent":11,"groups":[],"match":4,"span":[16,21],"start":[0,5,null],"end":[0,5,null],"captures":["score"]},{"unit":0,"name":"VALUE","parent":11,"groups":[[16]],"match":5,"span":[22,30],"start":[0,5,null],"end":[0,5,null]},{"unit":0,"name":"OP","parent":15,"groups":[[17]],"match":6,"span":[22,30],"start":[0,5,null],"end":[0,5,null]},{"unit":0,"name":"ADD","parent":16,"groups":[[18],[21]],"match":11,"span":[22,30],"start":[0,5,null],"end":[0,5,null]},{"unit":0,"name":"UNARY","parent":17,"groups":[[19]],"match":7,"span":[22,23],"start":[0,5,null],"end":[0,5,null]},{"unit":0,"name":"OPN","parent":18,"groups":[[20]],"match":8,"span":[22,23],"start":[0,5,null],"end":[0,5,null]},{"unit":0,"name":"CONST","parent":19,"groups":[],"match":9,"span":[22,23],"start":[0,5,null],"end":[0,5,null],"captures":["1"]},{"unit":0,"name":"MUL","parent":17,"groups":[[22],[25]],"match":12,"span":[24,30],"start":[0,5,null],"end":[0,5,null]},{"unit":0,"name":"UNARY","parent":21,"groups":[[23]],"match":7,"span":[24,28],"start":[0,5,null],"end":[0,5,null]},{"unit":0,"name":"OPN","parent":22,"groups":[[24]],"match":13,"span":[24,28],"start":[0,5,null],"end":[0,5,null]},{"unit":0,"name":"VAR","parent":23,"groups":[],"match":14,"span":[24,28],"start":[0,5,null],"end":[0,5,null],"captures":["seed"]},{"unit":0,"name":"UNARY","parent":21,"groups":[[26]],"match":7,"span":[29,30],"start":[0,5,null],"end":[0,5,null]},{"unit":0,"name":"OPN","parent":25,"groups":[[27]],"match":8,"span":[29,30],"start":[0,5,null],"end":[0,5,null]},{"unit":0,"name":"CONST","parent":26,"groups":[],"match":9,"span":[29,30],"start":[0,5,null],"end":[0,5,null],"captures":["3"]},{"unit":0,"name":"SENTENCE","parent":null,"groups":[[29]],"match":15,"span":[31,45],"start":[0,6,1],"end":[0,6,14]},{"unit":0,"name":"OUTNUM","parent":28,"groups":[[30]],"match":16,"span":[31,44],"start":[0,6,1],"end":[0,6,13]},{"unit":0,"name":"VALUE","parent":29,"groups":[[31]],"match":5,"span":[38,43],"start":[0,6,8],"end":[0,6,12]},{"unit":0,"name":"OP","parent":30,"groups":[[32]],"match":6,"span":[38,43],"start":[0,6,8],"end":[0,6,12]},{"unit":0,"name":"UNARY","parent":31,"groups":[[33]],"match":7,"span":[38,43],"start":[0,6,8],"end":[0,6,12]},{"unit":0,"name":"OPN","parent":32,"groups":[[34]],"match":13,"span":[38,43],"start":[0,6,8],"end":[0,6,12]},{"unit":0,"name":"VAR","parent":33,"groups":[],"match":14,"span":[38,43],"start":[0,6,8],"end":[0,6,12],"captures":["score"]}],"matches":[{"kind":"grammar","rule":"$DIM$;","component":"SENTENCE","line":87,"alternative":46,"expansion":1},{"kind":"grammar","rule":"$TYPE$$EMPTY$$TOKEN$=$VALUE$","component":"DIM","line":56,"alternative":7,"expansion":1},{"kind":"grammar","rule":"@^int@","component":"TYPE","line":2,"alternative":4,"expansion":1},{"kind":"grammar","rule":"@^\\s+@","component":"EMPTY","line":162,"alternative":1,"expansion":1},{"kind":"grammar","rule":"@(^[A-Za-z][A-Za-z0-9_]*)(\\[[A-Za-z0-9][A-Za-z0-9_]{0,254}\\])*@","component":"TOKEN","line":7,"alternative":1,"expansion":1},{"kind":"grammar","rule":"$OP$","component":"VALUE","line":38,"alternative":1,"expansion":1},{"kind":"expression","rule":"Delegated to the precedence parser","component":null,"line":null,"alternative":null,"expansion":null},{"kind":"grammar","rule":"$OPN$","component":"UNARY","line":41,"alternative":5,"expansion":1},{"kind":"grammar","rule":"$CONST$","component":"OPN","line":26,"alternative":13,"expansion":1},{"kind":"grammar","rule":"@^-?(?:0[xX][0-9A-Fa-f](?:_?[0-9A-Fa-f]){0,254}|0[bB][01](?:_?[01]){0,254}|0[oO][0-7](?:_?[0-7]){0,254}|[0-9](?:_?[0-9]){0,254})(?![A-Za-z0-9_])@","component":"CONST","line":22,"alternative":1,"expansion":1},{"kind":"grammar","rule":"@^auto(?![A-Za-z0-9_])@","component":"TYPE","line":2,"alternative":1,"expansion":1},{"kind":"expression","rule":"+ · precedence 4 · left associative","component":null,"line":null,"alternative":null,"expansion":null},{"kind":"expression","rule":"* · precedence 5 · left associative","component":null,"line":null,"alternative":null,"expansion":null},{"kind":"grammar","rule":"$VAR$","component":"OPN","line":26,"alternative":12,"expansion":1},{"kind":"grammar","rule":"@((^(?!struct$)(?!class\\b)(?!void$)(?!in$)(?!if$)(?!do$)(?!while$)(?!for$)(?!out$)(?!outnum$)(?!else$)(?!func\\b)(?!return\\b)(?!struct$)(?!int$)(?!asm$)(?!double$)(?!break$)(?!continue$)(?!switch$)(?!case$)(?!default$)[A-Za-z][A-Za-z0-9_]*(?:::[A-Za-z][A-Za-z0-9_]*)*)(\\[[A-Za-z0-9][A-Za-z0-9_]{0,254}\\])*)(\\.(((?!struct$)(?!class$)(?!in$)(?!if$)(?!do$)(?!while$)(?!for$)(?!print$)(?!asm$)(?!else$)(?!func\\b)(?!return$)(?!struct$)(?!int$)(?!double$)[A-Za-z_][A-Za-z0-9_]*)(\\[[A-Za-z0-9][A-Za-z0-9_]{0,254}\\])*))*@","component":"VAR","line":21,"alternative":2,"expansion":1},{"kind":"grammar","rule":"$OUTNUM$;","component":"SENTENCE","line":87,"alternative":30,"expansion":1},{"kind":"grammar","rule":"outnum($VALUE$)","component":"OUTNUM","line":111,"alternative":1,"expansion":1}],"files":["lesson_expression.y"],"entry":0},"normalized":[{"text":"int seed=2;","file":"lesson_expression.y","line":4,"entry":true},{"text":"auto score=1+seed*3;","file":"lesson_expression.y","line":5,"entry":true},{"text":"outnum(score);","file":"lesson_expression.y","line":6,"entry":true}],"parsed":true,"c":"#include \"native_runtime.h\"\n#include \u003climits.h\u003e\n#include \u003cstdbool.h\u003e\n#include \u003cwchar.h\u003e\n\nint main(void) {\n    static int64_t memory[Y_MEMORY_SIZE - Y_ETP];\n    int64_t *y_mem = memory - Y_ETP;\n    int64_t y_pc = 0, dst, value, sp;\n    int64_t *cell;\n    y_io_init();\n        y_pc = 0;\n        value = y_add(y_add(y_mem[Y_EBP], INT64_C(1), y_pc), 1, y_pc);\n        if (value \u003e= Y_MEMORY_SIZE) y_fail(y_pc, \"stack overflow\");\n        if (value \u003e y_mem[Y_ESP]) y_mem[Y_ESP] = value;\n        cell = \u0026y_mem[INT64_C(0)];\n        value = INT64_C(2);\n        *cell = value;\n        y_pc = 2;\n        value = y_add(y_add(y_mem[Y_EBP], INT64_C(2), y_pc), 1, y_pc);\n        if (value \u003e= Y_MEMORY_SIZE) y_fail(y_pc, \"stack overflow\");\n        if (value \u003e y_mem[Y_ESP]) y_mem[Y_ESP] = value;\n        cell = \u0026y_mem[(-INT64_C(1))];\n        value = y_mem[INT64_C(0)];\n        *cell = value;\n        y_pc = 4;\n        cell = \u0026y_mem[(-INT64_C(1))];\n        value = y_mul(*cell, INT64_C(3), y_pc);\n        *cell = value;\n        y_pc = 5;\n        cell = \u0026y_mem[(-INT64_C(1))];\n        value = y_add(*cell, INT64_C(1), y_pc);\n        *cell = value;\n        cell = \u0026y_mem[INT64_C(1)];\n        value = y_mem[(-INT64_C(1))];\n        *cell = value;\n        y_pc = 7;\n        y_write_number(y_mem[INT64_C(1)], y_pc);\n    return y_finish(0);\n}\n","vm":{"steps":[{"pc":0,"next":1,"registers":{"EAX":"0","EBX":"0","EBP":"0","ESP":"2","EIP":"1","EFG":"0","ETP":"0"},"values":[["seed",0,"0"],["score",1,"0"]],"frame":"","base":0,"memory":["0","0"],"written":0},{"pc":1,"next":2,"registers":{"EAX":"0","EBX":"0","EBP":"0","ESP":"2","EIP":"2","EFG":"0","ETP":"0"},"values":[["seed",0,"2"],["score",1,"0"]],"frame":"","base":0,"memory":["2","0"],"written":0},{"pc":2,"next":3,"registers":{"EAX":"0","EBX":"0","EBP":"0","ESP":"3","EIP":"3","EFG":"0","ETP":"0"},"values":[["seed",0,"2"],["score",1,"0"]],"frame":"","base":0,"memory":["2","0","0"],"written":0},{"pc":3,"next":4,"registers":{"EAX":"2","EBX":"0","EBP":"0","ESP":"3","EIP":"4","EFG":"0","ETP":"0"},"values":[["seed",0,"2"],["score",1,"0"]],"frame":"","base":0,"memory":["2","0","0"],"written":0},{"pc":4,"next":5,"registers":{"EAX":"6","EBX":"0","EBP":"0","ESP":"3","EIP":"5","EFG":"0","ETP":"0"},"values":[["seed",0,"2"],["score",1,"0"]],"frame":"","base":0,"memory":["2","0","0"],"written":0},{"pc":5,"next":6,"registers":{"EAX":"7","EBX":"0","EBP":"0","ESP":"3","EIP":"6","EFG":"0","ETP":"0"},"values":[["seed",0,"2"],["score",1,"0"]],"frame":"","base":0,"memory":["2","0","0"],"written":0},{"pc":6,"next":7,"registers":{"EAX":"7","EBX":"0","EBP":"0","ESP":"3","EIP":"7","EFG":"0","ETP":"0"},"values":[["seed",0,"2"],["score",1,"7"]],"frame":"","base":0,"memory":["2","7","0"],"written":0},{"pc":7,"next":null,"registers":{"EAX":"7","EBX":"0","EBP":"0","ESP":"3","EIP":"8","EFG":"0","ETP":"0"},"values":[["seed",0,"2"],["score",1,"7"]],"frame":"","base":0,"memory":["2","7","0"],"written":1}],"output":"7","stopped":null,"exit":0},"experiment":"给加法加括号","variant":{"title":"表达式与优先级","file":"lesson_expression.y","source":"// 先算乘法，还是先算加法？\n#define FACTOR 3\n\nint seed = 2;\nauto score = (1 + seed) * FACTOR;\noutnum(score);\n","focus":5,"warnings":[],"ir":[{"code":"ALLOC 1","scope":"","file":"lesson_expression.y","line":4,"entry":true,"c":["y_pc = 0;","value = y_add(y_add(y_mem[Y_EBP], INT64_C(1), y_pc), 1, y_pc);","if (value \u003e= Y_MEMORY_SIZE) y_fail(y_pc, \"stack overflow\");","if (value \u003e y_mem[Y_ESP]) y_mem[Y_ESP] = value;"]},{"code":"MOV $0 2","scope":"","file":"lesson_expression.y","line":4,"entry":true,"c":["cell = \u0026y_mem[INT64_C(0)];","value = INT64_C(2);","*cell = value;"]},{"code":"ALLOC 2","scope":"","file":"lesson_expression.y","line":5,"entry":true,"c":["y_pc = 2;","value = y_add(y_add(y_mem[Y_EBP], INT64_C(2), y_pc), 1, y_pc);","if (value \u003e= Y_MEMORY_SIZE) y_fail(y_pc, \"stack overflow\");","if (value \u003e y_mem[Y_ESP]) y_mem[Y_ESP] = value;"]},{"code":"MOV EAX 1","scope":"","file":"lesson_expression.y","line":5,"entry":true,"c":["cell = \u0026y_mem[(-INT64_C(1))];","value = INT64_C(1);","*cell = value;"]},{"code":"ADD EAX $0","scope":"","file":"lesson_expression.y","line":5,"entry":true,"c":["y_pc = 4;","cell = \u0026y_mem[(-INT64_C(1))];","value = y_add(*cell, y_mem[INT64_C(0)], y_pc);","*cell = value;"]},{"code":"MUL EAX 3","scope":"","file":"lesson_expression.y","line":5,"entry":true,"c":["y_pc = 5;","cell = \u0026y_mem[(-INT64_C(1))];","value = y_mul(*cell, INT64_C(3), y_pc);","*cell = value;"]},{"code":"MOV $1 EAX","scope":"","file":"lesson_expression.y","line":5,"entry":true,"c":["cell = \u0026y_mem[INT64_C(1)];","value = y_mem[(-INT64_C(1))];","*cell = value;"]},{"code":"OUTNUM $1","scope":"","file":"lesson_expression.y","line":6,"entry":true,"c":["y_pc = 7;","y_write_number(y_mem[INT64_C(1)], y_pc);"]}],"layout":[{"name":"seed","type":"int","slot":0,"scope":""},{"name":"score","type":"int","slot":1,"scope":""}],"types":[{"name":"score","line":5,"kinds":["int"]}],"calls":[],"tree":{"units":[{"path":"lesson_expression.y","name":"lesson_expression.y","text":"int seed=2;auto score=(1+seed)*3;outnum(score);","roots":[0,10,32],"astral":[]}],"nodes":[{"unit":0,"name":"SENTENCE","parent":null,"groups":[[1]],"match":0,"span":[0,11],"start":[0,4,1],"end":[0,4,13]},{"unit":0,"name":"DIM","parent":0,"groups":[[2],[3],[4],[5]],"match":1,"span":[0,10],"start":[0,4,1],"end":[0,4,12]},{"unit":0,"name":"TYPE","parent":1,"groups":[],"match":2,"span":[0,3],"start":[0,4,1],"end":[0,4,3],"captures":["int"]},{"unit":0,"name":"EMPTY","parent":1,"groups":[],"match":3,"span":[3,4],"start":[0,4,4],"end":[0,4,4]},{"unit":0,"name":"TOKEN","parent":1,"groups":[],"match":4,"span":[4,8],"start":[0,4,5],"end":[0,4,8],"captures":["seed"]},{"unit":0,"name":"VALUE","parent":1,"groups":[[6]],"match":5,"span":[9,10],"start":[0,4,12],"end":[0,4,12]},{"unit":0,"name":"OP","parent":5,"groups":[[7]],"match":6,"span":[9,10],"start":[0,4,12],"end":[0,4,12]},{"unit":0,"name":"UNARY","parent":6,"groups":[[8]],"match":7,"span":[9,10],"start":[0,4,12],"end":[0,4,12]},{"unit":0,"name":"OPN","parent":7,"groups":[[9]],"match":8,"span":[9,10],"start":[0,4,12],"end":[0,4,12]},{"unit":0,"name":"CONST","parent":8,"groups":[],"match":9,"span":[9,10],"start":[0,4,12],"end":[0,4,12],"captures":["2"]},{"unit":0,"name":"SENTENCE","parent":null,"groups":[[11]],"match":0,"span":[11,33],"start":[0,5,null],"end":[0,5,null]},{"unit":0,"name":"DIM","parent":10,"groups":[[12],[13],[14],[15]],"match":1,"span":[11,32],"start":[0,5,null],"end":[0,5,null]},{"unit":0,"name":"TYPE","parent":11,"groups":[],"match":10,"span":[11,15],"start":[0,5,null],"end":[0,5,null],"captures":["auto"]},{"unit":0,"name":"EMPTY","parent":11,"groups":[],"match":3,"span":[15,16],"start":[0,5,null],"end":[0,5,null]},{"unit":0,"name":"TOKEN","parent":11,"groups":[],"match":4,"span":[16,21],"start":[0,5,null],"end":[0,5,null],"captures":["score"]},{"unit":0,"name":"VALUE","parent":11,"groups":[[16]],"match":5,"span":[22,32],"start":[0,5,null],"end":[0,5,null]},{"unit":0,"name":"OP","parent":15,"groups":[[17]],"match":6,"span":[22,32],"start":[0,5,null],"end":[0,5,null]},{"unit":0,"name":"MUL","parent":16,"groups":[[18],[29]],"match":11,"span":[22,32],"start":[0,5,null],"end":[0,5,null]},{"unit":0,"name":"UNARY","parent":17,"groups":[[19]],"match":7,"span":[22,30],"start":[0,5,null],"end":[0,5,null]},{"unit":0,"name":"OPN","parent":18,"groups":[[20]],"match":12,"span":[22,30],"start":[0,5,null],"end":[0,5,null]},{"unit":0,"name":"VALUE","parent":19,"groups":[[21]],"match":5,"span":[23,29],"start":[0,5,null],"end":[0,5,null]},{"unit":0,"name":"OP","parent":20,"groups":[[22]],"match":6,"span":[23,29],"start":[0,5,null],"end":[0,5,null]},{"unit":0,"name":"ADD","parent":21,"groups":[[23],[26]],"match":13,"span":[23,29],"start":[0,5,null],"end":[0,5,null]},{"unit":0,"name":"UNARY","parent":22,"groups":[[24]],"match":7,"span":[23,24],"start":[0,5,null],"end":[0,5,null]},{"unit":0,"name":"OPN","parent":23,"groups":[[25]],"match":8,"span":[23,24],"start":[0,5,null],"end":[0,5,null]},{"unit":0,"name":"CONST","parent":24,"groups":[],"match":9,"span":[23,24],"start":[0,5,null],"end":[0,5,null],"captures":["1"]},{"unit":0,"name":"UNARY","parent":22,"groups":[[27]],"match":7,"span":[25,29],"start":[0,5,null],"end":[0,5,null]},{"unit":0,"name":"OPN","parent":26,"groups":[[28]],"match":14,"span":[25,29],"start":[0,5,null],"end":[0,5,null]},{"unit":0,"name":"VAR","parent":27,"groups":[],"match":15,"span":[25,29],"start":[0,5,null],"end":[0,5,null],"captures":["seed"]},{"unit":0,"name":"UNARY","parent":17,"groups":[[30]],"match":7,"span":[31,32],"start":[0,5,null],"end":[0,5,null]},{"unit":0,"name":"OPN","parent":29,"groups":[[31]],"match":8,"span":[31,32],"start":[0,5,null],"end":[0,5,null]},{"unit":0,"name":"CONST","parent":30,"groups":[],"match":9,"span":[31,32],"start":[0,5,null],"end":[0,5,null],"captures":["3"]},{"unit":0,"name":"SENTENCE","parent":null,"groups":[[33]],"match":16,"span":[33,47],"start":[0,6,1],"end":[0,6,14]},{"unit":0,"name":"OUTNUM","parent":32,"groups":[[34]],"match":17,"span":[33,46],"start":[0,6,1],"end":[0,6,13]},{"unit":0,"name":"VALUE","parent":33,"groups":[[35]],"match":5,"span":[40,45],"start":[0,6,8],"end":[0,6,12]},{"unit":0,"name":"OP","parent":34,"groups":[[36]],"match":6,"span":[40,45],"start":[0,6,8],"end":[0,6,12]},{"unit":0,"name":"UNARY","parent":35,"groups":[[37]],"match":7,"span":[40,45],"start":[0,6,8],"end":[0,6,12]},{"unit":0,"name":"OPN","parent":36,"groups":[[38]],"match":14,"span":[40,45],"start":[0,6,8],"end":[0,6,12]},{"unit":0,"name":"VAR","parent":37,"groups":[],"match":15,"span":[40,45],"start":[0,6,8],"end":[0,6,12],"captures":["score"]}],"matches":[{"kind":"grammar","rule":"$DIM$;","component":"SENTENCE","line":87,"alternative":46,"expansion":1},{"kind":"grammar","rule":"$TYPE$$EMPTY$$TOKEN$=$VALUE$","component":"DIM","line":56,"alternative":7,"expansion":1},{"kind":"grammar","rule":"@^int@","component":"TYPE","line":2,"alternative":4,"expansion":1},{"kind":"grammar","rule":"@^\\s+@","component":"EMPTY","line":162,"alternative":1,"expansion":1},{"kind":"grammar","rule":"@(^[A-Za-z][A-Za-z0-9_]*)(\\[[A-Za-z0-9][A-Za-z0-9_]{0,254}\\])*@","component":"TOKEN","line":7,"alternative":1,"expansion":1},{"kind":"grammar","rule":"$OP$","component":"VALUE","line":38,"alternative":1,"expansion":1},{"kind":"expression","rule":"Delegated to the precedence parser","component":null,"line":null,"alternative":null,"expansion":null},{"kind":"grammar","rule":"$OPN$","component":"UNARY","line":41,"alternative":5,"expansion":1},{"kind":"grammar","rule":"$CONST$","component":"OPN","line":26,"alternative":13,"expansion":1},{"kind":"grammar","rule":"@^-?(?:0[xX][0-9A-Fa-f](?:_?[0-9A-Fa-f]){0,254}|0[bB][01](?:_?[01]){0,254}|0[oO][0-7](?:_?[0-7]){0,254}|[0-9](?:_?[0-9]){0,254})(?![A-Za-z0-9_])@","component":"CONST","line":22,"alternative":1,"expansion":1},{"kind":"grammar","rule":"@^auto(?![A-Za-z0-9_])@","component":"TYPE","line":2,"alternative":1,"expansion":1},{"kind":"expression","rule":"* · precedence 5 · left associative","component":null,"line":null,"alternative":null,"expansion":null},{"kind":"grammar","rule":"($VALUE$)","component":"OPN","line":26,"alternative":14,"expansion":1},{"kind":"expression","rule":"+ · precedence 4 · left associative","component":null,"line":null,"alternative":null,"expansion":null},{"kind":"grammar","rule":"$VAR$","component":"OPN","line":26,"alternative":12,"expansion":1},{"kind":"grammar","rule":"@((^(?!struct$)(?!class\\b)(?!void$)(?!in$)(?!if$)(?!do$)(?!while$)(?!for$)(?!out$)(?!outnum$)(?!else$)(?!func\\b)(?!return\\b)(?!struct$)(?!int$)(?!asm$)(?!double$)(?!break$)(?!continue$)(?!switch$)(?!case$)(?!default$)[A-Za-z][A-Za-z0-9_]*(?:::[A-Za-z][A-Za-z0-9_]*)*)(\\[[A-Za-z0-9][A-Za-z0-9_]{0,254}\\])*)(\\.(((?!struct$)(?!class$)(?!in$)(?!if$)(?!do$)(?!while$)(?!for$)(?!print$)(?!asm$)(?!else$)(?!func\\b)(?!return$)(?!struct$)(?!int$)(?!double$)[A-Za-z_][A-Za-z0-9_]*)(\\[[A-Za-z0-9][A-Za-z0-9_]{0,254}\\])*))*@","component":"VAR","line":21,"alternative":2,"expansion":1},{"kind":"grammar","rule":"$OUTNUM$;","component":"SENTENCE","line":87,"alternative":30,"expansion":1},{"kind":"grammar","rule":"outnum($VALUE$)","component":"OUTNUM","line":111,"alternative":1,"expansion":1}],"files":["lesson_expression.y"],"entry":0},"normalized":[{"text":"int seed=2;","file":"lesson_expression.y","line":4,"entry":true},{"text":"auto score=(1+seed)*3;","file":"lesson_expression.y","line":5,"entry":true},{"text":"outnum(score);","file":"lesson_expression.y","line":6,"entry":true}],"parsed":true,"c":"#include \"native_runtime.h\"\n#include \u003climits.h\u003e\n#include \u003cstdbool.h\u003e\n#include \u003cwchar.h\u003e\n\nint main(void) {\n    static int64_t memory[Y_MEMORY_SIZE - Y_ETP];\n    int64_t *y_mem = memory - Y_ETP;\n    int64_t y_pc = 0, dst, value, sp;\n    int64_t *cell;\n    y_io_init();\n        y_pc = 0;\n        value = y_add(y_add(y_mem[Y_EBP], INT64_C(1), y_pc), 1, y_pc);\n        if (value \u003e= Y_MEMORY_SIZE) y_fail(y_pc, \"stack overflow\");\n        if (value \u003e y_mem[Y_ESP]) y_mem[Y_ESP] = value;\n        cell = \u0026y_mem[INT64_C(0)];\n        value = INT64_C(2);\n        *cell = value;\n        y_pc = 2;\n        value = y_add(y_add(y_mem[Y_EBP], INT64_C(2), y_pc), 1, y_pc);\n        if (value \u003e= Y_MEMORY_SIZE) y_fail(y_pc, \"stack overflow\");\n        if (value \u003e y_mem[Y_ESP]) y_mem[Y_ESP] = value;\n        cell = \u0026y_mem[(-INT64_C(1))];\n        value = INT64_C(1);\n        *cell = value;\n        y_pc = 4;\n        cell = \u0026y_mem[(-INT64_C(1))];\n        value = y_add(*cell, y_mem[INT64_C(0)], y_pc);\n        *cell = value;\n        y_pc = 5;\n        cell = \u0026y_mem[(-INT64_C(1))];\n        value = y_mul(*cell, INT64_C(3), y_pc);\n        *cell = value;\n        cell = \u0026y_mem[INT64_C(1)];\n        value = y_mem[(-INT64_C(1))];\n        *cell = value;\n        y_pc = 7;\n        y_write_number(y_mem[INT64_C(1)], y_pc);\n    return y_finish(0);\n}\n","vm":{"steps":[{"pc":0,"next":1,"registers":{"EAX":"0","EBX":"0","EBP":"0","ESP":"2","EIP":"1","EFG":"0","ETP":"0"},"values":[["seed",0,"0"],["score",1,"0"]],"frame":"","base":0,"memory":["0","0"],"written":0},{"pc":1,"next":2,"registers":{"EAX":"0","EBX":"0","EBP":"0","ESP":"2","EIP":"2","EFG":"0","ETP":"0"},"values":[["seed",0,"2"],["score",1,"0"]],"frame":"","base":0,"memory":["2","0"],"written":0},{"pc":2,"next":3,"registers":{"EAX":"0","EBX":"0","EBP":"0","ESP":"3","EIP":"3","EFG":"0","ETP":"0"},"values":[["seed",0,"2"],["score",1,"0"]],"frame":"","base":0,"memory":["2","0","0"],"written":0},{"pc":3,"next":4,"registers":{"EAX":"1","EBX":"0","EBP":"0","ESP":"3","EIP":"4","EFG":"0","ETP":"0"},"values":[["seed",0,"2"],["score",1,"0"]],"frame":"","base":0,"memory":["2","0","0"],"written":0},{"pc":4,"next":5,"registers":{"EAX":"3","EBX":"0","EBP":"0","ESP":"3","EIP":"5","EFG":"0","ETP":"0"},"values":[["seed",0,"2"],["score",1,"0"]],"frame":"","base":0,"memory":["2","0","0"],"written":0},{"pc":5,"next":6,"registers":{"EAX":"9","EBX":"0","EBP":"0","ESP":"3","EIP":"6","EFG":"0","ETP":"0"},"values":[["seed",0,"2"],["score",1,"0"]],"frame":"","base":0,"memory":["2","0","0"],"written":0},{"pc":6,"next":7,"registers":{"EAX":"9","EBX":"0","EBP":"0","ESP":"3","EIP":"7","EFG":"0","ETP":"0"},"values":[["seed",0,"2"],["score",1,"9"]],"frame":"","base":0,"memory":["2","9","0"],"written":0},{"pc":7,"next":null,"registers":{"EAX":"9","EBX":"0","EBP":"0","ESP":"3","EIP":"8","EFG":"0","ETP":"0"},"values":[["seed",0,"2"],["score",1,"9"]],"frame":"","base":0,"memory":["2","9","0"],"written":1}],"output":"9","stopped":null,"exit":0}}},{"title":"循环与跳转","file":"lesson_loop.y","source":"// 循环条件比循环体多执行几次？\nauto total = 0;\nint i = 1;\nwhile (i \u003c= 3) {\n    total = total + i;\n    i = i + 1;\n}\noutnum(total);\n","focus":4,"warnings":[],"ir":[{"code":"ALLOC 1","scope":"","file":"lesson_loop.y","line":2,"entry":true,"c":["y_pc = 0;","value = y_add(y_add(y_mem[Y_EBP], INT64_C(1), y_pc), 1, y_pc);","if (value \u003e= Y_MEMORY_SIZE) y_fail(y_pc, \"stack overflow\");","if (value \u003e y_mem[Y_ESP]) y_mem[Y_ESP] = value;"]},{"code":"MOV $0 0","scope":"","file":"lesson_loop.y","line":2,"entry":true,"c":["cell = \u0026y_mem[INT64_C(0)];","value = INT64_C(0);","*cell = value;"]},{"code":"ALLOC 2","scope":"","file":"lesson_loop.y","line":3,"entry":true,"c":["y_pc = 2;","value = y_add(y_add(y_mem[Y_EBP], INT64_C(2), y_pc), 1, y_pc);","if (value \u003e= Y_MEMORY_SIZE) y_fail(y_pc, \"stack overflow\");","if (value \u003e y_mem[Y_ESP]) y_mem[Y_ESP] = value;"]},{"code":"MOV $1 1","scope":"","file":"lesson_loop.y","line":3,"entry":true,"c":["cell = \u0026y_mem[INT64_C(1)];","value = INT64_C(1);","*cell = value;"]},{"code":"LE $1 3","scope":"","file":"lesson_loop.y","line":4,"entry":true,"c":["y_mem[Y_EFG] = !(y_mem[INT64_C(1)] \u003c= INT64_C(3));"]},{"code":"JPIF 8","scope":"","file":"lesson_loop.y","line":4,"entry":true,"target":13,"c":["if (y_mem[Y_EFG] == 1) { goto y_13; }"]},{"code":"MOV EAX $0","scope":"","file":"lesson_loop.y","line":5,"entry":true,"c":["cell = \u0026y_mem[(-INT64_C(1))];","value = y_mem[INT64_C(0)];","*cell = value;"]},{"code":"ADD EAX $1","scope":"","file":"lesson_loop.y","line":5,"entry":true,"c":["y_pc = 7;","cell = \u0026y_mem[(-INT64_C(1))];","value = y_add(*cell, y_mem[INT64_C(1)], y_pc);","*cell = value;"]},{"code":"MOV $0 EAX","scope":"","file":"lesson_loop.y","line":5,"entry":true,"c":["cell = \u0026y_mem[INT64_C(0)];","value = y_mem[(-INT64_C(1))];","*cell = value;"]},{"code":"MOV EAX $1","scope":"","file":"lesson_loop.y","line":6,"entry":true,"c":["cell = \u0026y_mem[(-INT64_C(1))];","value = y_mem[INT64_C(1)];","*cell = value;"]},{"code":"ADD EAX 1","scope":"","file":"lesson_loop.y","line":6,"entry":true,"c":["y_pc = 10;","cell = \u0026y_mem[(-INT64_C(1))];","value = y_add(*cell, INT64_C(1), y_pc);","*cell = value;"]},{"code":"MOV $1 EAX","scope":"","file":"lesson_loop.y","line":6,"entry":true,"c":["cell = \u0026y_mem[INT64_C(1)];","value = y_mem[(-INT64_C(1))];","*cell = value;"]},{"code":"JMP -8","scope":"","file":"lesson_loop.y","line":6,"entry":true,"target":4,"c":["goto y_4;"]},{"code":"OUTNUM $0","scope":"","file":"lesson_loop.y","line":8,"entry":true,"c":["y_pc = 13;","y_write_number(y_mem[INT64_C(0)], y_pc);"]}],"layout":[{"name":"total","type":"int","slot":0,"scope":""},{"name":"i","type":"int","slot":1,"scope":""}],"types":[{"name":"total","line":2,"kinds":["int"]}],"calls":[],"tree":{"units":[{"path":"lesson_loop.y","name":"lesson_loop.y","text":"auto total=0;int i=1;while(i\u003c=3){total=total+i;i=i+1;}outnum(total);","roots":[0,10,20,61],"astral":[]}],"nodes":[{"unit":0,"name":"SENTENCE","parent":null,"groups":[[1]],"match":0,"span":[0,13],"start":[0,2,1],"end":[0,2,15]},{"unit":0,"name":"DIM","parent":0,"groups":[[2],[3],[4],[5]],"match":1,"span":[0,12],"start":[0,2,1],"end":[0,2,14]},{"unit":0,"name":"TYPE","parent":1,"groups":[],"match":2,"span":[0,4],"start":[0,2,1],"end":[0,2,4],"captures":["auto"]},{"unit":0,"name":"EMPTY","parent":1,"groups":[],"match":3,"span":[4,5],"start":[0,2,5],"end":[0,2,5]},{"unit":0,"name":"TOKEN","parent":1,"groups":[],"match":4,"span":[5,10],"start":[0,2,6],"end":[0,2,10],"captures":["total"]},{"unit":0,"name":"VALUE","parent":1,"groups":[[6]],"match":5,"span":[11,12],"start":[0,2,14],"end":[0,2,14]},{"unit":0,"name":"OP","parent":5,"groups":[[7]],"match":6,"span":[11,12],"start":[0,2,14],"end":[0,2,14]},{"unit":0,"name":"UNARY","parent":6,"groups":[[8]],"match":7,"span":[11,12],"start":[0,2,14],"end":[0,2,14]},{"unit":0,"name":"OPN","parent":7,"groups":[[9]],"match":8,"span":[11,12],"start":[0,2,14],"end":[0,2,14]},{"unit":0,"name":"CONST","parent":8,"groups":[],"match":9,"span":[11,12],"start":[0,2,14],"end":[0,2,14],"captures":["0"]},{"unit":0,"name":"SENTENCE","parent":null,"groups":[[11]],"match":0,"span":[13,21],"start":[0,3,1],"end":[0,3,10]},{"unit":0,"name":"DIM","parent":10,"groups":[[12],[13],[14],[15]],"match":1,"span":[13,20],"start":[0,3,1],"end":[0,3,9]},{"unit":0,"name":"TYPE","parent":11,"groups":[],"match":10,"span":[13,16],"start":[0,3,1],"end":[0,3,3],"captures":["int"]},{"unit":0,"name":"EMPTY","parent":11,"groups":[],"match":3,"span":[16,17],"start":[0,3,4],"end":[0,3,4]},{"unit":0,"name":"TOKEN","parent":11,"groups":[],"match":4,"span":[17,18],"start":[0,3,5],"end":[0,3,5],"captures":["i"]},{"unit":0,"name":"VALUE","parent":11,"groups":[[16]],"match":5,"span":[19,20],"start":[0,3,9],"end":[0,3,9]},{"unit":0,"name":"OP","parent":15,"groups":[[17]],"match":6,"span":[19,20],"start":[0,3,9],"end":[0,3,9]},{"unit":0,"name":"UNARY","parent":16,"groups":[[18]],"match":7,"span":[19,20],"start":[0,3,9],"end":[0,3,9]},{"unit":0,"name":"OPN","parent":17,"groups":[[19]],"match":8,"span":[19,20],"start":[0,3,9],"end":[0,3,9]},{"unit":0,"name":"CONST","parent":18,"groups":[],"match":9,"span":[19,20],"start":[0,3,9],"end":[0,3,9],"captures":["1"]},{"unit":0,"name":"SENTENCE","parent":null,"groups":[[21]],"match":11,"span":[21,54],"start":[0,4,1],"end":[0,7,1]},{"unit":0,"name":"WHILE","parent":20,"groups":[[22],[34]],"match":12,"span":[21,54],"start":[0,4,1],"end":[0,7,1]},{"unit":0,"name":"COND","parent":21,"groups":[[23]],"match":13,"span":[27,31],"start":[0,4,8],"end":[0,4,13]},{"unit":0,"name":"LOGICAL_AND","parent":22,"groups":[[24]],"match":14,"span":[27,31],"start":[0,4,8],"end":[0,4,13]},{"unit":0,"name":"COND_ATOM","parent":23,"groups":[[25]],"match":15,"span":[27,31],"start":[0,4,8],"end":[0,4,13]},{"unit":0,"name":"JUDGE","parent":24,"groups":[[26],[30]],"match":16,"span":[27,31],"start":[0,4,8],"end":[0,4,13]},{"unit":0,"name":"OP","parent":25,"groups":[[27]],"match":6,"span":[27,28],"start":[0,4,8],"end":[0,4,8]},{"unit":0,"name":"UNARY","parent":26,"groups":[[28]],"match":7,"span":[27,28],"start":[0,4,8],"end":[0,4,8]},{"unit":0,"name":"OPN","parent":27,"groups":[[29]],"match":17,"span":[27,28],"start":[0,4,8],"end":[0,4,8]},{"unit":0,"name":"VAR","parent":28,"groups":[],"match":18,"span":[27,28],"start":[0,4,8],"end":[0,4,8],"captures":["i"]},{"unit":0,"name":"OP","parent":25,"groups":[[31]],"match":6,"span":[30,31],"start":[0,4,13],"end":[0,4,13]},{"unit":0,"name":"UNARY","parent":30,"groups":[[32]],"match":7,"span":[30,31],"start":[0,4,13],"end":[0,4,13]},{"unit":0,"name":"OPN","parent":31,"groups":[[33]],"match":8,"span":[30,31],"start":[0,4,13],"end":[0,4,13]},{"unit":0,"name":"CONST","parent":32,"groups":[],"match":9,"span":[30,31],"start":[0,4,13],"end":[0,4,13],"captures":["3"]},{"unit":0,"name":"AREA","parent":21,"groups":[[35],[36,48],[60]],"match":19,"span":[32,54],"start":[0,4,16],"end":[0,7,1]},{"unit":0,"name":"AREA_S","parent":34,"groups":[],"match":20,"span":[32,33],"start":[0,4,16],"end":[0,4,16]},{"unit":0,"name":"SENTENCE","parent":34,"groups":[[37]],"match":21,"span":[33,47],"start":[0,5,5],"end":[0,5,22]},{"unit":0,"name":"EQUAL","parent":36,"groups":[[38],[39]],"match":22,"span":[33,46],"start":[0,5,5],"end":[0,5,21]},{"unit":0,"name":"VAR","parent":37,"groups":[],"match":18,"span":[33,38],"start":[0,5,5],"end":[0,5,9],"captures":["total"]},{"unit":0,"name":"VALUE","parent":37,"groups":[[40]],"match":5,"span":[39,46],"start":[0,5,13],"end":[0,5,21]},{"unit":0,"name":"OP","parent":39,"groups":[[41]],"match":6,"span":[39,46],"start":[0,5,13],"end":[0,5,21]},{"unit":0,"name":"ADD","parent":40,"groups":[[42],[45]],"match":23,"span":[39,46],"start":[0,5,13],"end":[0,5,21]},{"unit":0,"name":"UNARY","parent":41,"groups":[[43]],"match":7,"span":[39,44],"start":[0,5,13],"end":[0,5,17]},{"unit":0,"name":"OPN","parent":42,"groups":[[44]],"match":17,"span":[39,44],"start":[0,5,13],"end":[0,5,17]},{"unit":0,"name":"VAR","parent":43,"groups":[],"match":18,"span":[39,44],"start":[0,5,13],"end":[0,5,17],"captures":["total"]},{"unit":0,"name":"UNARY","parent":41,"groups":[[46]],"match":7,"span":[45,46],"start":[0,5,21],"end":[0,5,21]},{"unit":0,"name":"OPN","parent":45,"groups":[[47]],"match":17,"span":[45,46],"start":[0,5,21],"end":[0,5,21]},{"unit":0,"name":"VAR","parent":46,"groups":[],"match":18,"span":[45,46],"start":[0,5,21],"end":[0,5,21],"captures":["i"]},{"unit":0,"name":"SENTENCE","parent":34,"groups":[[49]],"match":21,"span":[47,53],"start":[0,6,5],"end":[0,6,14]},{"unit":0,"name":"EQUAL","parent":48,"groups":[[50],[51]],"match":22,"span":[47,52],"start":[0,6,5],"end":[0,6,13]},{"unit":0,"name":"VAR","parent":49,"groups":[],"match":18,"span":[47,48],"start":[0,6,5],"end":[0,6,5],"captures":["i"]},{"unit":0,"name":"VALUE","parent":49,"groups":[[52]],"match":5,"span":[49,52],"start":[0,6,9],"end":[0,6,13]},{"unit":0,"name":"OP","parent":51,"groups":[[53]],"match":6,"span":[49,52],"start":[0,6,9],"end":[0,6,13]},{"unit":0,"name":"ADD","parent":52,"groups":[[54],[57]],"match":23,"span":[49,52],"start":[0,6,9],"end":[0,6,13]},{"unit":0,"name":"UNARY","parent":53,"groups":[[55]],"match":7,"span":[49,50],"start":[0,6,9],"end":[0,6,9]},{"unit":0,"name":"OPN","parent":54,"groups":[[56]],"match":17,"span":[49,50],"start":[0,6,9],"end":[0,6,9]},{"unit":0,"name":"VAR","parent":55,"groups":[],"match":18,"span":[49,50],"start":[0,6,9],"end":[0,6,9],"captures":["i"]},{"unit":0,"name":"UNARY","parent":53,"groups":[[58]],"match":7,"span":[51,52],"start":[0,6,13],"end":[0,6,13]},{"unit":0,"name":"OPN","parent":57,"groups":[[59]],"match":8,"span":[51,52],"start":[0,6,13],"end":[0,6,13]},{"unit":0,"name":"CONST","parent":58,"groups":[],"match":9,"span":[51,52],"start":[0,6,13],"end":[0,6,13],"captures":["1"]},{"unit":0,"name":"AREA_E","parent":34,"groups":[],"match":24,"span":[53,54],"start":[0,7,1],"end":[0,7,1]},{"unit":0,"name":"SENTENCE","parent":null,"groups":[[62]],"match":25,"span":[54,68],"start":[0,8,1],"end":[0,8,14]},{"unit":0,"name":"OUTNUM","parent":61,"groups":[[63]],"match":26,"span":[54,67],"start":[0,8,1],"end":[0,8,13]},{"unit":0,"name":"VALUE","parent":62,"groups":[[64]],"match":5,"span":[61,66],"start":[0,8,8],"end":[0,8,12]},{"unit":0,"name":"OP","parent":63,"groups":[[65]],"match":6,"span":[61,66],"start":[0,8,8],"end":[0,8,12]},{"unit":0,"name":"UNARY","parent":64,"groups":[[66]],"match":7,"span":[61,66],"start":[0,8,8],"end":[0,8,12]},{"unit":0,"name":"OPN","parent":65,"groups":[[67]],"match":17,"span":[61,66],"start":[0,8,8],"end":[0,8,12]},{"unit":0,"name":"VAR","parent":66,"groups":[],"match":18,"span":[61,66],"start":[0,8,8],"end":[0,8,12],"captures":["total"]}],"matches":[{"kind":"grammar","rule":"$DIM$;","component":"SENTENCE","line":87,"alternative":46,"expansion":1},{"kind":"grammar","rule":"$TYPE$$EMPTY$$TOKEN$=$VALUE$","component":"DIM","line":56,"alternative":7,"expansion":1},{"kind":"grammar","rule":"@^auto(?![A-Za-z0-9_])@","component":"TYPE","line":2,"alternative":1,"expansion":1},{"kind":"grammar","rule":"@^\\s+@","component":"EMPTY","line":162,"alternative":1,"expansion":1},{"kind":"grammar","rule":"@(^[A-Za-z][A-Za-z0-9_]*)(\\[[A-Za-z0-9][A-Za-z0-9_]{0,254}\\])*@","component":"TOKEN","line":7,"alternative":1,"expansion":1},{"kind":"grammar","rule":"$OP$","component":"VALUE","line":38,"alternative":1,"expansion":1},{"kind":"expression","rule":"Delegated to the precedence parser","component":null,"line":null,"alternative":null,"expansion":null},{"kind":"grammar","rule":"$OPN$","component":"UNARY","line":41,"alternative":5,"expansion":1},{"kind":"grammar","rule":"$CONST$","component":"OPN","line":26,"alternative":13,"expansion":1},{"kind":"grammar","rule":"@^-?(?:0[xX][0-9A-Fa-f](?:_?[0-9A-Fa-f]){0,254}|0[bB][01](?:_?[01]){0,254}|0[oO][0-7](?:_?[0-7]){0,254}|[0-9](?:_?[0-9]){0,254})(?![A-Za-z0-9_])@","component":"CONST","line":22,"alternative":1,"expansion":1},{"kind":"grammar","rule":"@^int@","component":"TYPE","line":2,"alternative":4,"expansion":1},{"kind":"grammar","rule":"$WHILE$","component":"SENTENCE","line":87,"alternative":26,"expansion":2},{"kind":"grammar","rule":"while($COND$)$AREA$","component":"WHILE","line":105,"alternative":1,"expansion":1},{"kind":"grammar","rule":"$LOGICAL_AND$","component":"COND","line":98,"alternative":2,"expansion":1},{"kind":"grammar","rule":"$COND_ATOM$","component":"LOGICAL_AND","line":99,"alternative":2,"expansion":1},{"kind":"grammar","rule":"$JUDGE$","component":"COND_ATOM","line":100,"alternative":1,"expansion":1},{"kind":"grammar","rule":"$OP$\u003c=$OP$","component":"JUDGE","line":97,"alternative":3,"expansion":1},{"kind":"grammar","rule":"$VAR$","component":"OPN","line":26,"alternative":12,"expansion":1},{"kind":"grammar","rule":"@((^(?!struct$)(?!class\\b)(?!void$)(?!in$)(?!if$)(?!do$)(?!while$)(?!for$)(?!out$)(?!outnum$)(?!else$)(?!func\\b)(?!return\\b)(?!struct$)(?!int$)(?!asm$)(?!double$)(?!break$)(?!continue$)(?!switch$)(?!case$)(?!default$)[A-Za-z][A-Za-z0-9_]*(?:::[A-Za-z][A-Za-z0-9_]*)*)(\\[[A-Za-z0-9][A-Za-z0-9_]{0,254}\\])*)(\\.(((?!struct$)(?!class$)(?!in$)(?!if$)(?!do$)(?!while$)(?!for$)(?!print$)(?!asm$)(?!else$)(?!func\\b)(?!return$)(?!struct$)(?!int$)(?!double$)[A-Za-z_][A-Za-z0-9_]*)(\\[[A-Za-z0-9][A-Za-z0-9_]{0,254}\\])*))*@","component":"VAR","line":21,"alternative":2,"expansion":1},{"kind":"grammar","rule":"$AREA_S$$SENTENCE$$AREA_E$","component":"AREA","line":96,"alternative":1,"expansion":1},{"kind":"grammar","rule":"{","component":"AREA_S","line":94,"alternative":1,"expansion":1},{"kind":"grammar","rule":"$EQUAL$;","component":"SENTENCE","line":87,"alternative":28,"expansion":2},{"kind":"grammar","rule":"$VAR$=$VALUE$","component":"EQUAL","line":82,"alternative":7,"expansion":2},{"kind":"expression","rule":"+ · precedence 4 · left associative","component":null,"line":null,"alternative":null,"expansion":null},{"kind":"grammar","rule":"}","component":"AREA_E","line":95,"alternative":1,"expansion":1},{"kind":"grammar","rule":"$OUTNUM$;","component":"SENTENCE","line":87,"alternative":30,"expansion":1},{"kind":"grammar","rule":"outnum($VALUE$)","component":"OUTNUM","line":111,"alternative":1,"expansion":1}],"files":["lesson_loop.y"],"entry":0},"normalized":[{"text":"auto total=0;","file":"lesson_loop.y","line":2,"entry":true},{"text":"int i=1;","file":"lesson_loop.y","line":3,"entry":true},{"text":"while(i\u003c=3){","file":"lesson_loop.y","line":4,"entry":true},{"text":"total=total+i;","file":"lesson_loop.y","line":5,"entry":true},{"text":"i=i+1;","file":"lesson_loop.y","line":6,"entry":true},{"text":"}","file":"lesson_loop.y","line":7,"entry":true},{"text":"outnum(total);","file":"lesson_loop.y","line":8,"entry":true}],"parsed":true,"c":"#include \"native_runtime.h\"\n#include \u003climits.h\u003e\n#include \u003cstdbool.h\u003e\n#include \u003cwchar.h\u003e\n\nint main(void) {\n    static int64_t memory[Y_MEMORY_SIZE - Y_ETP];\n    int64_t *y_mem = memory - Y_ETP;\n    int64_t y_pc = 0, dst, value, sp;\n    int64_t *cell;\n    y_io_init();\n        y_pc = 0;\n        value = y_add(y_add(y_mem[Y_EBP], INT64_C(1), y_pc), 1, y_pc);\n        if (value \u003e= Y_MEMORY_SIZE) y_fail(y_pc, \"stack overflow\");\n        if (value \u003e y_mem[Y_ESP]) y_mem[Y_ESP] = value;\n        cell = \u0026y_mem[INT64_C(0)];\n        value = INT64_C(0);\n        *cell = value;\n        y_pc = 2;\n        value = y_add(y_add(y_mem[Y_EBP], INT64_C(2), y_pc), 1, y_pc);\n        if (value \u003e= Y_MEMORY_SIZE) y_fail(y_pc, \"stack overflow\");\n        if (value \u003e y_mem[Y_ESP]) y_mem[Y_ESP] = value;\n        cell = \u0026y_mem[INT64_C(1)];\n        value = INT64_C(1);\n        *cell = value;\n    y_4:\n        y_mem[Y_EFG] = !(y_mem[INT64_C(1)] \u003c= INT64_C(3));\n        if (y_mem[Y_EFG] == 1) { goto y_13; }\n        cell = \u0026y_mem[(-INT64_C(1))];\n        value = y_mem[INT64_C(0)];\n        *cell = value;\n        y_pc = 7;\n        cell = \u0026y_mem[(-INT64_C(1))];\n        value = y_add(*cell, y_mem[INT64_C(1)], y_pc);\n        *cell = value;\n        cell = \u0026y_mem[INT64_C(0)];\n        value = y_mem[(-INT64_C(1))];\n        *cell = value;\n        cell = \u0026y_mem[(-INT64_C(1))];\n        value = y_mem[INT64_C(1)];\n        *cell = value;\n        y_pc = 10;\n        cell = \u0026y_mem[(-INT64_C(1))];\n        value = y_add(*cell, INT64_C(1), y_pc);\n        *cell = value;\n        cell = \u0026y_mem[INT64_C(1)];\n        value = y_mem[(-INT64_C(1))];\n        *cell = value;\n        goto y_4;\n    y_13:\n        y_pc = 13;\n        y_write_number(y_mem[INT64_C(0)], y_pc);\n    return y_finish(0);\n}\n","vm":{"steps":[{"pc":0,"next":1,"registers":{"EAX":"0","EBX":"0","EBP":"0","ESP":"2","EIP":"1","EFG":"0","ETP":"0"},"values":[["total",0,"0"],["i",1,"0"]],"frame":"","base":0,"memory":["0","0"],"written":0},{"pc":1,"next":2,"registers":{"EAX":"0","EBX":"0","EBP":"0","ESP":"2","EIP":"2","EFG":"0","ETP":"0"},"values":[["total",0,"0"],["i",1,"0"]],"frame":"","base":0,"memory":["0","0"],"written":0},{"pc":2,"next":3,"registers":{"EAX":"0","EBX":"0","EBP":"0","ESP":"3","EIP":"3","EFG":"0","ETP":"0"},"values":[["total",0,"0"],["i",1,"0"]],"frame":"","base":0,"memory":["0","0","0"],"written":0},{"pc":3,"next":4,"registers":{"EAX":"0","EBX":"0","EBP":"0","ESP":"3","EIP":"4","EFG":"0","ETP":"0"},"values":[["total",0,"0"],["i",1,"1"]],"frame":"","base":0,"memory":["0","1","0"],"written":0},{"pc":4,"next":5,"registers":{"EAX":"0","EBX":"0","EBP":"0","ESP":"3","EIP":"5","EFG":"0","ETP":"0"},"values":[["total",0,"0"],["i",1,"1"]],"frame":"","base":0,"memory":["0","1","0"],"written":0},{"pc":5,"next":6,"registers":{"EAX":"0","EBX":"0","EBP":"0","ESP":"3","EIP":"6","EFG":"0","ETP":"0"},"values":[["total",0,"0"],["i",1,"1"]],"frame":"","base":0,"memory":["0","1","0"],"written":0},{"pc":6,"next":7,"registers":{"EAX":"0","EBX":"0","EBP":"0","ESP":"3","EIP":"7","EFG":"0","ETP":"0"},"values":[["total",0,"0"],["i",1,"1"]],"frame":"","base":0,"memory":["0","1","0"],"written":0},{"pc":7,"next":8,"registers":{"EAX":"1","EBX":"0","EBP":"0","ESP":"3","EIP":"8","EFG":"0","ETP":"0"},"values":[["total",0,"0"],["i",1,"1"]],"frame":"","base":0,"memory":["0","1","0"],"written":0},{"pc":8,"next":9,"registers":{"EAX":"1","EBX":"0","EBP":"0","ESP":"3","EIP":"9","EFG":"0","ETP":"0"},"values":[["total",0,"1"],["i",1,"1"]],"frame":"","base":0,"memory":["1","1","0"],"written":0},{"pc":9,"next":10,"registers":{"EAX":"1","EBX":"0","EBP":"0","ESP":"3","EIP":"10","EFG":"0","ETP":"0"},"values":[["total",0,"1"],["i",1,"1"]],"frame":"","base":0,"memory":["1","1","0"],"written":0},{"pc":10,"next":11,"registers":{"EAX":"2","EBX":"0","EBP":"0","ESP":"3","EIP":"11","EFG":"0","ETP":"0"},"values":[["total",0,"1"],["i",1,"1"]],"frame":"","base":0,"memory":["1","1","0"],"written":0},{"pc":11,"next":12,"registers":{"EAX":"2","EBX":"0","EBP":"0","ESP":"3","EIP":"12","EFG":"0","ETP":"0"},"values":[["total",0,"1"],["i",1,"2"]],"frame":"","base":0,"memory":["1","2","0"],"written":0},{"pc":12,"next":4,"registers":{"EAX":"2","EBX":"0","EBP":"0","ESP":"3","EIP":"4","EFG":"0","ETP":"0"},"values":[["total",0,"1"],["i",1,"2"]],"frame":"","base":0,"memory":["1","2","0"],"written":0},{"pc":4,"next":5,"registers":{"EAX":"2","EBX":"0","EBP":"0","ESP":"3","EIP":"5","EFG":"0","ETP":"0"},"values":[["total",0,"1"],["i",1,"2"]],"frame":"","base":0,"memory":["1","2","0"],"written":0},{"pc":5,"next":6,"registers":{"EAX":"2","EBX":"0","EBP":"0","ESP":"3","EIP":"6","EFG":"0","ETP":"0"},"values":[["total",0,"1"],["i",1,"2"]],"frame":"","base":0,"memory":["1","2","0"],"written":0},{"pc":6,"next":7,"registers":{"EAX":"1","EBX":"0","EBP":"0","ESP":"3","EIP":"7","EFG":"0","ETP":"0"},"values":[["total",0,"1"],["i",1,"2"]],"frame":"","base":0,"memory":["1","2","0"],"written":0},{"pc":7,"next":8,"registers":{"EAX":"3","EBX":"0","EBP":"0","ESP":"3","EIP":"8","EFG":"0","ETP":"0"},"values":[["total",0,"1"],["i",1,"2"]],"frame":"","base":0,"memory":["1","2","0"],"written":0},{"pc":8,"next":9,"registers":{"EAX":"3","EBX":"0","EBP":"0","ESP":"3","EIP":"9","EFG":"0","ETP":"0"},"values":[["total",0,"3"],["i",1,"2"]],"frame":"","base":0,"memory":["3","2","0"],"written":0},{"pc":9,"next":10,"registers":{"EAX":"2","EBX":"0","EBP":"0","ESP":"3","EIP":"10","EFG":"0","ETP":"0"},"values":[["total",0,"3"],["i",1,"2"]],"frame":"","base":0,"memory":["3","2","0"],"written":0},{"pc":10,"next":11,"registers":{"EAX":"3","EBX":"0","EBP":"0","ESP":"3","EIP":"11","EFG":"0","ETP":"0"},"values":[["total",0,"3"],["i",1,"2"]],"frame":"","base":0,"memory":["3","2","0"],"written":0},{"pc":11,"next":12,"registers":{"EAX":"3","EBX":"0","EBP":"0","ESP":"3","EIP":"12","EFG":"0","ETP":"0"},"values":[["total",0,"3"],["i",1,"3"]],"frame":"","base":0,"memory":["3","3","0"],"written":0},{"pc":12,"next":4,"registers":{"EAX":"3","EBX":"0","EBP":"0","ESP":"3","EIP":"4","EFG":"0","ETP":"0"},"values":[["total",0,"3"],["i",1,"3"]],"frame":"","base":0,"memory":["3","3","0"],"written":0},{"pc":4,"next":5,"registers":{"EAX":"3","EBX":"0","EBP":"0","ESP":"3","EIP":"5","EFG":"0","ETP":"0"},"values":[["total",0,"3"],["i",1,"3"]],"frame":"","base":0,"memory":["3","3","0"],"written":0},{"pc":5,"next":6,"registers":{"EAX":"3","EBX":"0","EBP":"0","ESP":"3","EIP":"6","EFG":"0","ETP":"0"},"values":[["total",0,"3"],["i",1,"3"]],"frame":"","base":0,"memory":["3","3","0"],"written":0},{"pc":6,"next":7,"registers":{"EAX":"3","EBX":"0","EBP":"0","ESP":"3","EIP":"7","EFG":"0","ETP":"0"},"values":[["total",0,"3"],["i",1,"3"]],"frame":"","base":0,"memory":["3","3","0"],"written":0},{"pc":7,"next":8,"registers":{"EAX":"6","EBX":"0","EBP":"0","ESP":"3","EIP":"8","EFG":"0","ETP":"0"},"values":[["total",0,"3"],["i",1,"3"]],"frame":"","base":0,"memory":["3","3","0"],"written":0},{"pc":8,"next":9,"registers":{"EAX":"6","EBX":"0","EBP":"0","ESP":"3","EIP":"9","EFG":"0","ETP":"0"},"values":[["total",0,"6"],["i",1,"3"]],"frame":"","base":0,"memory":["6","3","0"],"written":0},{"pc":9,"next":10,"registers":{"EAX":"3","EBX":"0","EBP":"0","ESP":"3","EIP":"10","EFG":"0","ETP":"0"},"values":[["total",0,"6"],["i",1,"3"]],"frame":"","base":0,"memory":["6","3","0"],"written":0},{"pc":10,"next":11,"registers":{"EAX":"4","EBX":"0","EBP":"0","ESP":"3","EIP":"11","EFG":"0","ETP":"0"},"values":[["total",0,"6"],["i",1,"3"]],"frame":"","base":0,"memory":["6","3","0"],"written":0},{"pc":11,"next":12,"registers":{"EAX":"4","EBX":"0","EBP":"0","ESP":"3","EIP":"12","EFG":"0","ETP":"0"},"values":[["total",0,"6"],["i",1,"4"]],"frame":"","base":0,"memory":["6","4","0"],"written":0},{"pc":12,"next":4,"registers":{"EAX":"4","EBX":"0","EBP":"0","ESP":"3","EIP":"4","EFG":"0","ETP":"0"},"values":[["total",0,"6"],["i",1,"4"]],"frame":"","base":0,"memory":["6","4","0"],"written":0},{"pc":4,"next":5,"registers":{"EAX":"4","EBX":"0","EBP":"0","ESP":"3","EIP":"5","EFG":"1","ETP":"0"},"values":[["total",0,"6"],["i",1,"4"]],"frame":"","base":0,"memory":["6","4","0"],"written":0},{"pc":5,"next":13,"registers":{"EAX":"4","EBX":"0","EBP":"0","ESP":"3","EIP":"13","EFG":"1","ETP":"0"},"values":[["total",0,"6"],["i",1,"4"]],"frame":"","base":0,"memory":["6","4","0"],"written":0},{"pc":13,"next":null,"registers":{"EAX":"4","EBX":"0","EBP":"0","ESP":"3","EIP":"14","EFG":"1","ETP":"0"},"values":[["total",0,"6"],["i",1,"4"]],"frame":"","base":0,"memory":["6","4","0"],"written":1}],"output":"6","stopped":null,"exit":0},"experiment":"把上限改成 5","variant":{"title":"循环与跳转","file":"lesson_loop.y","source":"// 循环条件比循环体多执行几次？\nauto total = 0;\nint i = 1;\nwhile (i \u003c= 5) {\n    total = total + i;\n    i = i + 1;\n}\noutnum(total);\n","focus":4,"warnings":[],"ir":[{"code":"ALLOC 1","scope":"","file":"lesson_loop.y","line":2,"entry":true,"c":["y_pc = 0;","value = y_add(y_add(y_mem[Y_EBP], INT64_C(1), y_pc), 1, y_pc);","if (value \u003e= Y_MEMORY_SIZE) y_fail(y_pc, \"stack overflow\");","if (value \u003e y_mem[Y_ESP]) y_mem[Y_ESP] = value;"]},{"code":"MOV $0 0","scope":"","file":"lesson_loop.y","line":2,"entry":true,"c":["cell = \u0026y_mem[INT64_C(0)];","value = INT64_C(0);","*cell = value;"]},{"code":"ALLOC 2","scope":"","file":"lesson_loop.y","line":3,"entry":true,"c":["y_pc = 2;","value = y_add(y_add(y_mem[Y_EBP], INT64_C(2), y_pc), 1, y_pc);","if (value \u003e= Y_MEMORY_SIZE) y_fail(y_pc, \"stack overflow\");","if (value \u003e y_mem[Y_ESP]) y_mem[Y_ESP] = value;"]},{"code":"MOV $1 1","scope":"","file":"lesson_loop.y","line":3,"entry":true,"c":["cell = \u0026y_mem[INT64_C(1)];","value = INT64_C(1);","*cell = value;"]},{"code":"LE $1 5","scope":"","file":"lesson_loop.y","line":4,"entry":true,"c":["y_mem[Y_EFG] = !(y_mem[INT64_C(1)] \u003c= INT64_C(5));"]},{"code":"JPIF 8","scope":"","file":"lesson_loop.y","line":4,"entry":true,"target":13,"c":["if (y_mem[Y_EFG] == 1) { goto y_13; }"]},{"code":"MOV EAX $0","scope":"","file":"lesson_loop.y","line":5,"entry":true,"c":["cell = \u0026y_mem[(-INT64_C(1))];","value = y_mem[INT64_C(0)];","*cell = value;"]},{"code":"ADD EAX $1","scope":"","file":"lesson_loop.y","line":5,"entry":true,"c":["y_pc = 7;","cell = \u0026y_mem[(-INT64_C(1))];","value = y_add(*cell, y_mem[INT64_C(1)], y_pc);","*cell = value;"]},{"code":"MOV $0 EAX","scope":"","file":"lesson_loop.y","line":5,"entry":true,"c":["cell = \u0026y_mem[INT64_C(0)];","value = y_mem[(-INT64_C(1))];","*cell = value;"]},{"code":"MOV EAX $1","scope":"","file":"lesson_loop.y","line":6,"entry":true,"c":["cell = \u0026y_mem[(-INT64_C(1))];","value = y_mem[INT64_C(1)];","*cell = value;"]},{"code":"ADD EAX 1","scope":"","file":"lesson_loop.y","line":6,"entry":true,"c":["y_pc = 10;","cell = \u0026y_mem[(-INT64_C(1))];","value = y_add(*cell, INT64_C(1), y_pc);","*cell = value;"]},{"code":"MOV $1 EAX","scope":"","file":"lesson_loop.y","line":6,"entry":true,"c":["cell = \u0026y_mem[INT64_C(1)];","value = y_mem[(-INT64_C(1))];","*cell = value;"]},{"code":"JMP -8","scope":"","file":"lesson_loop.y","line":6,"entry":true,"target":4,"c":["goto y_4;"]},{"code":"OUTNUM $0","scope":"","file":"lesson_loop.y","line":8,"entry":true,"c":["y_pc = 13;","y_write_number(y_mem[INT64_C(0)], y_pc);"]}],"layout":[{"name":"total","type":"int","slot":0,"scope":""},{"name":"i","type":"int","slot":1,"scope":""}],"types":[{"name":"total","line":2,"kinds":["int"]}],"calls":[],"tree":{"units":[{"path":"lesson_loop.y","name":"lesson_loop.y","text":"auto total=0;int i=1;while(i\u003c=5){total=total+i;i=i+1;}outnum(total);","roots":[0,10,20,61],"astral":[]}],"nodes":[{"unit":0,"name":"SENTENCE","parent":null,"groups":[[1]],"match":0,"span":[0,13],"start":[0,2,1],"end":[0,2,15]},{"unit":0,"name":"DIM","parent":0,"groups":[[2],[3],[4],[5]],"match":1,"span":[0,12],"start":[0,2,1],"end":[0,2,14]},{"unit":0,"name":"TYPE","parent":1,"groups":[],"match":2,"span":[0,4],"start":[0,2,1],"end":[0,2,4],"captures":["auto"]},{"unit":0,"name":"EMPTY","parent":1,"groups":[],"match":3,"span":[4,5],"start":[0,2,5],"end":[0,2,5]},{"unit":0,"name":"TOKEN","parent":1,"groups":[],"match":4,"span":[5,10],"start":[0,2,6],"end":[0,2,10],"captures":["total"]},{"unit":0,"name":"VALUE","parent":1,"groups":[[6]],"match":5,"span":[11,12],"start":[0,2,14],"end":[0,2,14]},{"unit":0,"name":"OP","parent":5,"groups":[[7]],"match":6,"span":[11,12],"start":[0,2,14],"end":[0,2,14]},{"unit":0,"name":"UNARY","parent":6,"groups":[[8]],"match":7,"span":[11,12],"start":[0,2,14],"end":[0,2,14]},{"unit":0,"name":"OPN","parent":7,"groups":[[9]],"match":8,"span":[11,12],"start":[0,2,14],"end":[0,2,14]},{"unit":0,"name":"CONST","parent":8,"groups":[],"match":9,"span":[11,12],"start":[0,2,14],"end":[0,2,14],"captures":["0"]},{"unit":0,"name":"SENTENCE","parent":null,"groups":[[11]],"match":0,"span":[13,21],"start":[0,3,1],"end":[0,3,10]},{"unit":0,"name":"DIM","parent":10,"groups":[[12],[13],[14],[15]],"match":1,"span":[13,20],"start":[0,3,1],"end":[0,3,9]},{"unit":0,"name":"TYPE","parent":11,"groups":[],"match":10,"span":[13,16],"start":[0,3,1],"end":[0,3,3],"captures":["int"]},{"unit":0,"name":"EMPTY","parent":11,"groups":[],"match":3,"span":[16,17],"start":[0,3,4],"end":[0,3,4]},{"unit":0,"name":"TOKEN","parent":11,"groups":[],"match":4,"span":[17,18],"start":[0,3,5],"end":[0,3,5],"captures":["i"]},{"unit":0,"name":"VALUE","parent":11,"groups":[[16]],"match":5,"span":[19,20],"start":[0,3,9],"end":[0,3,9]},{"unit":0,"name":"OP","parent":15,"groups":[[17]],"match":6,"span":[19,20],"start":[0,3,9],"end":[0,3,9]},{"unit":0,"name":"UNARY","parent":16,"groups":[[18]],"match":7,"span":[19,20],"start":[0,3,9],"end":[0,3,9]},{"unit":0,"name":"OPN","parent":17,"groups":[[19]],"match":8,"span":[19,20],"start":[0,3,9],"end":[0,3,9]},{"unit":0,"name":"CONST","parent":18,"groups":[],"match":9,"span":[19,20],"start":[0,3,9],"end":[0,3,9],"captures":["1"]},{"unit":0,"name":"SENTENCE","parent":null,"groups":[[21]],"match":11,"span":[21,54],"start":[0,4,1],"end":[0,7,1]},{"unit":0,"name":"WHILE","parent":20,"groups":[[22],[34]],"match":12,"span":[21,54],"start":[0,4,1],"end":[0,7,1]},{"unit":0,"name":"COND","parent":21,"groups":[[23]],"match":13,"span":[27,31],"start":[0,4,8],"end":[0,4,13]},{"unit":0,"name":"LOGICAL_AND","parent":22,"groups":[[24]],"match":14,"span":[27,31],"start":[0,4,8],"end":[0,4,13]},{"unit":0,"name":"COND_ATOM","parent":23,"groups":[[25]],"match":15,"span":[27,31],"start":[0,4,8],"end":[0,4,13]},{"unit":0,"name":"JUDGE","parent":24,"groups":[[26],[30]],"match":16,"span":[27,31],"start":[0,4,8],"end":[0,4,13]},{"unit":0,"name":"OP","parent":25,"groups":[[27]],"match":6,"span":[27,28],"start":[0,4,8],"end":[0,4,8]},{"unit":0,"name":"UNARY","parent":26,"groups":[[28]],"match":7,"span":[27,28],"start":[0,4,8],"end":[0,4,8]},{"unit":0,"name":"OPN","parent":27,"groups":[[29]],"match":17,"span":[27,28],"start":[0,4,8],"end":[0,4,8]},{"unit":0,"name":"VAR","parent":28,"groups":[],"match":18,"span":[27,28],"start":[0,4,8],"end":[0,4,8],"captures":["i"]},{"unit":0,"name":"OP","parent":25,"groups":[[31]],"match":6,"span":[30,31],"start":[0,4,13],"end":[0,4,13]},{"unit":0,"name":"UNARY","parent":30,"groups":[[32]],"match":7,"span":[30,31],"start":[0,4,13],"end":[0,4,13]},{"unit":0,"name":"OPN","parent":31,"groups":[[33]],"match":8,"span":[30,31],"start":[0,4,13],"end":[0,4,13]},{"unit":0,"name":"CONST","parent":32,"groups":[],"match":9,"span":[30,31],"start":[0,4,13],"end":[0,4,13],"captures":["5"]},{"unit":0,"name":"AREA","parent":21,"groups":[[35],[36,48],[60]],"match":19,"span":[32,54],"start":[0,4,16],"end":[0,7,1]},{"unit":0,"name":"AREA_S","parent":34,"groups":[],"match":20,"span":[32,33],"start":[0,4,16],"end":[0,4,16]},{"unit":0,"name":"SENTENCE","parent":34,"groups":[[37]],"match":21,"span":[33,47],"start":[0,5,5],"end":[0,5,22]},{"unit":0,"name":"EQUAL","parent":36,"groups":[[38],[39]],"match":22,"span":[33,46],"start":[0,5,5],"end":[0,5,21]},{"unit":0,"name":"VAR","parent":37,"groups":[],"match":18,"span":[33,38],"start":[0,5,5],"end":[0,5,9],"captures":["total"]},{"unit":0,"name":"VALUE","parent":37,"groups":[[40]],"match":5,"span":[39,46],"start":[0,5,13],"end":[0,5,21]},{"unit":0,"name":"OP","parent":39,"groups":[[41]],"match":6,"span":[39,46],"start":[0,5,13],"end":[0,5,21]},{"unit":0,"name":"ADD","parent":40,"groups":[[42],[45]],"match":23,"span":[39,46],"start":[0,5,13],"end":[0,5,21]},{"unit":0,"name":"UNARY","parent":41,"groups":[[43]],"match":7,"span":[39,44],"start":[0,5,13],"end":[0,5,17]},{"unit":0,"name":"OPN","parent":42,"groups":[[44]],"match":17,"span":[39,44],"start":[0,5,13],"end":[0,5,17]},{"unit":0,"name":"VAR","parent":43,"groups":[],"match":18,"span":[39,44],"start":[0,5,13],"end":[0,5,17],"captures":["total"]},{"unit":0,"name":"UNARY","parent":41,"groups":[[46]],"match":7,"span":[45,46],"start":[0,5,21],"end":[0,5,21]},{"unit":0,"name":"OPN","parent":45,"groups":[[47]],"match":17,"span":[45,46],"start":[0,5,21],"end":[0,5,21]},{"unit":0,"name":"VAR","parent":46,"groups":[],"match":18,"span":[45,46],"start":[0,5,21],"end":[0,5,21],"captures":["i"]},{"unit":0,"name":"SENTENCE","parent":34,"groups":[[49]],"match":21,"span":[47,53],"start":[0,6,5],"end":[0,6,14]},{"unit":0,"name":"EQUAL","parent":48,"groups":[[50],[51]],"match":22,"span":[47,52],"start":[0,6,5],"end":[0,6,13]},{"unit":0,"name":"VAR","parent":49,"groups":[],"match":18,"span":[47,48],"start":[0,6,5],"end":[0,6,5],"captures":["i"]},{"unit":0,"name":"VALUE","parent":49,"groups":[[52]],"match":5,"span":[49,52],"start":[0,6,9],"end":[0,6,13]},{"unit":0,"name":"OP","parent":51,"groups":[[53]],"match":6,"span":[49,52],"start":[0,6,9],"end":[0,6,13]},{"unit":0,"name":"ADD","parent":52,"groups":[[54],[57]],"match":23,"span":[49,52],"start":[0,6,9],"end":[0,6,13]},{"unit":0,"name":"UNARY","parent":53,"groups":[[55]],"match":7,"span":[49,50],"start":[0,6,9],"end":[0,6,9]},{"unit":0,"name":"OPN","parent":54,"groups":[[56]],"match":17,"span":[49,50],"start":[0,6,9],"end":[0,6,9]},{"unit":0,"name":"VAR","parent":55,"groups":[],"match":18,"span":[49,50],"start":[0,6,9],"end":[0,6,9],"captures":["i"]},{"unit":0,"name":"UNARY","parent":53,"groups":[[58]],"match":7,"span":[51,52],"start":[0,6,13],"end":[0,6,13]},{"unit":0,"name":"OPN","parent":57,"groups":[[59]],"match":8,"span":[51,52],"start":[0,6,13],"end":[0,6,13]},{"unit":0,"name":"CONST","parent":58,"groups":[],"match":9,"span":[51,52],"start":[0,6,13],"end":[0,6,13],"captures":["1"]},{"unit":0,"name":"AREA_E","parent":34,"groups":[],"match":24,"span":[53,54],"start":[0,7,1],"end":[0,7,1]},{"unit":0,"name":"SENTENCE","parent":null,"groups":[[62]],"match":25,"span":[54,68],"start":[0,8,1],"end":[0,8,14]},{"unit":0,"name":"OUTNUM","parent":61,"groups":[[63]],"match":26,"span":[54,67],"start":[0,8,1],"end":[0,8,13]},{"unit":0,"name":"VALUE","parent":62,"groups":[[64]],"match":5,"span":[61,66],"start":[0,8,8],"end":[0,8,12]},{"unit":0,"name":"OP","parent":63,"groups":[[65]],"match":6,"span":[61,66],"start":[0,8,8],"end":[0,8,12]},{"unit":0,"name":"UNARY","parent":64,"groups":[[66]],"match":7,"span":[61,66],"start":[0,8,8],"end":[0,8,12]},{"unit":0,"name":"OPN","parent":65,"groups":[[67]],"match":17,"span":[61,66],"start":[0,8,8],"end":[0,8,12]},{"unit":0,"name":"VAR","parent":66,"groups":[],"match":18,"span":[61,66],"start":[0,8,8],"end":[0,8,12],"captures":["total"]}],"matches":[{"kind":"grammar","rule":"$DIM$;","component":"SENTENCE","line":87,"alternative":46,"expansion":1},{"kind":"grammar","rule":"$TYPE$$EMPTY$$TOKEN$=$VALUE$","component":"DIM","line":56,"alternative":7,"expansion":1},{"kind":"grammar","rule":"@^auto(?![A-Za-z0-9_])@","component":"TYPE","line":2,"alternative":1,"expansion":1},{"kind":"grammar","rule":"@^\\s+@","component":"EMPTY","line":162,"alternative":1,"expansion":1},{"kind":"grammar","rule":"@(^[A-Za-z][A-Za-z0-9_]*)(\\[[A-Za-z0-9][A-Za-z0-9_]{0,254}\\])*@","component":"TOKEN","line":7,"alternative":1,"expansion":1},{"kind":"grammar","rule":"$OP$","component":"VALUE","line":38,"alternative":1,"expansion":1},{"kind":"expression","rule":"Delegated to the precedence parser","component":null,"line":null,"alternative":null,"expansion":null},{"kind":"grammar","rule":"$OPN$","component":"UNARY","line":41,"alternative":5,"expansion":1},{"kind":"grammar","rule":"$CONST$","component":"OPN","line":26,"alternative":13,"expansion":1},{"kind":"grammar","rule":"@^-?(?:0[xX][0-9A-Fa-f](?:_?[0-9A-Fa-f]){0,254}|0[bB][01](?:_?[01]){0,254}|0[oO][0-7](?:_?[0-7]){0,254}|[0-9](?:_?[0-9]){0,254})(?![A-Za-z0-9_])@","component":"CONST","line":22,"alternative":1,"expansion":1},{"kind":"grammar","rule":"@^int@","component":"TYPE","line":2,"alternative":4,"expansion":1},{"kind":"grammar","rule":"$WHILE$","component":"SENTENCE","line":87,"alternative":26,"expansion":2},{"kind":"grammar","rule":"while($COND$)$AREA$","component":"WHILE","line":105,"alternative":1,"expansion":1},{"kind":"grammar","rule":"$LOGICAL_AND$","component":"COND","line":98,"alternative":2,"expansion":1},{"kind":"grammar","rule":"$COND_ATOM$","component":"LOGICAL_AND","line":99,"alternative":2,"expansion":1},{"kind":"grammar","rule":"$JUDGE$","component":"COND_ATOM","line":100,"alternative":1,"expansion":1},{"kind":"grammar","rule":"$OP$\u003c=$OP$","component":"JUDGE","line":97,"alternative":3,"expansion":1},{"kind":"grammar","rule":"$VAR$","component":"OPN","line":26,"alternative":12,"expansion":1},{"kind":"grammar","rule":"@((^(?!struct$)(?!class\\b)(?!void$)(?!in$)(?!if$)(?!do$)(?!while$)(?!for$)(?!out$)(?!outnum$)(?!else$)(?!func\\b)(?!return\\b)(?!struct$)(?!int$)(?!asm$)(?!double$)(?!break$)(?!continue$)(?!switch$)(?!case$)(?!default$)[A-Za-z][A-Za-z0-9_]*(?:::[A-Za-z][A-Za-z0-9_]*)*)(\\[[A-Za-z0-9][A-Za-z0-9_]{0,254}\\])*)(\\.(((?!struct$)(?!class$)(?!in$)(?!if$)(?!do$)(?!while$)(?!for$)(?!print$)(?!asm$)(?!else$)(?!func\\b)(?!return$)(?!struct$)(?!int$)(?!double$)[A-Za-z_][A-Za-z0-9_]*)(\\[[A-Za-z0-9][A-Za-z0-9_]{0,254}\\])*))*@","component":"VAR","line":21,"alternative":2,"expansion":1},{"kind":"grammar","rule":"$AREA_S$$SENTENCE$$AREA_E$","component":"AREA","line":96,"alternative":1,"expansion":1},{"kind":"grammar","rule":"{","component":"AREA_S","line":94,"alternative":1,"expansion":1},{"kind":"grammar","rule":"$EQUAL$;","component":"SENTENCE","line":87,"alternative":28,"expansion":2},{"kind":"grammar","rule":"$VAR$=$VALUE$","component":"EQUAL","line":82,"alternative":7,"expansion":2},{"kind":"expression","rule":"+ · precedence 4 · left associative","component":null,"line":null,"alternative":null,"expansion":null},{"kind":"grammar","rule":"}","component":"AREA_E","line":95,"alternative":1,"expansion":1},{"kind":"grammar","rule":"$OUTNUM$;","component":"SENTENCE","line":87,"alternative":30,"expansion":1},{"kind":"grammar","rule":"outnum($VALUE$)","component":"OUTNUM","line":111,"alternative":1,"expansion":1}],"files":["lesson_loop.y"],"entry":0},"normalized":[{"text":"auto total=0;","file":"lesson_loop.y","line":2,"entry":true},{"text":"int i=1;","file":"lesson_loop.y","line":3,"entry":true},{"text":"while(i\u003c=5){","file":"lesson_loop.y","line":4,"entry":true},{"text":"total=total+i;","file":"lesson_loop.y","line":5,"entry":true},{"text":"i=i+1;","file":"lesson_loop.y","line":6,"entry":true},{"text":"}","file":"lesson_loop.y","line":7,"entry":true},{"text":"outnum(total);","file":"lesson_loop.y","line":8,"entry":true}],"parsed":true,"c":"#include \"native_runtime.h\"\n#include \u003climits.h\u003e\n#include \u003cstdbool.h\u003e\n#include \u003cwchar.h\u003e\n\nint main(void) {\n    static int64_t memory[Y_MEMORY_SIZE - Y_ETP];\n    int64_t *y_mem = memory - Y_ETP;\n    int64_t y_pc = 0, dst, value, sp;\n    int64_t *cell;\n    y_io_init();\n        y_pc = 0;\n        value = y_add(y_add(y_mem[Y_EBP], INT64_C(1), y_pc), 1, y_pc);\n        if (value \u003e= Y_MEMORY_SIZE) y_fail(y_pc, \"stack overflow\");\n        if (value \u003e y_mem[Y_ESP]) y_mem[Y_ESP] = value;\n        cell = \u0026y_mem[INT64_C(0)];\n        value = INT64_C(0);\n        *cell = value;\n        y_pc = 2;\n        value = y_add(y_add(y_mem[Y_EBP], INT64_C(2), y_pc), 1, y_pc);\n        if (value \u003e= Y_MEMORY_SIZE) y_fail(y_pc, \"stack overflow\");\n        if (value \u003e y_mem[Y_ESP]) y_mem[Y_ESP] = value;\n        cell = \u0026y_mem[INT64_C(1)];\n        value = INT64_C(1);\n        *cell = value;\n    y_4:\n        y_mem[Y_EFG] = !(y_mem[INT64_C(1)] \u003c= INT64_C(5));\n        if (y_mem[Y_EFG] == 1) { goto y_13; }\n        cell = \u0026y_mem[(-INT64_C(1))];\n        value = y_mem[INT64_C(0)];\n        *cell = value;\n        y_pc = 7;\n        cell = \u0026y_mem[(-INT64_C(1))];\n        value = y_add(*cell, y_mem[INT64_C(1)], y_pc);\n        *cell = value;\n        cell = \u0026y_mem[INT64_C(0)];\n        value = y_mem[(-INT64_C(1))];\n        *cell = value;\n        cell = \u0026y_mem[(-INT64_C(1))];\n        value = y_mem[INT64_C(1)];\n        *cell = value;\n        y_pc = 10;\n        cell = \u0026y_mem[(-INT64_C(1))];\n        value = y_add(*cell, INT64_C(1), y_pc);\n        *cell = value;\n        cell = \u0026y_mem[INT64_C(1)];\n        value = y_mem[(-INT64_C(1))];\n        *cell = value;\n        goto y_4;\n    y_13:\n        y_pc = 13;\n        y_write_number(y_mem[INT64_C(0)], y_pc);\n    return y_finish(0);\n}\n","vm":{"steps":[{"pc":0,"next":1,"registers":{"EAX":"0","EBX":"0","EBP":"0","ESP":"2","EIP":"1","EFG":"0","ETP":"0"},"values":[["total",0,"0"],["i",1,"0"]],"frame":"","base":0,"memory":["0","0"],"written":0},{"pc":1,"next":2,"registers":{"EAX":"0","EBX":"0","EBP":"0","ESP":"2","EIP":"2","EFG":"0","ETP":"0"},"values":[["total",0,"0"],["i",1,"0"]],"frame":"","base":0,"memory":["0","0"],"written":0},{"pc":2,"next":3,"registers":{"EAX":"0","EBX":"0","EBP":"0","ESP":"3","EIP":"3","EFG":"0","ETP":"0"},"values":[["total",0,"0"],["i",1,"0"]],"frame":"","base":0,"memory":["0","0","0"],"written":0},{"pc":3,"next":4,"registers":{"EAX":"0","EBX":"0","EBP":"0","ESP":"3","EIP":"4","EFG":"0","ETP":"0"},"values":[["total",0,"0"],["i",1,"1"]],"frame":"","base":0,"memory":["0","1","0"],"written":0},{"pc":4,"next":5,"registers":{"EAX":"0","EBX":"0","EBP":"0","ESP":"3","EIP":"5","EFG":"0","ETP":"0"},"values":[["total",0,"0"],["i",1,"1"]],"frame":"","base":0,"memory":["0","1","0"],"written":0},{"pc":5,"next":6,"registers":{"EAX":"0","EBX":"0","EBP":"0","ESP":"3","EIP":"6","EFG":"0","ETP":"0"},"values":[["total",0,"0"],["i",1,"1"]],"frame":"","base":0,"memory":["0","1","0"],"written":0},{"pc":6,"next":7,"registers":{"EAX":"0","EBX":"0","EBP":"0","ESP":"3","EIP":"7","EFG":"0","ETP":"0"},"values":[["total",0,"0"],["i",1,"1"]],"frame":"","base":0,"memory":["0","1","0"],"written":0},{"pc":7,"next":8,"registers":{"EAX":"1","EBX":"0","EBP":"0","ESP":"3","EIP":"8","EFG":"0","ETP":"0"},"values":[["total",0,"0"],["i",1,"1"]],"frame":"","base":0,"memory":["0","1","0"],"written":0},{"pc":8,"next":9,"registers":{"EAX":"1","EBX":"0","EBP":"0","ESP":"3","EIP":"9","EFG":"0","ETP":"0"},"values":[["total",0,"1"],["i",1,"1"]],"frame":"","base":0,"memory":["1","1","0"],"written":0},{"pc":9,"next":10,"registers":{"EAX":"1","EBX":"0","EBP":"0","ESP":"3","EIP":"10","EFG":"0","ETP":"0"},"values":[["total",0,"1"],["i",1,"1"]],"frame":"","base":0,"memory":["1","1","0"],"written":0},{"pc":10,"next":11,"registers":{"EAX":"2","EBX":"0","EBP":"0","ESP":"3","EIP":"11","EFG":"0","ETP":"0"},"values":[["total",0,"1"],["i",1,"1"]],"frame":"","base":0,"memory":["1","1","0"],"written":0},{"pc":11,"next":12,"registers":{"EAX":"2","EBX":"0","EBP":"0","ESP":"3","EIP":"12","EFG":"0","ETP":"0"},"values":[["total",0,"1"],["i",1,"2"]],"frame":"","base":0,"memory":["1","2","0"],"written":0},{"pc":12,"next":4,"registers":{"EAX":"2","EBX":"0","EBP":"0","ESP":"3","EIP":"4","EFG":"0","ETP":"0"},"values":[["total",0,"1"],["i",1,"2"]],"frame":"","base":0,"memory":["1","2","0"],"written":0},{"pc":4,"next":5,"registers":{"EAX":"2","EBX":"0","EBP":"0","ESP":"3","EIP":"5","EFG":"0","ETP":"0"},"values":[["total",0,"1"],["i",1,"2"]],"frame":"","base":0,"memory":["1","2","0"],"written":0},{"pc":5,"next":6,"registers":{"EAX":"2","EBX":"0","EBP":"0","ESP":"3","EIP":"6","EFG":"0","ETP":"0"},"values":[["total",0,"1"],["i",1,"2"]],"frame":"","base":0,"memory":["1","2","0"],"written":0},{"pc":6,"next":7,"registers":{"EAX":"1","EBX":"0","EBP":"0","ESP":"3","EIP":"7","EFG":"0","ETP":"0"},"values":[["total",0,"1"],["i",1,"2"]],"frame":"","base":0,"memory":["1","2","0"],"written":0},{"pc":7,"next":8,"registers":{"EAX":"3","EBX":"0","EBP":"0","ESP":"3","EIP":"8","EFG":"0","ETP":"0"},"values":[["total",0,"1"],["i",1,"2"]],"frame":"","base":0,"memory":["1","2","0"],"written":0},{"pc":8,"next":9,"registers":{"EAX":"3","EBX":"0","EBP":"0","ESP":"3","EIP":"9","EFG":"0","ETP":"0"},"values":[["total",0,"3"],["i",1,"2"]],"frame":"","base":0,"memory":["3","2","0"],"written":0},{"pc":9,"next":10,"registers":{"EAX":"2","EBX":"0","EBP":"0","ESP":"3","EIP":"10","EFG":"0","ETP":"0"},"values":[["total",0,"3"],["i",1,"2"]],"frame":"","base":0,"memory":["3","2","0"],"written":0},{"pc":10,"next":11,"registers":{"EAX":"3","EBX":"0","EBP":"0","ESP":"3","EIP":"11","EFG":"0","ETP":"0"},"values":[["total",0,"3"],["i",1,"2"]],"frame":"","base":0,"memory":["3","2","0"],"written":0},{"pc":11,"next":12,"registers":{"EAX":"3","EBX":"0","EBP":"0","ESP":"3","EIP":"12","EFG":"0","ETP":"0"},"values":[["total",0,"3"],["i",1,"3"]],"frame":"","base":0,"memory":["3","3","0"],"written":0},{"pc":12,"next":4,"registers":{"EAX":"3","EBX":"0","EBP":"0","ESP":"3","EIP":"4","EFG":"0","ETP":"0"},"values":[["total",0,"3"],["i",1,"3"]],"frame":"","base":0,"memory":["3","3","0"],"written":0},{"pc":4,"next":5,"registers":{"EAX":"3","EBX":"0","EBP":"0","ESP":"3","EIP":"5","EFG":"0","ETP":"0"},"values":[["total",0,"3"],["i",1,"3"]],"frame":"","base":0,"memory":["3","3","0"],"written":0},{"pc":5,"next":6,"registers":{"EAX":"3","EBX":"0","EBP":"0","ESP":"3","EIP":"6","EFG":"0","ETP":"0"},"values":[["total",0,"3"],["i",1,"3"]],"frame":"","base":0,"memory":["3","3","0"],"written":0},{"pc":6,"next":7,"registers":{"EAX":"3","EBX":"0","EBP":"0","ESP":"3","EIP":"7","EFG":"0","ETP":"0"},"values":[["total",0,"3"],["i",1,"3"]],"frame":"","base":0,"memory":["3","3","0"],"written":0},{"pc":7,"next":8,"registers":{"EAX":"6","EBX":"0","EBP":"0","ESP":"3","EIP":"8","EFG":"0","ETP":"0"},"values":[["total",0,"3"],["i",1,"3"]],"frame":"","base":0,"memory":["3","3","0"],"written":0},{"pc":8,"next":9,"registers":{"EAX":"6","EBX":"0","EBP":"0","ESP":"3","EIP":"9","EFG":"0","ETP":"0"},"values":[["total",0,"6"],["i",1,"3"]],"frame":"","base":0,"memory":["6","3","0"],"written":0},{"pc":9,"next":10,"registers":{"EAX":"3","EBX":"0","EBP":"0","ESP":"3","EIP":"10","EFG":"0","ETP":"0"},"values":[["total",0,"6"],["i",1,"3"]],"frame":"","base":0,"memory":["6","3","0"],"written":0},{"pc":10,"next":11,"registers":{"EAX":"4","EBX":"0","EBP":"0","ESP":"3","EIP":"11","EFG":"0","ETP":"0"},"values":[["total",0,"6"],["i",1,"3"]],"frame":"","base":0,"memory":["6","3","0"],"written":0},{"pc":11,"next":12,"registers":{"EAX":"4","EBX":"0","EBP":"0","ESP":"3","EIP":"12","EFG":"0","ETP":"0"},"values":[["total",0,"6"],["i",1,"4"]],"frame":"","base":0,"memory":["6","4","0"],"written":0},{"pc":12,"next":4,"registers":{"EAX":"4","EBX":"0","EBP":"0","ESP":"3","EIP":"4","EFG":"0","ETP":"0"},"values":[["total",0,"6"],["i",1,"4"]],"frame":"","base":0,"memory":["6","4","0"],"written":0},{"pc":4,"next":5,"registers":{"EAX":"4","EBX":"0","EBP":"0","ESP":"3","EIP":"5","EFG":"0","ETP":"0"},"values":[["total",0,"6"],["i",1,"4"]],"frame":"","base":0,"memory":["6","4","0"],"written":0},{"pc":5,"next":6,"registers":{"EAX":"4","EBX":"0","EBP":"0","ESP":"3","EIP":"6","EFG":"0","ETP":"0"},"values":[["total",0,"6"],["i",1,"4"]],"frame":"","base":0,"memory":["6","4","0"],"written":0},{"pc":6,"next":7,"registers":{"EAX":"6","EBX":"0","EBP":"0","ESP":"3","EIP":"7","EFG":"0","ETP":"0"},"values":[["total",0,"6"],["i",1,"4"]],"frame":"","base":0,"memory":["6","4","0"],"written":0},{"pc":7,"next":8,"registers":{"EAX":"10","EBX":"0","EBP":"0","ESP":"3","EIP":"8","EFG":"0","ETP":"0"},"values":[["total",0,"6"],["i",1,"4"]],"frame":"","base":0,"memory":["6","4","0"],"written":0},{"pc":8,"next":9,"registers":{"EAX":"10","EBX":"0","EBP":"0","ESP":"3","EIP":"9","EFG":"0","ETP":"0"},"values":[["total",0,"10"],["i",1,"4"]],"frame":"","base":0,"memory":["10","4","0"],"written":0},{"pc":9,"next":10,"registers":{"EAX":"4","EBX":"0","EBP":"0","ESP":"3","EIP":"10","EFG":"0","ETP":"0"},"values":[["total",0,"10"],["i",1,"4"]],"frame":"","base":0,"memory":["10","4","0"],"written":0},{"pc":10,"next":11,"registers":{"EAX":"5","EBX":"0","EBP":"0","ESP":"3","EIP":"11","EFG":"0","ETP":"0"},"values":[["total",0,"10"],["i",1,"4"]],"frame":"","base":0,"memory":["10","4","0"],"written":0},{"pc":11,"next":12,"registers":{"EAX":"5","EBX":"0","EBP":"0","ESP":"3","EIP":"12","EFG":"0","ETP":"0"},"values":[["total",0,"10"],["i",1,"5"]],"frame":"","base":0,"memory":["10","5","0"],"written":0},{"pc":12,"next":4,"registers":{"EAX":"5","EBX":"0","EBP":"0","ESP":"3","EIP":"4","EFG":"0","ETP":"0"},"values":[["total",0,"10"],["i",1,"5"]],"frame":"","base":0,"memory":["10","5","0"],"written":0},{"pc":4,"next":5,"registers":{"EAX":"5","EBX":"0","EBP":"0","ESP":"3","EIP":"5","EFG":"0","ETP":"0"},"values":[["total",0,"10"],["i",1,"5"]],"frame":"","base":0,"memory":["10","5","0"],"written":0},{"pc":5,"next":6,"registers":{"EAX":"5","EBX":"0","EBP":"0","ESP":"3","EIP":"6","EFG":"0","ETP":"0"},"values":[["total",0,"10"],["i",1,"5"]],"frame":"","base":0,"memory":["10","5","0"],"written":0},{"pc":6,"next":7,"registers":{"EAX":"10","EBX":"0","EBP":"0","ESP":"3","EIP":"7","EFG":"0","ETP":"0"},"values":[["total",0,"10"],["i",1,"5"]],"frame":"","base":0,"memory":["10","5","0"],"written":0},{"pc":7,"next":8,"registers":{"EAX":"15","EBX":"0","EBP":"0","ESP":"3","EIP":"8","EFG":"0","ETP":"0"},"values":[["total",0,"10"],["i",1,"5"]],"frame":"","base":0,"memory":["10","5","0"],"written":0},{"pc":8,"next":9,"registers":{"EAX":"15","EBX":"0","EBP":"0","ESP":"3","EIP":"9","EFG":"0","ETP":"0"},"values":[["total",0,"15"],["i",1,"5"]],"frame":"","base":0,"memory":["15","5","0"],"written":0},{"pc":9,"next":10,"registers":{"EAX":"5","EBX":"0","EBP":"0","ESP":"3","EIP":"10","EFG":"0","ETP":"0"},"values":[["total",0,"15"],["i",1,"5"]],"frame":"","base":0,"memory":["15","5","0"],"written":0},{"pc":10,"next":11,"registers":{"EAX":"6","EBX":"0","EBP":"0","ESP":"3","EIP":"11","EFG":"0","ETP":"0"},"values":[["total",0,"15"],["i",1,"5"]],"frame":"","base":0,"memory":["15","5","0"],"written":0},{"pc":11,"next":12,"registers":{"EAX":"6","EBX":"0","EBP":"0","ESP":"3","EIP":"12","EFG":"0","ETP":"0"},"values":[["total",0,"15"],["i",1,"6"]],"frame":"","base":0,"memory":["15","6","0"],"written":0},{"pc":12,"next":4,"registers":{"EAX":"6","EBX":"0","EBP":"0","ESP":"3","EIP":"4","EFG":"0","ETP":"0"},"values":[["total",0,"15"],["i",1,"6"]],"frame":"","base":0,"memory":["15","6","0"],"written":0},{"pc":4,"next":5,"registers":{"EAX":"6","EBX":"0","EBP":"0","ESP":"3","EIP":"5","EFG":"1","ETP":"0"},"values":[["total",0,"15"],["i",1,"6"]],"frame":"","base":0,"memory":["15","6","0"],"written":0},{"pc":5,"next":13,"registers":{"EAX":"6","EBX":"0","EBP":"0","ESP":"3","EIP":"13","EFG":"1","ETP":"0"},"values":[["total",0,"15"],["i",1,"6"]],"frame":"","base":0,"memory":["15","6","0"],"written":0},{"pc":13,"next":null,"registers":{"EAX":"6","EBX":"0","EBP":"0","ESP":"3","EIP":"14","EFG":"1","ETP":"0"},"values":[["total",0,"15"],["i",1,"6"]],"frame":"","base":0,"memory":["15","6","0"],"written":2}],"output":"15","stopped":null,"exit":0}}},{"title":"函数与栈帧","file":"lesson_function.y","source":"// 调用函数时，返回地址存在哪里？\nint twice(int n) {\n    int local = n * 2;\n    return local;\n}\n\nauto result = twice(4);\noutnum(result);\n","focus":7,"warnings":[],"ir":[{"code":"NOP","scope":""},{"code":"JMP 8","scope":"","target":9,"c":["goto y_9;"]},{"code":"NOP","scope":"twice"},{"code":"ALLOC 2","scope":"twice","file":"lesson_function.y","line":3,"entry":true,"c":["y_pc = 3;","value = y_add(y_add(y_mem[Y_EBP], INT64_C(2), y_pc), 1, y_pc);","if (value \u003e= Y_MEMORY_SIZE) y_fail(y_pc, \"stack overflow\");","if (value \u003e y_mem[Y_ESP]) y_mem[Y_ESP] = value;"]},{"code":"MOV EAX $0","scope":"twice","file":"lesson_function.y","line":3,"entry":true,"c":["y_pc = 4;","y_mem[Y_EIP] = y_pc;","cell = \u0026y_mem[(-INT64_C(1))];","value = (*y_cell(y_mem, y_add(y_mem[Y_EBP], INT64_C(0), y_pc), y_pc));","*cell = value;"]},{"code":"MUL EAX 2","scope":"twice","file":"lesson_function.y","line":3,"entry":true,"c":["y_pc = 5;","cell = \u0026y_mem[(-INT64_C(1))];","value = y_mul(*cell, INT64_C(2), y_pc);","*cell = value;"]},{"code":"MOV $1 EAX","scope":"twice","file":"lesson_function.y","line":3,"entry":true,"c":["y_pc = 6;","y_mem[Y_EIP] = y_pc;","dst = y_add(y_mem[Y_EBP], INT64_C(1), y_pc);","cell = y_cell(y_mem, dst, y_pc);","value = y_mem[(-INT64_C(1))];","*cell = value;","if (dst == Y_EIP) { y_next = value; goto y_dispatch; }"]},{"code":"MOV EAX $1","scope":"twice","file":"lesson_function.y","line":4,"entry":true,"c":["y_pc = 7;","y_mem[Y_EIP] = y_pc;","cell = \u0026y_mem[(-INT64_C(1))];","value = (*y_cell(y_mem, y_add(y_mem[Y_EBP], INT64_C(1), y_pc), y_pc));","*cell = value;"]},{"code":"RET","scope":"twice","file":"lesson_function.y","line":4,"entry":true,"c":["y_pc = 8;","y_next = y_return_frame(y_mem, y_pc); goto y_dispatch;"]},{"code":"ALLOC 1","scope":"","file":"lesson_function.y","line":7,"entry":true,"c":["y_pc = 9;","value = y_add(y_add(y_mem[Y_EBP], INT64_C(1), y_pc), 1, y_pc);","if (value \u003e= Y_MEMORY_SIZE) y_fail(y_pc, \"stack overflow\");","if (value \u003e y_mem[Y_ESP]) y_mem[Y_ESP] = value;"]},{"code":"FRAME","scope":"","file":"lesson_function.y","line":7,"entry":true,"c":["y_pc = 10;","y_push_frame(y_mem, y_pc);"]},{"code":"PUSH 4","scope":"","file":"lesson_function.y","line":7,"entry":true,"c":["y_pc = 11;","sp = y_mem[Y_ESP];","cell = y_stack_cell(y_mem, sp, y_pc);","*cell = INT64_C(4);","y_mem[Y_ESP] = sp + 1;"]},{"code":"CALL -10","scope":"","file":"lesson_function.y","line":7,"entry":true,"target":2,"c":["y_pc = 12;","y_enter_frame(y_mem, 13, y_pc);","goto y_2;"]},{"code":"MOV $0 EAX","scope":"","file":"lesson_function.y","line":7,"entry":true,"c":["y_pc = 13;","y_mem[Y_EIP] = y_pc;","dst = y_add(y_mem[Y_EBP], INT64_C(0), y_pc);","cell = y_cell(y_mem, dst, y_pc);","value = y_mem[(-INT64_C(1))];","*cell = value;","if (dst == Y_EIP) { y_next = value; goto y_dispatch; }"]},{"code":"OUTNUM $0","scope":"","file":"lesson_function.y","line":8,"entry":true,"c":["y_pc = 14;","y_mem[Y_EIP] = y_pc;","y_write_number((*y_cell(y_mem, y_add(y_mem[Y_EBP], INT64_C(0), y_pc), y_pc)), y_pc);"]}],"layout":[{"name":"result","type":"int","slot":0,"scope":""},{"name":"n","type":"int","slot":0,"scope":"twice"},{"name":"local","type":"int","slot":1,"scope":"twice"}],"types":[{"name":"result","line":7,"kinds":["int"]}],"calls":[],"tree":{"units":[{"path":"lesson_function.y","name":"lesson_function.y","text":"int twice(int n){int local=n*2;return local;}auto result=twice(4);outnum(result);","roots":[0,38,56],"astral":[]}],"nodes":[{"unit":0,"name":"SENTENCE","parent":null,"groups":[[1]],"match":0,"span":[0,45],"start":[0,2,1],"end":[0,5,1]},{"unit":0,"name":"FUNC","parent":0,"groups":[[2],[3],[4],[6],[12]],"match":1,"span":[0,45],"start":[0,2,1],"end":[0,5,1]},{"unit":0,"name":"TYPE","parent":1,"groups":[],"match":2,"span":[0,3],"start":[0,2,1],"end":[0,2,3],"captures":["int"]},{"unit":0,"name":"EMPTY","parent":1,"groups":[],"match":3,"span":[3,4],"start":[0,2,4],"end":[0,2,4]},{"unit":0,"name":"FUNCNAME","parent":1,"groups":[[5]],"match":4,"span":[4,9],"start":[0,2,5],"end":[0,2,9]},{"unit":0,"name":"TOKEN","parent":4,"groups":[],"match":5,"span":[4,9],"start":[0,2,5],"end":[0,2,9],"captures":["twice"]},{"unit":0,"name":"PAR","parent":1,"groups":[[7]],"match":6,"span":[10,15],"start":[0,2,11],"end":[0,2,15]},{"unit":0,"name":"tPAR","parent":6,"groups":[[8]],"match":7,"span":[10,15],"start":[0,2,11],"end":[0,2,15]},{"unit":0,"name":"DIM","parent":7,"groups":[[9],[10],[11]],"match":8,"span":[10,15],"start":[0,2,11],"end":[0,2,15]},{"unit":0,"name":"TYPE","parent":8,"groups":[],"match":2,"span":[10,13],"start":[0,2,11],"end":[0,2,13],"captures":["int"]},{"unit":0,"name":"EMPTY","parent":8,"groups":[],"match":3,"span":[13,14],"start":[0,2,14],"end":[0,2,14]},{"unit":0,"name":"TOKEN","parent":8,"groups":[],"match":5,"span":[14,15],"start":[0,2,15],"end":[0,2,15],"captures":["n"]},{"unit":0,"name":"AREA","parent":1,"groups":[[13],[14,28],[37]],"match":9,"span":[16,45],"start":[0,2,18],"end":[0,5,1]},{"unit":0,"name":"AREA_S","parent":12,"groups":[],"match":10,"span":[16,17],"start":[0,2,18],"end":[0,2,18]},{"unit":0,"name":"SENTENCE","parent":12,"groups":[[15]],"match":11,"span":[17,31],"start":[0,3,5],"end":[0,3,22]},{"unit":0,"name":"DIM","parent":14,"groups":[[16],[17],[18],[19]],"match":12,"span":[17,30],"start":[0,3,5],"end":[0,3,21]},{"unit":0,"name":"TYPE","parent":15,"groups":[],"match":2,"span":[17,20],"start":[0,3,5],"end":[0,3,7],"captures":["int"]},{"unit":0,"name":"EMPTY","parent":15,"groups":[],"match":3,"span":[20,21],"start":[0,3,8],"end":[0,3,8]},{"unit":0,"name":"TOKEN","parent":15,"groups":[],"match":5,"span":[21,26],"start":[0,3,9],"end":[0,3,13],"captures":["local"]},{"unit":0,"name":"VALUE","parent":15,"groups":[[20]],"match":13,"span":[27,30],"start":[0,3,17],"end":[0,3,21]},{"unit":0,"name":"OP","parent":19,"groups":[[21]],"match":14,"span":[27,30],"start":[0,3,17],"end":[0,3,21]},{"unit":0,"name":"MUL","parent":20,"groups":[[22],[25]],"match":15,"span":[27,30],"start":[0,3,17],"end":[0,3,21]},{"unit":0,"name":"UNARY","parent":21,"groups":[[23]],"match":16,"span":[27,28],"start":[0,3,17],"end":[0,3,17]},{"unit":0,"name":"OPN","parent":22,"groups":[[24]],"match":17,"span":[27,28],"start":[0,3,17],"end":[0,3,17]},{"unit":0,"name":"VAR","parent":23,"groups":[],"match":18,"span":[27,28],"start":[0,3,17],"end":[0,3,17],"captures":["n"]},{"unit":0,"name":"UNARY","parent":21,"groups":[[26]],"match":16,"span":[29,30],"start":[0,3,21],"end":[0,3,21]},{"unit":0,"name":"OPN","parent":25,"groups":[[27]],"match":19,"span":[29,30],"start":[0,3,21],"end":[0,3,21]},{"unit":0,"name":"CONST","parent":26,"groups":[],"match":20,"span":[29,30],"start":[0,3,21],"end":[0,3,21],"captures":["2"]},{"unit":0,"name":"SENTENCE","parent":12,"groups":[[29]],"match":21,"span":[31,44],"start":[0,4,5],"end":[0,4,17]},{"unit":0,"name":"RETURN","parent":28,"groups":[[30],[31],[32]],"match":22,"span":[31,43],"start":[0,4,5],"end":[0,4,16]},{"unit":0,"name":"RETURN_WORD","parent":29,"groups":[],"match":23,"span":[31,37],"start":[0,4,5],"end":[0,4,10]},{"unit":0,"name":"EMPTY","parent":29,"groups":[],"match":3,"span":[37,38],"start":[0,4,11],"end":[0,4,11]},{"unit":0,"name":"VALUE","parent":29,"groups":[[33]],"match":13,"span":[38,43],"start":[0,4,12],"end":[0,4,16]},{"unit":0,"name":"OP","parent":32,"groups":[[34]],"match":14,"span":[38,43],"start":[0,4,12],"end":[0,4,16]},{"unit":0,"name":"UNARY","parent":33,"groups":[[35]],"match":16,"span":[38,43],"start":[0,4,12],"end":[0,4,16]},{"unit":0,"name":"OPN","parent":34,"groups":[[36]],"match":17,"span":[38,43],"start":[0,4,12],"end":[0,4,16]},{"unit":0,"name":"VAR","parent":35,"groups":[],"match":18,"span":[38,43],"start":[0,4,12],"end":[0,4,16],"captures":["local"]},{"unit":0,"name":"AREA_E","parent":12,"groups":[],"match":24,"span":[44,45],"start":[0,5,1],"end":[0,5,1]},{"unit":0,"name":"SENTENCE","parent":null,"groups":[[39]],"match":11,"span":[45,66],"start":[0,7,1],"end":[0,7,23]},{"unit":0,"name":"DIM","parent":38,"groups":[[40],[41],[42],[43]],"match":12,"span":[45,65],"start":[0,7,1],"end":[0,7,22]},{"unit":0,"name":"TYPE","parent":39,"groups":[],"match":25,"span":[45,49],"start":[0,7,1],"end":[0,7,4],"captures":["auto"]},{"unit":0,"name":"EMPTY","parent":39,"groups":[],"match":3,"span":[49,50],"start":[0,7,5],"end":[0,7,5]},{"unit":0,"name":"TOKEN","parent":39,"groups":[],"match":5,"span":[50,56],"start":[0,7,6],"end":[0,7,11],"captures":["result"]},{"unit":0,"name":"VALUE","parent":39,"groups":[[44]],"match":13,"span":[57,65],"start":[0,7,15],"end":[0,7,22]},{"unit":0,"name":"OP","parent":43,"groups":[[45]],"match":14,"span":[57,65],"start":[0,7,15],"end":[0,7,22]},{"unit":0,"name":"UNARY","parent":44,"groups":[[46]],"match":16,"span":[57,65],"start":[0,7,15],"end":[0,7,22]},{"unit":0,"name":"OPN","parent":45,"groups":[[47]],"match":26,"span":[57,65],"start":[0,7,15],"end":[0,7,22]},{"unit":0,"name":"CALL","parent":46,"groups":[[48],[49]],"match":27,"span":[57,65],"start":[0,7,15],"end":[0,7,22]},{"unit":0,"name":"TOKEN","parent":47,"groups":[],"match":5,"span":[57,62],"start":[0,7,15],"end":[0,7,19],"captures":["twice"]},{"unit":0,"name":"ARG","parent":47,"groups":[[50]],"match":28,"span":[63,64],"start":[0,7,21],"end":[0,7,21]},{"unit":0,"name":"tARG","parent":49,"groups":[[51]],"match":29,"span":[63,64],"start":[0,7,21],"end":[0,7,21]},{"unit":0,"name":"VALUE","parent":50,"groups":[[52]],"match":13,"span":[63,64],"start":[0,7,21],"end":[0,7,21]},{"unit":0,"name":"OP","parent":51,"groups":[[53]],"match":14,"span":[63,64],"start":[0,7,21],"end":[0,7,21]},{"unit":0,"name":"UNARY","parent":52,"groups":[[54]],"match":16,"span":[63,64],"start":[0,7,21],"end":[0,7,21]},{"unit":0,"name":"OPN","parent":53,"groups":[[55]],"match":19,"span":[63,64],"start":[0,7,21],"end":[0,7,21]},{"unit":0,"name":"CONST","parent":54,"groups":[],"match":20,"span":[63,64],"start":[0,7,21],"end":[0,7,21],"captures":["4"]},{"unit":0,"name":"SENTENCE","parent":null,"groups":[[57]],"match":30,"span":[66,81],"start":[0,8,1],"end":[0,8,15]},{"unit":0,"name":"OUTNUM","parent":56,"groups":[[58]],"match":31,"span":[66,80],"start":[0,8,1],"end":[0,8,14]},{"unit":0,"name":"VALUE","parent":57,"groups":[[59]],"match":13,"span":[73,79],"start":[0,8,8],"end":[0,8,13]},{"unit":0,"name":"OP","parent":58,"groups":[[60]],"match":14,"span":[73,79],"start":[0,8,8],"end":[0,8,13]},{"unit":0,"name":"UNARY","parent":59,"groups":[[61]],"match":16,"span":[73,79],"start":[0,8,8],"end":[0,8,13]},{"unit":0,"name":"OPN","parent":60,"groups":[[62]],"match":17,"span":[73,79],"start":[0,8,8],"end":[0,8,13]},{"unit":0,"name":"VAR","parent":61,"groups":[],"match":18,"span":[73,79],"start":[0,8,8],"end":[0,8,13],"captures":["result"]}],"matches":[{"kind":"grammar","rule":"$FUNC$","component":"SENTENCE","line":87,"alternative":31,"expansion":2},{"kind":"grammar","rule":"$TYPE$$EMPTY$$FUNCNAME$($PAR$)$AREA$","component":"FUNC","line":132,"alternative":3,"expansion":2},{"kind":"grammar","rule":"@^int@","component":"TYPE","line":2,"alternative":4,"expansion":1},{"kind":"grammar","rule":"@^\\s+@","component":"EMPTY","line":162,"alternative":1,"expansion":1},{"kind":"grammar","rule":"$TOKEN$","component":"FUNCNAME","line":128,"alternative":1,"expansion":1},{"kind":"grammar","rule":"@(^[A-Za-z][A-Za-z0-9_]*)(\\[[A-Za-z0-9][A-Za-z0-9_]{0,254}\\])*@","component":"TOKEN","line":7,"alternative":1,"expansion":1},{"kind":"grammar","rule":"$tPAR$","component":"PAR","line":127,"alternative":1,"expansion":1},{"kind":"grammar","rule":"$DIM$","component":"tPAR","line":126,"alternative":4,"expansion":1},{"kind":"grammar","rule":"$TYPE$$EMPTY$$TOKEN$","component":"DIM","line":56,"alternative":12,"expansion":1},{"kind":"grammar","rule":"$AREA_S$$SENTENCE$$AREA_E$","component":"AREA","line":96,"alternative":1,"expansion":1},{"kind":"grammar","rule":"{","component":"AREA_S","line":94,"alternative":1,"expansion":1},{"kind":"grammar","rule":"$DIM$;","component":"SENTENCE","line":87,"alternative":46,"expansion":1},{"kind":"grammar","rule":"$TYPE$$EMPTY$$TOKEN$=$VALUE$","component":"DIM","line":56,"alternative":7,"expansion":1},{"kind":"grammar","rule":"$OP$","component":"VALUE","line":38,"alternative":1,"expansion":1},{"kind":"expression","rule":"Delegated to the precedence parser","component":null,"line":null,"alternative":null,"expansion":null},{"kind":"expression","rule":"* · precedence 5 · left associative","component":null,"line":null,"alternative":null,"expansion":null},{"kind":"grammar","rule":"$OPN$","component":"UNARY","line":41,"alternative":5,"expansion":1},{"kind":"grammar","rule":"$VAR$","component":"OPN","line":26,"alternative":12,"expansion":1},{"kind":"grammar","rule":"@((^(?!struct$)(?!class\\b)(?!void$)(?!in$)(?!if$)(?!do$)(?!while$)(?!for$)(?!out$)(?!outnum$)(?!else$)(?!func\\b)(?!return\\b)(?!struct$)(?!int$)(?!asm$)(?!double$)(?!break$)(?!continue$)(?!switch$)(?!case$)(?!default$)[A-Za-z][A-Za-z0-9_]*(?:::[A-Za-z][A-Za-z0-9_]*)*)(\\[[A-Za-z0-9][A-Za-z0-9_]{0,254}\\])*)(\\.(((?!struct$)(?!class$)(?!in$)(?!if$)(?!do$)(?!while$)(?!for$)(?!print$)(?!asm$)(?!else$)(?!func\\b)(?!return$)(?!struct$)(?!int$)(?!double$)[A-Za-z_][A-Za-z0-9_]*)(\\[[A-Za-z0-9][A-Za-z0-9_]{0,254}\\])*))*@","component":"VAR","line":21,"alternative":2,"expansion":1},{"kind":"grammar","rule":"$CONST$","component":"OPN","line":26,"alternative":13,"expansion":1},{"kind":"grammar","rule":"@^-?(?:0[xX][0-9A-Fa-f](?:_?[0-9A-Fa-f]){0,254}|0[bB][01](?:_?[01]){0,254}|0[oO][0-7](?:_?[0-7]){0,254}|[0-9](?:_?[0-9]){0,254})(?![A-Za-z0-9_])@","component":"CONST","line":22,"alternative":1,"expansion":1},{"kind":"grammar","rule":"$RETURN$;","component":"SENTENCE","line":87,"alternative":50,"expansion":1},{"kind":"grammar","rule":"$RETURN_WORD$$EMPTY$$VALUE$","component":"RETURN","line":151,"alternative":1,"expansion":1},{"kind":"grammar","rule":"@^return(?![A-Za-z0-9_])@","component":"RETURN_WORD","line":152,"alternative":1,"expansion":1},{"kind":"grammar","rule":"}","component":"AREA_E","line":95,"alternative":1,"expansion":1},{"kind":"grammar","rule":"@^auto(?![A-Za-z0-9_])@","component":"TYPE","line":2,"alternative":1,"expansion":1},{"kind":"grammar","rule":"$CALL$","component":"OPN","line":26,"alternative":9,"expansion":1},{"kind":"grammar","rule":"$TOKEN$($ARG$)","component":"CALL","line":112,"alternative":3,"expansion":1},{"kind":"grammar","rule":"$tARG$","component":"ARG","line":121,"alternative":1,"expansion":1},{"kind":"grammar","rule":"$VALUE$","component":"tARG","line":122,"alternative":2,"expansion":3},{"kind":"grammar","rule":"$OUTNUM$;","component":"SENTENCE","line":87,"alternative":30,"expansion":1},{"kind":"grammar","rule":"outnum($VALUE$)","component":"OUTNUM","line":111,"alternative":1,"expansion":1}],"files":["lesson_function.y"],"entry":0},"normalized":[{"text":"int twice(int n){","file":"lesson_function.y","line":2,"entry":true},{"text":"int local=n*2;","file":"lesson_function.y","line":3,"entry":true},{"text":"return local;","file":"lesson_function.y","line":4,"entry":true},{"text":"}","file":"lesson_function.y","line":5,"entry":true},{"text":"auto result=twice(4);","file":"lesson_function.y","line":7,"entry":true},{"text":"outnum(result);","file":"lesson_function.y","line":8,"entry":true}],"parsed":true,"c":"#include \"native_runtime.h\"\n#include \u003climits.h\u003e\n#include \u003cstdbool.h\u003e\n#include \u003cwchar.h\u003e\n\nint main(void) {\n    static int64_t memory[Y_MEMORY_SIZE - Y_ETP];\n    int64_t *y_mem = memory - Y_ETP;\n    int64_t y_pc = 0, dst, value, sp;\n    int64_t *cell;\n    int64_t y_next = 0;\n    y_io_init();\n    goto y_dispatch;\ny_dispatch:\n    if (y_next \u003c 0) y_fail(y_pc, \"negative jump target\");\n    switch (y_next) {\n    case 0:\n    case 1:\n        goto y_9;\n    case 2:\n    y_2:\n    case 3:\n        y_pc = 3;\n        value = y_add(y_add(y_mem[Y_EBP], INT64_C(2), y_pc), 1, y_pc);\n        if (value \u003e= Y_MEMORY_SIZE) y_fail(y_pc, \"stack overflow\");\n        if (value \u003e y_mem[Y_ESP]) y_mem[Y_ESP] = value;\n    case 4:\n        y_pc = 4;\n        y_mem[Y_EIP] = y_pc;\n        cell = \u0026y_mem[(-INT64_C(1))];\n        value = (*y_cell(y_mem, y_add(y_mem[Y_EBP], INT64_C(0), y_pc), y_pc));\n        *cell = value;\n    case 5:\n        y_pc = 5;\n        cell = \u0026y_mem[(-INT64_C(1))];\n        value = y_mul(*cell, INT64_C(2), y_pc);\n        *cell = value;\n    case 6:\n        y_pc = 6;\n        y_mem[Y_EIP] = y_pc;\n        dst = y_add(y_mem[Y_EBP], INT64_C(1), y_pc);\n        cell = y_cell(y_mem, dst, y_pc);\n        value = y_mem[(-INT64_C(1))];\n        *cell = value;\n        if (dst == Y_EIP) { y_next = value; goto y_dispatch; }\n    case 7:\n        y_pc = 7;\n        y_mem[Y_EIP] = y_pc;\n        cell = \u0026y_mem[(-INT64_C(1))];\n        value = (*y_cell(y_mem, y_add(y_mem[Y_EBP], INT64_C(1), y_pc), y_pc));\n        *cell = value;\n    case 8:\n        y_pc = 8;\n        y_next = y_return_frame(y_mem, y_pc); goto y_dispatch;\n    case 9:\n    y_9:\n        y_pc = 9;\n        value = y_add(y_add(y_mem[Y_EBP], INT64_C(1), y_pc), 1, y_pc);\n        if (value \u003e= Y_MEMORY_SIZE) y_fail(y_pc, \"stack overflow\");\n        if (value \u003e y_mem[Y_ESP]) y_mem[Y_ESP] = value;\n    case 10:\n        y_pc = 10;\n        y_push_frame(y_mem, y_pc);\n    case 11:\n        y_pc = 11;\n        sp = y_mem[Y_ESP];\n        cell = y_stack_cell(y_mem, sp, y_pc);\n        *cell = INT64_C(4);\n        y_mem[Y_ESP] = sp + 1;\n    case 12:\n        y_pc = 12;\n        y_enter_frame(y_mem, 13, y_pc);\n        goto y_2;\n    case 13:\n        y_pc = 13;\n        y_mem[Y_EIP] = y_pc;\n        dst = y_add(y_mem[Y_EBP], INT64_C(0), y_pc);\n        cell = y_cell(y_mem, dst, y_pc);\n        value = y_mem[(-INT64_C(1))];\n        *cell = value;\n        if (dst == Y_EIP) { y_next = value; goto y_dispatch; }\n    case 14:\n        y_pc = 14;\n        y_mem[Y_EIP] = y_pc;\n        y_write_number((*y_cell(y_mem, y_add(y_mem[Y_EBP], INT64_C(0), y_pc), y_pc)), y_pc);\n    default:\n        return y_finish(0);\n    }\n}\n","vm":{"steps":[{"pc":0,"next":1,"registers":{"EAX":"0","EBX":"0","EBP":"0","ESP":"0","EIP":"1","EFG":"0","ETP":"0"},"values":[],"frame":"","base":0,"memory":[],"written":0},{"pc":1,"next":9,"registers":{"EAX":"0","EBX":"0","EBP":"0","ESP":"0","EIP":"9","EFG":"0","ETP":"0"},"values":[],"frame":"","base":0,"memory":[],"written":0},{"pc":9,"next":10,"registers":{"EAX":"0","EBX":"0","EBP":"0","ESP":"2","EIP":"10","EFG":"0","ETP":"0"},"values":[["result",0,"0"]],"frame":"","base":0,"memory":["0","0"],"written":0},{"pc":10,"next":11,"registers":{"EAX":"0","EBX":"0","EBP":"0","ESP":"9","EIP":"11","EFG":"0","ETP":"9"},"values":[["result",0,"0"]],"frame":"","base":0,"memory":["0","0","2","0","0","0","0","0","0"],"written":0},{"pc":11,"next":12,"registers":{"EAX":"0","EBX":"0","EBP":"0","ESP":"10","EIP":"12","EFG":"0","ETP":"9"},"values":[["result",0,"0"]],"frame":"","base":0,"memory":["0","0","2","0","0","0","0","0","0","4"],"written":0},{"pc":12,"next":2,"registers":{"EAX":"13","EBX":"8","EBP":"9","ESP":"10","EIP":"2","EFG":"0","ETP":"9"},"values":[["n",9,"4"]],"frame":"twice","base":0,"memory":["0","0","2","0","0","0","0","0","13","4"],"written":0},{"pc":2,"next":3,"registers":{"EAX":"13","EBX":"8","EBP":"9","ESP":"10","EIP":"3","EFG":"0","ETP":"9"},"values":[["n",9,"4"]],"frame":"twice","base":0,"memory":["0","0","2","0","0","0","0","0","13","4"],"written":0},{"pc":3,"next":4,"registers":{"EAX":"13","EBX":"8","EBP":"9","ESP":"12","EIP":"4","EFG":"0","ETP":"9"},"values":[["n",9,"4"],["local",10,"0"]],"frame":"twice","base":0,"memory":["0","0","2","0","0","0","0","0","13","4","0","0"],"written":0},{"pc":4,"next":5,"registers":{"EAX":"4","EBX":"8","EBP":"9","ESP":"12","EIP":"5","EFG":"0","ETP":"9"},"values":[["n",9,"4"],["local",10,"0"]],"frame":"twice","base":0,"memory":["0","0","2","0","0","0","0","0","13","4","0","0"],"written":0},{"pc":5,"next":6,"registers":{"EAX":"8","EBX":"8","EBP":"9","ESP":"12","EIP":"6","EFG":"0","ETP":"9"},"values":[["n",9,"4"],["local",10,"0"]],"frame":"twice","base":0,"memory":["0","0","2","0","0","0","0","0","13","4","0","0"],"written":0},{"pc":6,"next":7,"registers":{"EAX":"8","EBX":"8","EBP":"9","ESP":"12","EIP":"7","EFG":"0","ETP":"9"},"values":[["n",9,"4"],["local",10,"8"]],"frame":"twice","base":0,"memory":["0","0","2","0","0","0","0","0","13","4","8","0"],"written":0},{"pc":7,"next":8,"registers":{"EAX":"8","EBX":"8","EBP":"9","ESP":"12","EIP":"8","EFG":"0","ETP":"9"},"values":[["n",9,"4"],["local",10,"8"]],"frame":"twice","base":0,"memory":["0","0","2","0","0","0","0","0","13","4","8","0"],"written":0},{"pc":8,"next":13,"registers":{"EAX":"8","EBX":"0","EBP":"0","ESP":"2","EIP":"13","EFG":"13","ETP":"0"},"values":[["result",0,"0"]],"frame":"","base":0,"memory":["0","0"],"written":0},{"pc":13,"next":14,"registers":{"EAX":"8","EBX":"0","EBP":"0","ESP":"2","EIP":"14","EFG":"13","ETP":"0"},"values":[["result",0,"8"]],"frame":"","base":0,"memory":["8","0"],"written":0},{"pc":14,"next":null,"registers":{"EAX":"8","EBX":"0","EBP":"0","ESP":"2","EIP":"15","EFG":"13","ETP":"0"},"values":[["result",0,"8"]],"frame":"","base":0,"memory":["8","0"],"written":1}],"output":"8","stopped":null,"exit":0},"experiment":"把参数改成 7","variant":{"title":"函数与栈帧","file":"lesson_function.y","source":"// 调用函数时，返回地址存在哪里？\nint twice(int n) {\n    int local = n * 2;\n    return local;\n}\n\nauto result = twice(7);\noutnum(result);\n","focus":7,"warnings":[],"ir":[{"code":"NOP","scope":""},{"code":"JMP 8","scope":"","target":9,"c":["goto y_9;"]},{"code":"NOP","scope":"twice"},{"code":"ALLOC 2","scope":"twice","file":"lesson_function.y","line":3,"entry":true,"c":["y_pc = 3;","value = y_add(y_add(y_mem[Y_EBP], INT64_C(2), y_pc), 1, y_pc);","if (value \u003e= Y_MEMORY_SIZE) y_fail(y_pc, \"stack overflow\");","if (value \u003e y_mem[Y_ESP]) y_mem[Y_ESP] = value;"]},{"code":"MOV EAX $0","scope":"twice","file":"lesson_function.y","line":3,"entry":true,"c":["y_pc = 4;","y_mem[Y_EIP] = y_pc;","cell = \u0026y_mem[(-INT64_C(1))];","value = (*y_cell(y_mem, y_add(y_mem[Y_EBP], INT64_C(0), y_pc), y_pc));","*cell = value;"]},{"code":"MUL EAX 2","scope":"twice","file":"lesson_function.y","line":3,"entry":true,"c":["y_pc = 5;","cell = \u0026y_mem[(-INT64_C(1))];","value = y_mul(*cell, INT64_C(2), y_pc);","*cell = value;"]},{"code":"MOV $1 EAX","scope":"twice","file":"lesson_function.y","line":3,"entry":true,"c":["y_pc = 6;","y_mem[Y_EIP] = y_pc;","dst = y_add(y_mem[Y_EBP], INT64_C(1), y_pc);","cell = y_cell(y_mem, dst, y_pc);","value = y_mem[(-INT64_C(1))];","*cell = value;","if (dst == Y_EIP) { y_next = value; goto y_dispatch; }"]},{"code":"MOV EAX $1","scope":"twice","file":"lesson_function.y","line":4,"entry":true,"c":["y_pc = 7;","y_mem[Y_EIP] = y_pc;","cell = \u0026y_mem[(-INT64_C(1))];","value = (*y_cell(y_mem, y_add(y_mem[Y_EBP], INT64_C(1), y_pc), y_pc));","*cell = value;"]},{"code":"RET","scope":"twice","file":"lesson_function.y","line":4,"entry":true,"c":["y_pc = 8;","y_next = y_return_frame(y_mem, y_pc); goto y_dispatch;"]},{"code":"ALLOC 1","scope":"","file":"lesson_function.y","line":7,"entry":true,"c":["y_pc = 9;","value = y_add(y_add(y_mem[Y_EBP], INT64_C(1), y_pc), 1, y_pc);","if (value \u003e= Y_MEMORY_SIZE) y_fail(y_pc, \"stack overflow\");","if (value \u003e y_mem[Y_ESP]) y_mem[Y_ESP] = value;"]},{"code":"FRAME","scope":"","file":"lesson_function.y","line":7,"entry":true,"c":["y_pc = 10;","y_push_frame(y_mem, y_pc);"]},{"code":"PUSH 7","scope":"","file":"lesson_function.y","line":7,"entry":true,"c":["y_pc = 11;","sp = y_mem[Y_ESP];","cell = y_stack_cell(y_mem, sp, y_pc);","*cell = INT64_C(7);","y_mem[Y_ESP] = sp + 1;"]},{"code":"CALL -10","scope":"","file":"lesson_function.y","line":7,"entry":true,"target":2,"c":["y_pc = 12;","y_enter_frame(y_mem, 13, y_pc);","goto y_2;"]},{"code":"MOV $0 EAX","scope":"","file":"lesson_function.y","line":7,"entry":true,"c":["y_pc = 13;","y_mem[Y_EIP] = y_pc;","dst = y_add(y_mem[Y_EBP], INT64_C(0), y_pc);","cell = y_cell(y_mem, dst, y_pc);","value = y_mem[(-INT64_C(1))];","*cell = value;","if (dst == Y_EIP) { y_next = value; goto y_dispatch; }"]},{"code":"OUTNUM $0","scope":"","file":"lesson_function.y","line":8,"entry":true,"c":["y_pc = 14;","y_mem[Y_EIP] = y_pc;","y_write_number((*y_cell(y_mem, y_add(y_mem[Y_EBP], INT64_C(0), y_pc), y_pc)), y_pc);"]}],"layout":[{"name":"result","type":"int","slot":0,"scope":""},{"name":"n","type":"int","slot":0,"scope":"twice"},{"name":"local","type":"int","slot":1,"scope":"twice"}],"types":[{"name":"result","line":7,"kinds":["int"]}],"calls":[],"tree":{"units":[{"path":"lesson_function.y","name":"lesson_function.y","text":"int twice(int n){int local=n*2;return local;}auto result=twice(7);outnum(result);","roots":[0,38,56],"astral":[]}],"nodes":[{"unit":0,"name":"SENTENCE","parent":null,"groups":[[1]],"match":0,"span":[0,45],"start":[0,2,1],"end":[0,5,1]},{"unit":0,"name":"FUNC","parent":0,"groups":[[2],[3],[4],[6],[12]],"match":1,"span":[0,45],"start":[0,2,1],"end":[0,5,1]},{"unit":0,"name":"TYPE","parent":1,"groups":[],"match":2,"span":[0,3],"start":[0,2,1],"end":[0,2,3],"captures":["int"]},{"unit":0,"name":"EMPTY","parent":1,"groups":[],"match":3,"span":[3,4],"start":[0,2,4],"end":[0,2,4]},{"unit":0,"name":"FUNCNAME","parent":1,"groups":[[5]],"match":4,"span":[4,9],"start":[0,2,5],"end":[0,2,9]},{"unit":0,"name":"TOKEN","parent":4,"groups":[],"match":5,"span":[4,9],"start":[0,2,5],"end":[0,2,9],"captures":["twice"]},{"unit":0,"name":"PAR","parent":1,"groups":[[7]],"match":6,"span":[10,15],"start":[0,2,11],"end":[0,2,15]},{"unit":0,"name":"tPAR","parent":6,"groups":[[8]],"match":7,"span":[10,15],"start":[0,2,11],"end":[0,2,15]},{"unit":0,"name":"DIM","parent":7,"groups":[[9],[10],[11]],"match":8,"span":[10,15],"start":[0,2,11],"end":[0,2,15]},{"unit":0,"name":"TYPE","parent":8,"groups":[],"match":2,"span":[10,13],"start":[0,2,11],"end":[0,2,13],"captures":["int"]},{"unit":0,"name":"EMPTY","parent":8,"groups":[],"match":3,"span":[13,14],"start":[0,2,14],"end":[0,2,14]},{"unit":0,"name":"TOKEN","parent":8,"groups":[],"match":5,"span":[14,15],"start":[0,2,15],"end":[0,2,15],"captures":["n"]},{"unit":0,"name":"AREA","parent":1,"groups":[[13],[14,28],[37]],"match":9,"span":[16,45],"start":[0,2,18],"end":[0,5,1]},{"unit":0,"name":"AREA_S","parent":12,"groups":[],"match":10,"span":[16,17],"start":[0,2,18],"end":[0,2,18]},{"unit":0,"name":"SENTENCE","parent":12,"groups":[[15]],"match":11,"span":[17,31],"start":[0,3,5],"end":[0,3,22]},{"unit":0,"name":"DIM","parent":14,"groups":[[16],[17],[18],[19]],"match":12,"span":[17,30],"start":[0,3,5],"end":[0,3,21]},{"unit":0,"name":"TYPE","parent":15,"groups":[],"match":2,"span":[17,20],"start":[0,3,5],"end":[0,3,7],"captures":["int"]},{"unit":0,"name":"EMPTY","parent":15,"groups":[],"match":3,"span":[20,21],"start":[0,3,8],"end":[0,3,8]},{"unit":0,"name":"TOKEN","parent":15,"groups":[],"match":5,"span":[21,26],"start":[0,3,9],"end":[0,3,13],"captures":["local"]},{"unit":0,"name":"VALUE","parent":15,"groups":[[20]],"match":13,"span":[27,30],"start":[0,3,17],"end":[0,3,21]},{"unit":0,"name":"OP","parent":19,"groups":[[21]],"match":14,"span":[27,30],"start":[0,3,17],"end":[0,3,21]},{"unit":0,"name":"MUL","parent":20,"groups":[[22],[25]],"match":15,"span":[27,30],"start":[0,3,17],"end":[0,3,21]},{"unit":0,"name":"UNARY","parent":21,"groups":[[23]],"match":16,"span":[27,28],"start":[0,3,17],"end":[0,3,17]},{"unit":0,"name":"OPN","parent":22,"groups":[[24]],"match":17,"span":[27,28],"start":[0,3,17],"end":[0,3,17]},{"unit":0,"name":"VAR","parent":23,"groups":[],"match":18,"span":[27,28],"start":[0,3,17],"end":[0,3,17],"captures":["n"]},{"unit":0,"name":"UNARY","parent":21,"groups":[[26]],"match":16,"span":[29,30],"start":[0,3,21],"end":[0,3,21]},{"unit":0,"name":"OPN","parent":25,"groups":[[27]],"match":19,"span":[29,30],"start":[0,3,21],"end":[0,3,21]},{"unit":0,"name":"CONST","parent":26,"groups":[],"match":20,"span":[29,30],"start":[0,3,21],"end":[0,3,21],"captures":["2"]},{"unit":0,"name":"SENTENCE","parent":12,"groups":[[29]],"match":21,"span":[31,44],"start":[0,4,5],"end":[0,4,17]},{"unit":0,"name":"RETURN","parent":28,"groups":[[30],[31],[32]],"match":22,"span":[31,43],"start":[0,4,5],"end":[0,4,16]},{"unit":0,"name":"RETURN_WORD","parent":29,"groups":[],"match":23,"span":[31,37],"start":[0,4,5],"end":[0,4,10]},{"unit":0,"name":"EMPTY","parent":29,"groups":[],"match":3,"span":[37,38],"start":[0,4,11],"end":[0,4,11]},{"unit":0,"name":"VALUE","parent":29,"groups":[[33]],"match":13,"span":[38,43],"start":[0,4,12],"end":[0,4,16]},{"unit":0,"name":"OP","parent":32,"groups":[[34]],"match":14,"span":[38,43],"start":[0,4,12],"end":[0,4,16]},{"unit":0,"name":"UNARY","parent":33,"groups":[[35]],"match":16,"span":[38,43],"start":[0,4,12],"end":[0,4,16]},{"unit":0,"name":"OPN","parent":34,"groups":[[36]],"match":17,"span":[38,43],"start":[0,4,12],"end":[0,4,16]},{"unit":0,"name":"VAR","parent":35,"groups":[],"match":18,"span":[38,43],"start":[0,4,12],"end":[0,4,16],"captures":["local"]},{"unit":0,"name":"AREA_E","parent":12,"groups":[],"match":24,"span":[44,45],"start":[0,5,1],"end":[0,5,1]},{"unit":0,"name":"SENTENCE","parent":null,"groups":[[39]],"match":11,"span":[45,66],"start":[0,7,1],"end":[0,7,23]},{"unit":0,"name":"DIM","parent":38,"groups":[[40],[41],[42],[43]],"match":12,"span":[45,65],"start":[0,7,1],"end":[0,7,22]},{"unit":0,"name":"TYPE","parent":39,"groups":[],"match":25,"span":[45,49],"start":[0,7,1],"end":[0,7,4],"captures":["auto"]},{"unit":0,"name":"EMPTY","parent":39,"groups":[],"match":3,"span":[49,50],"start":[0,7,5],"end":[0,7,5]},{"unit":0,"name":"TOKEN","parent":39,"groups":[],"match":5,"span":[50,56],"start":[0,7,6],"end":[0,7,11],"captures":["result"]},{"unit":0,"name":"VALUE","parent":39,"groups":[[44]],"match":13,"span":[57,65],"start":[0,7,15],"end":[0,7,22]},{"unit":0,"name":"OP","parent":43,"groups":[[45]],"match":14,"span":[57,65],"start":[0,7,15],"end":[0,7,22]},{"unit":0,"name":"UNARY","parent":44,"groups":[[46]],"match":16,"span":[57,65],"start":[0,7,15],"end":[0,7,22]},{"unit":0,"name":"OPN","parent":45,"groups":[[47]],"match":26,"span":[57,65],"start":[0,7,15],"end":[0,7,22]},{"unit":0,"name":"CALL","parent":46,"groups":[[48],[49]],"match":27,"span":[57,65],"start":[0,7,15],"end":[0,7,22]},{"unit":0,"name":"TOKEN","parent":47,"groups":[],"match":5,"span":[57,62],"start":[0,7,15],"end":[0,7,19],"captures":["twice"]},{"unit":0,"name":"ARG","parent":47,"groups":[[50]],"match":28,"span":[63,64],"start":[0,7,21],"end":[0,7,21]},{"unit":0,"name":"tARG","parent":49,"groups":[[51]],"match":29,"span":[63,64],"start":[0,7,21],"end":[0,7,21]},{"unit":0,"name":"VALUE","parent":50,"groups":[[52]],"match":13,"span":[63,64],"start":[0,7,21],"end":[0,7,21]},{"unit":0,"name":"OP","parent":51,"groups":[[53]],"match":14,"span":[63,64],"start":[0,7,21],"end":[0,7,21]},{"unit":0,"name":"UNARY","parent":52,"groups":[[54]],"match":16,"span":[63,64],"start":[0,7,21],"end":[0,7,21]},{"unit":0,"name":"OPN","parent":53,"groups":[[55]],"match":19,"span":[63,64],"start":[0,7,21],"end":[0,7,21]},{"unit":0,"name":"CONST","parent":54,"groups":[],"match":20,"span":[63,64],"start":[0,7,21],"end":[0,7,21],"captures":["7"]},{"unit":0,"name":"SENTENCE","parent":null,"groups":[[57]],"match":30,"span":[66,81],"start":[0,8,1],"end":[0,8,15]},{"unit":0,"name":"OUTNUM","parent":56,"groups":[[58]],"match":31,"span":[66,80],"start":[0,8,1],"end":[0,8,14]},{"unit":0,"name":"VALUE","parent":57,"groups":[[59]],"match":13,"span":[73,79],"start":[0,8,8],"end":[0,8,13]},{"unit":0,"name":"OP","parent":58,"groups":[[60]],"match":14,"span":[73,79],"start":[0,8,8],"end":[0,8,13]},{"unit":0,"name":"UNARY","parent":59,"groups":[[61]],"match":16,"span":[73,79],"start":[0,8,8],"end":[0,8,13]},{"unit":0,"name":"OPN","parent":60,"groups":[[62]],"match":17,"span":[73,79],"start":[0,8,8],"end":[0,8,13]},{"unit":0,"name":"VAR","parent":61,"groups":[],"match":18,"span":[73,79],"start":[0,8,8],"end":[0,8,13],"captures":["result"]}],"matches":[{"kind":"grammar","rule":"$FUNC$","component":"SENTENCE","line":87,"alternative":31,"expansion":2},{"kind":"grammar","rule":"$TYPE$$EMPTY$$FUNCNAME$($PAR$)$AREA$","component":"FUNC","line":132,"alternative":3,"expansion":2},{"kind":"grammar","rule":"@^int@","component":"TYPE","line":2,"alternative":4,"expansion":1},{"kind":"grammar","rule":"@^\\s+@","component":"EMPTY","line":162,"alternative":1,"expansion":1},{"kind":"grammar","rule":"$TOKEN$","component":"FUNCNAME","line":128,"alternative":1,"expansion":1},{"kind":"grammar","rule":"@(^[A-Za-z][A-Za-z0-9_]*)(\\[[A-Za-z0-9][A-Za-z0-9_]{0,254}\\])*@","component":"TOKEN","line":7,"alternative":1,"expansion":1},{"kind":"grammar","rule":"$tPAR$","component":"PAR","line":127,"alternative":1,"expansion":1},{"kind":"grammar","rule":"$DIM$","component":"tPAR","line":126,"alternative":4,"expansion":1},{"kind":"grammar","rule":"$TYPE$$EMPTY$$TOKEN$","component":"DIM","line":56,"alternative":12,"expansion":1},{"kind":"grammar","rule":"$AREA_S$$SENTENCE$$AREA_E$","component":"AREA","line":96,"alternative":1,"expansion":1},{"kind":"grammar","rule":"{","component":"AREA_S","line":94,"alternative":1,"expansion":1},{"kind":"grammar","rule":"$DIM$;","component":"SENTENCE","line":87,"alternative":46,"expansion":1},{"kind":"grammar","rule":"$TYPE$$EMPTY$$TOKEN$=$VALUE$","component":"DIM","line":56,"alternative":7,"expansion":1},{"kind":"grammar","rule":"$OP$","component":"VALUE","line":38,"alternative":1,"expansion":1},{"kind":"expression","rule":"Delegated to the precedence parser","component":null,"line":null,"alternative":null,"expansion":null},{"kind":"expression","rule":"* · precedence 5 · left associative","component":null,"line":null,"alternative":null,"expansion":null},{"kind":"grammar","rule":"$OPN$","component":"UNARY","line":41,"alternative":5,"expansion":1},{"kind":"grammar","rule":"$VAR$","component":"OPN","line":26,"alternative":12,"expansion":1},{"kind":"grammar","rule":"@((^(?!struct$)(?!class\\b)(?!void$)(?!in$)(?!if$)(?!do$)(?!while$)(?!for$)(?!out$)(?!outnum$)(?!else$)(?!func\\b)(?!return\\b)(?!struct$)(?!int$)(?!asm$)(?!double$)(?!break$)(?!continue$)(?!switch$)(?!case$)(?!default$)[A-Za-z][A-Za-z0-9_]*(?:::[A-Za-z][A-Za-z0-9_]*)*)(\\[[A-Za-z0-9][A-Za-z0-9_]{0,254}\\])*)(\\.(((?!struct$)(?!class$)(?!in$)(?!if$)(?!do$)(?!while$)(?!for$)(?!print$)(?!asm$)(?!else$)(?!func\\b)(?!return$)(?!struct$)(?!int$)(?!double$)[A-Za-z_][A-Za-z0-9_]*)(\\[[A-Za-z0-9][A-Za-z0-9_]{0,254}\\])*))*@","component":"VAR","line":21,"alternative":2,"expansion":1},{"kind":"grammar","rule":"$CONST$","component":"OPN","line":26,"alternative":13,"expansion":1},{"kind":"grammar","rule":"@^-?(?:0[xX][0-9A-Fa-f](?:_?[0-9A-Fa-f]){0,254}|0[bB][01](?:_?[01]){0,254}|0[oO][0-7](?:_?[0-7]){0,254}|[0-9](?:_?[0-9]){0,254})(?![A-Za-z0-9_])@","component":"CONST","line":22,"alternative":1,"expansion":1},{"kind":"grammar","rule":"$RETURN$;","component":"SENTENCE","line":87,"alternative":50,"expansion":1},{"kind":"grammar","rule":"$RETURN_WORD$$EMPTY$$VALUE$","component":"RETURN","line":151,"alternative":1,"expansion":1},{"kind":"grammar","rule":"@^return(?![A-Za-z0-9_])@","component":"RETURN_WORD","line":152,"alternative":1,"expansion":1},{"kind":"grammar","rule":"}","component":"AREA_E","line":95,"alternative":1,"expansion":1},{"kind":"grammar","rule":"@^auto(?![A-Za-z0-9_])@","component":"TYPE","line":2,"alternative":1,"expansion":1},{"kind":"grammar","rule":"$CALL$","component":"OPN","line":26,"alternative":9,"expansion":1},{"kind":"grammar","rule":"$TOKEN$($ARG$)","component":"CALL","line":112,"alternative":3,"expansion":1},{"kind":"grammar","rule":"$tARG$","component":"ARG","line":121,"alternative":1,"expansion":1},{"kind":"grammar","rule":"$VALUE$","component":"tARG","line":122,"alternative":2,"expansion":3},{"kind":"grammar","rule":"$OUTNUM$;","component":"SENTENCE","line":87,"alternative":30,"expansion":1},{"kind":"grammar","rule":"outnum($VALUE$)","component":"OUTNUM","line":111,"alternative":1,"expansion":1}],"files":["lesson_function.y"],"entry":0},"normalized":[{"text":"int twice(int n){","file":"lesson_function.y","line":2,"entry":true},{"text":"int local=n*2;","file":"lesson_function.y","line":3,"entry":true},{"text":"return local;","file":"lesson_function.y","line":4,"entry":true},{"text":"}","file":"lesson_function.y","line":5,"entry":true},{"text":"auto result=twice(7);","file":"lesson_function.y","line":7,"entry":true},{"text":"outnum(result);","file":"lesson_function.y","line":8,"entry":true}],"parsed":true,"c":"#include \"native_runtime.h\"\n#include \u003climits.h\u003e\n#include \u003cstdbool.h\u003e\n#include \u003cwchar.h\u003e\n\nint main(void) {\n    static int64_t memory[Y_MEMORY_SIZE - Y_ETP];\n    int64_t *y_mem = memory - Y_ETP;\n    int64_t y_pc = 0, dst, value, sp;\n    int64_t *cell;\n    int64_t y_next = 0;\n    y_io_init();\n    goto y_dispatch;\ny_dispatch:\n    if (y_next \u003c 0) y_fail(y_pc, \"negative jump target\");\n    switch (y_next) {\n    case 0:\n    case 1:\n        goto y_9;\n    case 2:\n    y_2:\n    case 3:\n        y_pc = 3;\n        value = y_add(y_add(y_mem[Y_EBP], INT64_C(2), y_pc), 1, y_pc);\n        if (value \u003e= Y_MEMORY_SIZE) y_fail(y_pc, \"stack overflow\");\n        if (value \u003e y_mem[Y_ESP]) y_mem[Y_ESP] = value;\n    case 4:\n        y_pc = 4;\n        y_mem[Y_EIP] = y_pc;\n        cell = \u0026y_mem[(-INT64_C(1))];\n        value = (*y_cell(y_mem, y_add(y_mem[Y_EBP], INT64_C(0), y_pc), y_pc));\n        *cell = value;\n    case 5:\n        y_pc = 5;\n        cell = \u0026y_mem[(-INT64_C(1))];\n        value = y_mul(*cell, INT64_C(2), y_pc);\n        *cell = value;\n    case 6:\n        y_pc = 6;\n        y_mem[Y_EIP] = y_pc;\n        dst = y_add(y_mem[Y_EBP], INT64_C(1), y_pc);\n        cell = y_cell(y_mem, dst, y_pc);\n        value = y_mem[(-INT64_C(1))];\n        *cell = value;\n        if (dst == Y_EIP) { y_next = value; goto y_dispatch; }\n    case 7:\n        y_pc = 7;\n        y_mem[Y_EIP] = y_pc;\n        cell = \u0026y_mem[(-INT64_C(1))];\n        value = (*y_cell(y_mem, y_add(y_mem[Y_EBP], INT64_C(1), y_pc), y_pc));\n        *cell = value;\n    case 8:\n        y_pc = 8;\n        y_next = y_return_frame(y_mem, y_pc); goto y_dispatch;\n    case 9:\n    y_9:\n        y_pc = 9;\n        value = y_add(y_add(y_mem[Y_EBP], INT64_C(1), y_pc), 1, y_pc);\n        if (value \u003e= Y_MEMORY_SIZE) y_fail(y_pc, \"stack overflow\");\n        if (value \u003e y_mem[Y_ESP]) y_mem[Y_ESP] = value;\n    case 10:\n        y_pc = 10;\n        y_push_frame(y_mem, y_pc);\n    case 11:\n        y_pc = 11;\n        sp = y_mem[Y_ESP];\n        cell = y_stack_cell(y_mem, sp, y_pc);\n        *cell = INT64_C(7);\n        y_mem[Y_ESP] = sp + 1;\n    case 12:\n        y_pc = 12;\n        y_enter_frame(y_mem, 13, y_pc);\n        goto y_2;\n    case 13:\n        y_pc = 13;\n        y_mem[Y_EIP] = y_pc;\n        dst = y_add(y_mem[Y_EBP], INT64_C(0), y_pc);\n        cell = y_cell(y_mem, dst, y_pc);\n        value = y_mem[(-INT64_C(1))];\n        *cell = value;\n        if (dst == Y_EIP) { y_next = value; goto y_dispatch; }\n    case 14:\n        y_pc = 14;\n        y_mem[Y_EIP] = y_pc;\n        y_write_number((*y_cell(y_mem, y_add(y_mem[Y_EBP], INT64_C(0), y_pc), y_pc)), y_pc);\n    default:\n        return y_finish(0);\n    }\n}\n","vm":{"steps":[{"pc":0,"next":1,"registers":{"EAX":"0","EBX":"0","EBP":"0","ESP":"0","EIP":"1","EFG":"0","ETP":"0"},"values":[],"frame":"","base":0,"memory":[],"written":0},{"pc":1,"next":9,"registers":{"EAX":"0","EBX":"0","EBP":"0","ESP":"0","EIP":"9","EFG":"0","ETP":"0"},"values":[],"frame":"","base":0,"memory":[],"written":0},{"pc":9,"next":10,"registers":{"EAX":"0","EBX":"0","EBP":"0","ESP":"2","EIP":"10","EFG":"0","ETP":"0"},"values":[["result",0,"0"]],"frame":"","base":0,"memory":["0","0"],"written":0},{"pc":10,"next":11,"registers":{"EAX":"0","EBX":"0","EBP":"0","ESP":"9","EIP":"11","EFG":"0","ETP":"9"},"values":[["result",0,"0"]],"frame":"","base":0,"memory":["0","0","2","0","0","0","0","0","0"],"written":0},{"pc":11,"next":12,"registers":{"EAX":"0","EBX":"0","EBP":"0","ESP":"10","EIP":"12","EFG":"0","ETP":"9"},"values":[["result",0,"0"]],"frame":"","base":0,"memory":["0","0","2","0","0","0","0","0","0","7"],"written":0},{"pc":12,"next":2,"registers":{"EAX":"13","EBX":"8","EBP":"9","ESP":"10","EIP":"2","EFG":"0","ETP":"9"},"values":[["n",9,"7"]],"frame":"twice","base":0,"memory":["0","0","2","0","0","0","0","0","13","7"],"written":0},{"pc":2,"next":3,"registers":{"EAX":"13","EBX":"8","EBP":"9","ESP":"10","EIP":"3","EFG":"0","ETP":"9"},"values":[["n",9,"7"]],"frame":"twice","base":0,"memory":["0","0","2","0","0","0","0","0","13","7"],"written":0},{"pc":3,"next":4,"registers":{"EAX":"13","EBX":"8","EBP":"9","ESP":"12","EIP":"4","EFG":"0","ETP":"9"},"values":[["n",9,"7"],["local",10,"0"]],"frame":"twice","base":0,"memory":["0","0","2","0","0","0","0","0","13","7","0","0"],"written":0},{"pc":4,"next":5,"registers":{"EAX":"7","EBX":"8","EBP":"9","ESP":"12","EIP":"5","EFG":"0","ETP":"9"},"values":[["n",9,"7"],["local",10,"0"]],"frame":"twice","base":0,"memory":["0","0","2","0","0","0","0","0","13","7","0","0"],"written":0},{"pc":5,"next":6,"registers":{"EAX":"14","EBX":"8","EBP":"9","ESP":"12","EIP":"6","EFG":"0","ETP":"9"},"values":[["n",9,"7"],["local",10,"0"]],"frame":"twice","base":0,"memory":["0","0","2","0","0","0","0","0","13","7","0","0"],"written":0},{"pc":6,"next":7,"registers":{"EAX":"14","EBX":"8","EBP":"9","ESP":"12","EIP":"7","EFG":"0","ETP":"9"},"values":[["n",9,"7"],["local",10,"14"]],"frame":"twice","base":0,"memory":["0","0","2","0","0","0","0","0","13","7","14","0"],"written":0},{"pc":7,"next":8,"registers":{"EAX":"14","EBX":"8","EBP":"9","ESP":"12","EIP":"8","EFG":"0","ETP":"9"},"values":[["n",9,"7"],["local",10,"14"]],"frame":"twice","base":0,"memory":["0","0","2","0","0","0","0","0","13","7","14","0"],"written":0},{"pc":8,"next":13,"registers":{"EAX":"14","EBX":"0","EBP":"0","ESP":"2","EIP":"13","EFG":"13","ETP":"0"},"values":[["result",0,"0"]],"frame":"","base":0,"memory":["0","0"],"written":0},{"pc":13,"next":14,"registers":{"EAX":"14","EBX":"0","EBP":"0","ESP":"2","EIP":"14","EFG":"13","ETP":"0"},"values":[["result",0,"14"]],"frame":"","base":0,"memory":["14","0"],"written":0},{"pc":14,"next":null,"registers":{"EAX":"14","EBX":"0","EBP":"0","ESP":"2","EIP":"15","EFG":"13","ETP":"0"},"values":[["result",0,"14"]],"frame":"","base":0,"memory":["14","0"],"written":2}],"output":"14","stopped":null,"exit":0}}}]</script>
+<script>"use strict";
+
+const lessons = JSON.parse(document.getElementById("lesson-data").textContent);
+const byId = id => document.getElementById(id);
+const view = byId("stage-content");
+const info = byId("info");
+const options = byId("options");
+const stages = [
+    ["预处理", "预处理后的源码", "编译器读到了什么？", "预处理器展开宏和包含文件，去掉注释，规范化空白。下方的末端节点来自语法识别器，点击可查看它们的规则。"],
+    ["语法树", "语法树", "表达式是怎么分组的？", "连线表示包含关系。选一个节点，查看它匹配了哪条规则。精简视图隐藏空白和部分单子节点，完整视图保留识别器的原始层次。"],
+    ["语义分析", "类型与作用域", "名字如何对应内存？", "编译器先确定类型，再安排存储位置。全局变量从全局区起点计数，局部变量相对于当前栈帧的基址计数。不同函数可以复用同一个偏移。"],
+    ["中间表示", "IR 指令", "一行源码对应几条指令？", "PC 是从 0 开始的指令编号。浅紫色标出同一行的指令，深紫边框表示当前指令。跳转偏移量加上当前 PC，就是目标位置。"],
+    ["虚拟机", "VM 执行回放", "程序运行时发生了什么？", "下一步执行一条指令，走一行停在同一行的最后一条连续指令。绿色标出本条指令后变化或出现的值。点变量追踪它的变化，点指令看下一次执行。"],
+    ["原生 C", "IR 到 C 代码", "同一条指令如何生成 C？", "原生后端直接翻译同一份 IR。每块显示该指令实际生成的 C 语句。C 编译器再把生成的代码与 Y 运行库编译、链接为原生程序。"]
+];
+const challenges = [
+    ["如果把 1 + seed * FACTOR 改成 (1 + seed) * FACTOR，输出会怎样？", "原式先算 2 × 3，再加 1，得到 7。加括号后先算 1 + 2，再乘 3，得到 9。看 IR 中 MUL 和 ADD 的先后顺序。"],
+    ["循环体执行三次，为什么条件判断会执行四次？", "i 依次取 1、2、3、4。最后一次比较结果为假，JPIF 跳到输出指令。到回放里点选 LE，可以逐次查看每次命中。"],
+    ["参数 n 和全局变量 result 的偏移都是 0，会互相覆盖吗？", "它们的基址不同。执行 CALL 后观察 EBP 和 n 的实际槽号，再看 RET 如何恢复原来的基址。返回地址保存在新栈帧基址的前一个槽。"]
+];
+const opNotes = {
+    ALLOC: "为当前栈帧预留空间。观察栈顶 ESP 的变化。",
+    MOV: "把右边的值写入左边的寄存器或内存槽。", MUL: "把左边的值乘以右边的值，结果写回左边。",
+    ADD: "把两个操作数相加，结果写回左边。", SUB: "从左边减去右边，结果写回左边。",
+    DIV: "用左边的整数除以右边的整数，商向下取整。", MOD: "求余数，结果写回左边。",
+    OUTNUM: "把整数写入输出流。", OUT: "把数值作为 Unicode 码点输出。", TOUT: "输出文本。",
+    PUSH: "把值写入栈顶，再将 ESP 加 1。", POP: "取出栈顶的值并写到目标位置。",
+    FRAME: "在栈上保存调用者的状态，为返回地址留出一个槽，并把 ETP 指向新帧。",
+    CALL: "记录下一条指令的地址，切换 EBP，跳到被调函数。", RET: "恢复调用者的栈顶和基址，跳回保存的返回地址。",
+    JMP: "无条件跳转。", JPIF: "EFG 为 1 时跳转。Y 的比较指令在条件不成立时置 1。",
+    JPNIF: "EFG 为 0 时跳转。Y 的比较指令在条件成立时置 0。",
+    NOP: "空操作。它可以保留可跳转的位置。", EXIT: "结束程序，返回退出码。", TEXT: "把文本常量的句柄写入 EAX。"
+};
+for (const op of ["LE", "GE", "LESS", "GREATER", "EQUAL"]) {
+    opNotes[op] = "比较两个操作数。条件成立时 EFG 为 0，不成立时为 1。";
+}
+const symbols = { ADD: "+", SUB: "−", MUL: "×", DIV: "÷", MOD: "%", EQUAL: "=", DIM: "声明",
+    RETURN: "返回", FUNC: "函数", CALL: "调用", WHILE: "循环", IF: "条件", JUDGE: "比较", OUTNUM: "输出" };
+const wrappers = new Set(["SENTENCE", "VALUE", "OP", "OPN", "UNARY", "COND", "LOGICAL_AND", "COND_ATOM", "FUNCNAME"]);
+let lesson, tree, characters, lines, anchors, visits, selectedLine, selectedNode, pc, step, timer;
+let stage = 1;
+let compact = true;
+let wholeTree = false;
+let allIr = false;
+let speed = 1;
+const folded = new Set();
+
+function element(tag, text, className) {
+    const item = document.createElement(tag);
+    if (text !== undefined) item.textContent = text;
+    if (className) item.className = className;
+    return item;
+}
+function button(text, action, className) {
+    const item = element("button", text, className);
+    item.type = "button";
+    item.addEventListener("click", action);
+    return item;
+}
+function option(text, action, pressed) {
+    const item = button(text, action);
+    if (pressed !== undefined) item.setAttribute("aria-pressed", String(pressed));
+    options.append(item);
+    return item;
+}
+function snippet(id) {
+    const span = tree.nodes[id].span;
+    if (!span) return "";
+    const [start, end] = span;
+    return characters.slice(start, Math.min(end, start + 120)).join("") + (end - start > 120 ? "…" : "");
+}
+function nodeLine(node) {
+    return node.start && node.start[0] === tree.entry ? node.start[1] : null;
+}
+function markSource(line) {
+    if (line !== selectedLine) selectedNode = null;
+    selectedLine = line;
+    const old = byId("lines").querySelector('[aria-pressed="true"]');
+    if (old) old.setAttribute("aria-pressed", "false");
+    const active = byId("lines").children[line - 1];
+    byId("source-position").textContent = active ? "第 " + line + " 行" : "编译器生成";
+    if (active) {
+        active.setAttribute("aria-pressed", "true");
+        reveal(byId("lines"), active);
+    }
+}
+function reveal(box, child) {
+    const bounds = box.getBoundingClientRect();
+    const area = child.getBoundingClientRect();
+    if (area.top < bounds.top || area.bottom > bounds.bottom) {
+        box.scrollTop += area.top - bounds.top - (bounds.height - area.height) / 2;
+    }
+    if (area.left < bounds.left || area.right > bounds.right) {
+        box.scrollLeft += area.left - bounds.left - (bounds.width - area.width) / 2;
+    }
+}
+function codeLine(line) {
+    const fragment = document.createDocumentFragment();
+    const parts = line.split(/(\/\/.*|"(?:\\.|[^"\\])*"|#\w+|\b(?:auto|let|int|text|real|bool|void|if|else|while|for|in|return|true|false|class|struct|const)\b|\b\d+\b|\b\w+(?=\s*\())/g);
+    parts.forEach((part, i) => {
+        if (i % 2 === 0) fragment.append(part);
+        else {
+            let kind = "kw";
+            if (part.startsWith("//")) kind = "comment";
+            else if (/^["\d]/.test(part)) kind = "lit";
+            else if (/^\s*\(/.test(parts[i + 1])) kind = "fn";
+            fragment.append(element("span", part, kind));
+        }
+    });
+    return fragment;
+}
+function selectLine(line) {
+    stop();
+    if (stage === 4 && lesson.vm) {
+        const index = lesson.vm.steps.findIndex(event => {
+            const row = lesson.ir[event.pc];
+            return row.entry && row.line === line;
+        });
+        if (index >= 0) {
+            showStep(index + 1);
+            return;
+        }
+        info.replaceChildren(element("p", "第 " + line + " 行没有已录制的指令。时间轴仍停在上一次查看的位置。", "hint"));
+        return;
+    }
+    markSource(line);
+    selectedNode = null;
+    pc = anchors.get(line)?.[0] ?? null;
+    if (stage === 1) folded.clear();
+    draw();
+}
+function onLine(address) {
+    const row = lesson.ir[address];
+    return row?.entry && row.line === selectedLine;
+}
+function choose(index, variant = false, nextStage = 1) {
+    stop();
+    const original = lessons[index];
+    lesson = variant ? original.variant : original;
+    tree = lesson.tree;
+    characters = Array.from(tree?.units[0].text || "");
+    lines = lesson.source.split("\n");
+    if (lines.at(-1) === "") lines.pop();
+    anchors = new Map();
+    visits = new Map();
+    lesson.ir.forEach((row, i) => {
+        if (!row.entry) return;
+        if (!anchors.has(row.line)) anchors.set(row.line, []);
+        anchors.get(row.line).push(i);
+    });
+    lesson.vm?.steps.forEach((event, i) => {
+        if (!visits.has(event.pc)) visits.set(event.pc, []);
+        visits.get(event.pc).push(i + 1);
+    });
+    const source = byId("lines");
+    source.replaceChildren();
+    lines.forEach((line, i) => {
+        const item = button(undefined, () => selectLine(i + 1), "line");
+        const code = element("span");
+        code.append(codeLine(line));
+        item.append(element("span", i + 1, "ln"), code);
+        item.setAttribute("aria-label", "第 " + (i + 1) + " 行 " + line);
+        source.append(item);
+    });
+    byId("filename").textContent = lesson.file;
+    const experiment = byId("experiment");
+    experiment.hidden = !original.variant;
+    experiment.textContent = variant ? "恢复原例 ↺" : original.experiment;
+    experiment.onclick = () => choose(index, !variant, stage);
+    const comparison = byId("comparison");
+    comparison.hidden = !variant;
+    if (variant && original.vm && lesson.vm) {
+        comparison.replaceChildren(element("strong", "两次编译的差异"));
+        const code = item => item.ir.filter(row => row.entry && row.line === item.focus).map(row => row.code);
+        const before = code(original), after = code(lesson);
+        for (let i = 0; i < Math.max(before.length, after.length); i++) {
+            if (before[i] !== after[i]) comparison.append(element("pre", (before[i] || "∅") + "  →  " + (after[i] || "∅")));
+        }
+        if (!original.vm.stopped && !lesson.vm.stopped) {
+            comparison.append(element("p", "执行步数 " + original.vm.steps.length + " → " + lesson.vm.steps.length +
+                "　输出 " + original.vm.output + " → " + lesson.vm.output));
+        }
+    }
+    const diagnostic = byId("diagnostic");
+    const warnings = [lesson.error, ...lesson.warnings, lesson.vm?.error, lesson.vm?.stopped].filter(Boolean);
+    diagnostic.hidden = warnings.length === 0;
+    diagnostic.textContent = warnings.join("\n");
+    byId("challenge").replaceChildren();
+    if (lessons.length > 1) {
+        const [prompt, answer] = challenges[index];
+        const details = element("details");
+        details.append(element("summary", "查看答案"), answer);
+        byId("challenge").append(element("strong", variant ? "回看原例" : "想一想"), element("p", prompt), details);
+    }
+    folded.clear();
+    step = 0;
+    compact = true;
+    wholeTree = false;
+    watched = null;
+    allIr = false;
+    markSource(lesson.focus ?? lesson.types[0]?.line ?? anchors.keys().next().value ?? 1);
+    selectedNode = null;
+    pc = anchors.get(selectedLine)?.[0] ?? null;
+    go(lesson.error && !tree ? 0 : nextStage);
+}
+function go(index, address) {
+    stop();
+    stage = index;
+    if (address !== undefined) pc = address;
+    if (stage === 4 && lesson.vm && address !== undefined) {
+        step = visits.get(address)?.[0] ?? 0;
+    }
+    const tabs = byId("stages").querySelectorAll(".stage");
+    tabs.forEach((tab, i) => {
+        if (i === stage) tab.setAttribute("aria-current", "step");
+        else tab.removeAttribute("aria-current");
+    });
+    reveal(byId("stages"), tabs[stage]);
+    byId("prev").disabled = stage === 0;
+    byId("next").textContent = stage === stages.length - 1 ? "回到预处理 ↺" : stages[stage + 1][0] + " →";
+    byId("route").textContent = stage > 3 ? "同一份 IR 分别通往虚拟机与原生 C 后端" : "源码  →  前端  →  IR  →  虚拟机 / 原生 C";
+    draw();
+}
+function draw() {
+    view.replaceChildren();
+    info.replaceChildren();
+    options.replaceChildren();
+    const [, title, question, explanation] = stages[stage];
+    byId("view-title").textContent = title;
+    byId("question").textContent = question;
+    byId("explanation").textContent = explanation;
+    if (lesson.error && (stage > 1 || !tree)) {
+        view.append(element("p", "编译在这里之前停止了。根据上方诊断修改源码，再生成一次报告。", "content hint"));
+        return;
+    }
+    [normalization, syntaxTree, semantics, irView, replay, nativeView][stage]();
+}
+function normalization() {
+    const body = element("div", undefined, "content");
+    const expanded = lesson.normalized.filter(row => row.entry && row.line === selectedLine);
+    const before = element("div", undefined, "transform");
+    before.append(element("span", "原始源码", "sub"), element("pre", lines[selectedLine - 1] ?? ""));
+    const after = element("div", undefined, "transform after");
+    after.append(element("span", "交给解析器", "sub"),
+        element("pre", expanded.map(row => row.text).join("") || "这一行没有保留下来的字符"));
+    body.append(before, element("div", "↓", "down"), after);
+    const words = element("div", undefined, "tokens");
+    tree.nodes.forEach((node, id) => {
+        if (nodeLine(node) !== selectedLine || node.groups.some(group => group.length) || !snippet(id).trim()) return;
+        const item = button(undefined, () => {
+            selectedNode = id;
+            compact = false;
+            folded.clear();
+            go(1);
+        }, "token");
+        item.append(element("strong", snippet(id)), element("small", node.name, "mono"));
+        words.append(item);
+    });
+    if (words.childElementCount) body.append(element("h3", "解析器识别出的末端节点"), words);
+    const full = element("details");
+    full.append(element("summary", "展开完整的规范化文本"), element("pre", tree.units[0].text, "rule"));
+    body.append(full);
+    view.append(body);
+    info.append(element("p", "每一行按预处理器保留的来源位置分组。宏展开后，原来的列号可能无法还原。", "hint"));
+}
+function branchRoot() {
+    const ids = new Set();
+    tree.nodes.forEach((node, id) => {
+        if (nodeLine(node) !== selectedLine || (node.name !== "SENTENCE" && node.parent !== null)) return;
+        let parent = node.parent;
+        while (parent !== null) {
+            if (ids.has(parent)) return;
+            parent = tree.nodes[parent].parent;
+        }
+        ids.add(id);
+    });
+    if (ids.size) return [...ids];
+    let id = tree.nodes.findIndex(node => nodeLine(node) === selectedLine);
+    if (id < 0) return [];
+    while (tree.nodes[id].parent !== null && tree.nodes[id].name !== "SENTENCE") id = tree.nodes[id].parent;
+    return [id];
+}
+function visibleChildren(ids) {
+    const result = [];
+    for (let id of ids) {
+        let node = tree.nodes[id];
+        while (compact && wrappers.has(node.name) && node.groups.flat().length === 1) {
+            id = node.groups.flat()[0];
+            node = tree.nodes[id];
+        }
+        if (!compact || node.name !== "EMPTY") result.push(id);
+    }
+    return result;
+}
+function inspectNode(id) {
+    selectedNode = id;
+    const node = tree.nodes[id];
+    const match = tree.matches[node.match];
+    const line = nodeLine(node);
+    if (line) {
+        markSource(line);
+        pc = anchors.get(line)?.[0] ?? null;
+    }
+    const old = view.querySelector('.tree-node[aria-pressed="true"]');
+    if (old) old.setAttribute("aria-pressed", "false");
+    byId("tree-" + id)?.setAttribute("aria-pressed", "true");
+    const heading = element("div", undefined, "row");
+    const name = node.name + "  ·  " + (snippet(id) || "隐式节点");
+    heading.append(element("strong", name, "mono"));
+    if (pc !== null && nodeLine(node)) heading.append(button("看对应 IR →", () => go(3), "mini"));
+    const place = node.start ? tree.files[node.start[0]] + " 第 " + node.start[1] + " 行" : "解析器补入";
+    const rule = match?.line ? "grammar.txt 第 " + match.line + " 行 · 分支 " + match.alternative : "表达式或内部规则";
+    info.replaceChildren(heading, element("p", place + "  ·  " + rule + "  ·  直接子节点 " + node.groups.flat().length + " 个", "sub"),
+        element("pre", match?.rule || node.normalizedRule || "未记录匹配规则", "rule"));
+}
+function syntaxTree() {
+    const diagram = element("div", undefined, "diagram");
+    const forest = element("div", undefined, "forest");
+    diagram.append(forest);
+    view.append(diagram);
+    option("精简", () => { compact = true; draw(); }, compact);
+    option("完整", () => { compact = false; draw(); }, !compact);
+    option(wholeTree ? "当前行" : "全文", () => { wholeTree = !wholeTree; draw(); });
+    option("全部展开", () => { folded.clear(); draw(); });
+    const roots = visibleChildren(wholeTree ? tree.units[0].roots : branchRoot());
+    if (!roots.length) {
+        forest.append(element("p", "这一行没有语法节点。试试点击其他源码行。", "hint"));
+        return;
+    }
+    const pending = roots.map(id => ({ id, parent: forest })).reverse();
+    while (pending.length) {
+        const { id, parent } = pending.pop();
+        const node = tree.nodes[id];
+        const children = visibleChildren(node.groups.flat());
+        const branch = element("div", undefined, "branch");
+        const box = element("div", undefined, "node-box");
+        const card = button(undefined, () => inspectNode(id), "tree-node");
+        card.id = "tree-" + id;
+        if (nodeLine(node) === selectedLine) card.dataset.currentLine = "true";
+        card.dataset.kind = children.length ? (symbols[node.name] ? "operator" : "grammar") : "literal";
+        card.append(element("strong", [node.name, symbols[node.name]].filter(Boolean).join("  ")),
+            element("small", snippet(id) || "∅"));
+        box.append(card);
+        branch.append(box);
+        parent.append(branch);
+        if (!children.length) continue;
+        const closed = folded.has(id);
+        const toggle = button(closed ? "+" : "−", () => {
+            if (closed) folded.delete(id);
+            else folded.add(id);
+            selectedNode = id;
+            draw();
+            byId("tree-" + id).nextSibling.focus({ preventScroll: true });
+        }, "fold");
+        toggle.setAttribute("aria-expanded", String(!closed));
+        toggle.setAttribute("aria-label", (closed ? "展开 " : "折叠 ") + node.name);
+        box.append(toggle);
+        if (closed) continue;
+        const container = element("div", undefined, "children");
+        branch.append(container);
+        for (const child of children.reverse()) pending.push({ id: child, parent: container });
+    }
+    const first = forest.querySelector(".tree-node[data-current-line]");
+    const preferred = forest.querySelector(".tree-node[data-current-line][data-kind=operator]");
+    const chosen = byId("tree-" + selectedNode) || preferred || first;
+    if (chosen) {
+        inspectNode(Number(chosen.id.slice(5)));
+        reveal(diagram, chosen);
+    } else {
+        info.append(element("p", "当前行没有可见的语法节点。请选择其他源码行，或展开折叠的分支。", "hint"));
+    }
+}
+function table(labels, rows) {
+    const box = element("div", undefined, "stage-table");
+    const grid = element("table");
+    const header = grid.createTHead().insertRow();
+    for (const label of labels) header.append(element("th", label));
+    const body = grid.createTBody();
+    for (const cells of rows) {
+        const row = body.insertRow();
+        for (const cell of cells) {
+            const td = row.insertCell();
+            td.append(cell);
+        }
+    }
+    box.append(grid);
+    return box;
+}
+function semantics() {
+    const body = element("div", undefined, "content");
+    const chooseLine = line => button("第 " + line + " 行", () => selectLine(line), "mini" + (line === selectedLine ? " selected" : ""));
+    body.append(element("h3", "编译器推导出的类型"));
+    if (lesson.types.length) {
+        body.append(table(["源码", "变量名", "推导结果"], lesson.types.map(item =>
+            [chooseLine(item.line), item.name, element("span", item.kinds.join(" / "), "chip")])));
+    } else body.append(element("p", "入口文件没有需要记录的推导声明。", "hint"));
+    if (lesson.calls.length) {
+        body.append(element("h3", "重载选择"), table(["调用位置", "匹配的声明"], lesson.calls.map(call =>
+            [chooseLine(call.line), call.targets.join("、")])));
+    }
+    body.append(element("h3", "调试符号与内存布局"));
+    if (lesson.layout.length) {
+        body.append(table(["变量", "类型", "作用域", "槽偏移"], lesson.layout.map(item =>
+            [item.name, item.type, item.scope || "全局", "+" + item.slot])));
+    } else body.append(element("p", "这里没有可见的变量。", "hint"));
+    view.append(body);
+    info.append(element("p", "槽号以 Y 虚拟机的 64 位单元为单位。调试符号记录了布局，变量的运行值要在执行后观察。", "hint"));
+}
+
+function describe(address, vmStep) {
+    const row = lesson.ir[address];
+    if (!row) {
+        info.replaceChildren(element("p", "这行没有对应的 IR 指令。选择一条指令，查看它的来源和作用。", "hint"));
+        return;
+    }
+    const op = row.code.split(/\s/)[0];
+    const heading = element("div", undefined, "row");
+    heading.append(element("strong", "PC " + address + "   " + row.code, "mono"));
+    const hits = visits.get(address) || [];
+    if (stage === 3 && hits.length) {
+        heading.append(button("回放这条指令 →", () => go(4, address), "mini"));
+    }
+    if (stage === 3 && lesson.ir[row.target]) {
+        heading.append(button("跳到 PC " + row.target, () => {
+            const target = lesson.ir[row.target];
+            markSource(target.entry ? target.line : null);
+            go(3, row.target);
+        }, "mini"));
+    }
+    if (stage === 4 && hits.length > 1) {
+        const i = hits.indexOf(step);
+        heading.append(button("第 " + (i + 1) + " / " + hits.length + " 次命中 ↻", () => {
+            stop();
+            showStep(hits[(i + 1) % hits.length]);
+        }, "mini"));
+    }
+    info.replaceChildren(heading);
+    if (opNotes[op]) info.append(element("p", opNotes[op], "hint"));
+    const detail = [];
+    if (row.file) detail.push(row.file + " 第 " + row.line + " 行");
+    if (row.scope) detail.push(row.scope);
+    if (row.target !== undefined) detail.push("目标 PC " + row.target);
+    if (vmStep) detail.push(vmStep.next === null ? "程序结束" : "下一条 PC " + vmStep.next);
+    else if (lesson.vm) detail.push("录制中执行 " + hits.length + " 次");
+    info.append(element("p", detail.join("  ·  "), "sub"));
+}
+function instructionList(mode) {
+    const grid = element("div", undefined, "list");
+    const inVm = mode === "vm";
+    const native = mode === "native";
+    const filtered = !allIr && !inVm && lesson.ir.length > 80 && anchors.size;
+    if (!inVm && lesson.ir.length > 80 && anchors.size) {
+        option(allIr ? "只看入口文件" : "全部指令", () => { allIr = !allIr; draw(); });
+    }
+    lesson.ir.forEach((row, i) => {
+        if (filtered && !row.entry && pc !== i) return;
+        const item = button(undefined, () => {
+            if (inVm) {
+                stop();
+                const hits = visits.get(i);
+                if (hits) showStep(hits.find(hit => hit > step) ?? hits[0]);
+                else info.replaceChildren(element("p", "此次录制没有执行 PC " + i + "。", "hint"));
+                return;
+            }
+            pc = i;
+            markSource(row.entry ? row.line : null);
+            highlightInstructions(grid);
+            describe(i);
+        }, native ? "c-row" : "ir-row");
+        item.dataset.pc = i;
+        if (native) {
+            item.append(element("b", "PC " + i + "  ·  " + row.code),
+                element("pre", row.c?.join("\n") || "没有单独生成 C 语句"));
+        } else {
+            const [op, ...args] = row.code.split(/\s+/);
+            const code = element("span");
+            code.append(element("b", op), " " + args.join(" "));
+            item.append(element("span", i, "pc"), code);
+            if (!inVm) {
+                const location = row.file ? (row.entry ? "第 " + row.line + " 行" : row.file + " · " + row.line) : "—";
+                if (lesson.vm) item.append(element("span", "×" + (visits.get(i)?.length ?? 0), "hits"));
+                item.append(element("span", location, "loc"));
+            }
+        }
+        grid.append(item);
+    });
+    return grid;
+}
+function highlightInstructions(grid) {
+    for (const item of grid.children) {
+        const i = Number(item.dataset.pc);
+        item.classList.toggle("related", onLine(i));
+        item.setAttribute("aria-pressed", String(pc === i));
+        if (pc === i) reveal(grid, item);
+    }
+    const canvas = view.querySelector(".jumps");
+    if (canvas) drawJumps(canvas, grid);
+}
+function irView() {
+    options.append(element("span", lesson.ir.length + " 条指令", "sub"));
+    const list = instructionList("ir");
+    view.append(list);
+    if (lesson.ir.some(item => item.target !== undefined)) {
+        const canvas = element("canvas", undefined, "jumps");
+        canvas.setAttribute("aria-hidden", "true");
+        list.classList.add("with-jumps");
+        view.prepend(canvas);
+        list.addEventListener("scroll", () => drawJumps(canvas, list));
+        resizeObserver.observe(view);
+    }
+    highlightInstructions(list);
+    describe(pc);
+}
+const resizeObserver = new ResizeObserver(() => {
+    const canvas = view.querySelector(".jumps");
+    if (canvas) drawJumps(canvas, view.querySelector(".list"));
+});
+function drawJumps(canvas, list) {
+    const scale = window.devicePixelRatio || 1;
+    const width = 50;
+    const height = list.clientHeight;
+    canvas.width = width * scale;
+    canvas.height = height * scale;
+    canvas.style.height = height + "px";
+    const ctx = canvas.getContext("2d");
+    ctx.scale(scale, scale);
+    const top = list.getBoundingClientRect().top;
+    const position = item => {
+        const box = item.getBoundingClientRect();
+        return box.top - top + box.height / 2;
+    };
+    const items = new Map();
+    for (const item of list.children) {
+        items.set(Number(item.dataset.pc), item);
+    }
+    let lane = 0;
+    for (const [address, item] of items) {
+        const target = lesson.ir[address].target;
+        if (target === undefined) continue;
+        const end = items.get(target);
+        if (!end) continue;
+        const startY = position(item), endY = position(end);
+        const x = 10 + (lane++ % 4) * 8;
+        const highlighted = address === pc;
+        ctx.lineWidth = highlighted ? 2.5 : 1.5;
+        ctx.strokeStyle = highlighted ? "#5841cf" : "#8c9cba";
+        ctx.beginPath();
+        ctx.moveTo(48, startY);
+        ctx.lineTo(x, startY);
+        ctx.lineTo(x, endY);
+        ctx.lineTo(48, endY);
+        ctx.moveTo(42, endY - 4);
+        ctx.lineTo(48, endY);
+        ctx.lineTo(42, endY + 4);
+        ctx.stroke();
+    }
+}
+function nativeView() {
+    if (lesson.nativeError) {
+        view.append(element("pre", lesson.nativeError, "content"));
+        return;
+    }
+    option("完整 C 源码", () => {
+        view.replaceChildren(element("pre", lesson.c, "full-code"));
+        options.replaceChildren();
+        option("返回指令对照", draw);
+        info.replaceChildren(element("p", "生成的 C 源码依赖 Y 原生运行库。用 yc build 构建可执行文件。", "hint"));
+    });
+    const list = instructionList("native");
+    view.append(list);
+    highlightInstructions(list);
+    describe(pc);
+}
+function stop() {
+    clearInterval(timer);
+    timer = null;
+    if (byId("play")) byId("play").textContent = "播放";
+}
+function play() {
+    if (timer) {
+        stop();
+        return;
+    }
+    if (step === lesson.vm.steps.length) showStep(0);
+    byId("play").textContent = "暂停";
+    timer = setInterval(() => showStep(step + 1), 850 / speed);
+}
+function stepSource() {
+    stop();
+    const steps = lesson.vm.steps;
+    let end = step;
+    let line;
+    while (end < steps.length) {
+        const row = lesson.ir[steps[end].pc];
+        if (line !== undefined && (!row.entry || row.line !== line || steps[end].pc !== steps[end - 1].pc + 1)) break;
+        if (row.entry) line = row.line;
+        end++;
+    }
+    showStep(end);
+}
+function replay() {
+    if (!lesson.vm) {
+        const body = element("div", undefined, "content");
+        body.append(element("p", "这份报告只编译了源码。要录制运行过程，请在源码目录执行以下命令，再打开新生成的 HTML。", "hint"),
+            element("pre", 'yc learn "' + lesson.file + '" --run', "rule"));
+        view.append(body);
+        return;
+    }
+    if (!lesson.vm.steps.length) {
+        view.append(element("p", "没有可回放的指令。", "content hint"));
+        return;
+    }
+    const body = element("div", undefined, "content");
+    const controls = element("div", undefined, "transport");
+    const start = button("播放", play, "primary");
+    start.id = "play";
+    const slider = element("input");
+    slider.type = "range";
+    slider.id = "progress";
+    slider.min = 0;
+    slider.max = lesson.vm.steps.length;
+    slider.setAttribute("aria-label", "回放到第几步");
+    slider.oninput = () => { stop(); showStep(Number(slider.value)); };
+    const count = element("output");
+    count.id = "count";
+    const speedControl = element("select");
+    speedControl.setAttribute("aria-label", "回放倍速");
+    for (const rate of [0.5, 1, 2, 4]) speedControl.add(new Option(rate + "×", rate, false, rate === speed));
+    speedControl.onchange = () => {
+        speed = Number(speedControl.value);
+        if (timer) { stop(); play(); }
+    };
+    const back = button("上一步", () => { stop(); showStep(step - 1); });
+    back.id = "back";
+    const advance = button("下一步", () => { stop(); showStep(step + 1); });
+    advance.id = "advance";
+    const byLine = button("走一行", stepSource);
+    byLine.id = "by-line";
+    byLine.title = "跳过非入口代码，走到下一组同一行连续指令的末尾";
+    controls.append(start, back, advance, byLine, slider, count, speedControl);
+    const grid = element("div", undefined, "vm-grid");
+    const state = element("div");
+    state.id = "state";
+    const list = instructionList("vm");
+    list.id = "trace";
+    grid.append(list, state);
+    const history = element("div");
+    history.id = "history";
+    body.append(controls, grid, history);
+    view.append(body);
+    showStep(step);
+}
+function showStep(index) {
+    const vm = lesson.vm;
+    step = Math.max(0, Math.min(index, vm.steps.length));
+    const event = vm.steps[step - 1];
+    const before = vm.steps[step - 2];
+    if (step === vm.steps.length) stop();
+    byId("progress").value = step;
+    byId("count").textContent = step + " / " + vm.steps.length;
+    byId("back").disabled = !step;
+    byId("advance").disabled = step === vm.steps.length;
+    byId("by-line").disabled = step === vm.steps.length;
+    pc = event?.pc ?? vm.steps[0].pc;
+    const row = lesson.ir[pc];
+    markSource(row.entry ? row.line : null);
+    highlightInstructions(byId("trace"));
+    const state = byId("state");
+    state.replaceChildren(element("h3", "当前栈帧 · " + (event?.frame || "全局")));
+    const variables = element("div", undefined, "values");
+    for (const [name, slot, value] of event?.values || []) {
+        const previous = before?.values.find(item => item[0] === name && item[1] === slot);
+        const changed = !previous || previous[2] !== value;
+        const chip = button(name + " = " + value + "  [" + slot + "]", () => {
+            stop();
+            watched = { name, slot, frame: event.frame };
+            showHistory();
+        }, "kbd mono" + (changed ? " changed" : ""));
+        chip.title = "查看 " + name + " 在这个槽的值变化";
+        variables.append(chip);
+    }
+    if (!variables.childElementCount) variables.append(element("span", "当前帧暂无可展示的标量", "sub"));
+    const registers = element("div", undefined, "registers");
+    const notes = { EAX: "累加器和返回值", EBX: "辅助寄存器", EIP: "指令指针", EFG: "条件标志", EBP: "当前帧基址", ESP: "栈顶", ETP: "待调用帧的基址" };
+    for (const [name, note] of Object.entries(notes)) {
+        const value = event?.registers[name] ?? "0";
+        const changed = value !== (before?.registers[name] ?? "0");
+        const reg = element("div", name, "reg" + (changed ? " changed" : ""));
+        reg.title = name + " · " + note;
+        reg.append(element("strong", value));
+        registers.append(reg);
+    }
+    state.append(variables, element("h3", "寄存器"), registers);
+    const memory = element("div", undefined, "memory");
+    event?.memory.forEach((value, i) => {
+        const address = event.base + i;
+        const changed = value !== before?.memory[address - before.base];
+        const slot = element("div", "[" + address + "]", "slot" + (changed ? " changed" : ""));
+        slot.append(element("strong", value));
+        memory.append(slot);
+    });
+    if (memory.childElementCount) state.append(element("h3", "栈内存" + (event.base ? " · 栈顶 16 个槽" : "")), memory);
+    const output = Array.from(vm.output).slice(0, event?.written || 0).join("");
+    state.append(element("h3", "程序输出"), element("pre", output || "▏", "console"));
+    showHistory();
+    if (event) describe(pc, event);
+    else info.replaceChildren(element("p", "准备执行 PC " + pc + "。点「下一步」执行第一条指令。", "hint"));
+    if (step === vm.steps.length) {
+        const status = vm.error || vm.stopped || "执行结束，退出码 " + vm.exit;
+        info.append(element("p", status, "hint"));
+    }
+}
+
+let watched;
+function showHistory() {
+    const box = byId("history");
+    if (!watched) {
+        box.replaceChildren();
+        return;
+    }
+    if (!box.hasChildNodes()) {
+        const { name, slot, frame } = watched;
+        const changes = element("div", undefined, "changes");
+        const close = button("收起", () => { watched = null; showHistory(); }, "mini");
+        const title = element("div", undefined, "row");
+        title.append(element("h3", (frame || "全局") + " · " + name + " [" + slot + "] 的值变化"), close);
+        box.replaceChildren(title, changes);
+        let last;
+        watched.active = null;
+        watched.changes = [];
+        lesson.vm.steps.forEach((snapshot, i) => {
+            if (snapshot.frame !== frame) return;
+            const value = snapshot.values.find(v => v[0] === name && v[1] === slot)?.[2];
+            if (value !== undefined && value !== last) {
+                const item = button(undefined, () => { stop(); showStep(i + 1); }, "mini mono");
+                item.append(element("small", "第 " + (i + 1) + " 步"), element("strong", value));
+                changes.append(item);
+                watched.changes.push({ at: i + 1, item });
+            }
+            last = value;
+        });
+    }
+    const current = watched.changes.findLast(change => change.at <= step);
+    if (current !== watched.active) {
+        watched.active?.item.removeAttribute("aria-current");
+        watched.active = current;
+        if (current) {
+            current.item.setAttribute("aria-current", "step");
+            reveal(current.item.parentNode, current.item);
+        }
+    }
+}
+
+stages.forEach(([label], i) => {
+    if (i) byId("stages").append(element("span", i === 5 ? "/" : "→", "arrow"));
+    const tab = button(undefined, () => go(i), "stage");
+    tab.append(element("span", i < 4 ? i + 1 : i === 4 ? "5a" : "5b"), label);
+    byId("stages").append(tab);
+});
+byId("prev").onclick = () => go(stage - 1);
+byId("next").onclick = () => go((stage + 1) % stages.length);
+const selector = byId("lesson");
+lessons.forEach((item, i) => selector.add(new Option(item.title, i)));
+selector.onchange = () => choose(Number(selector.value));
+byId("chooser").hidden = lessons.length < 2;
+byId("save").onclick = () => {
+    const url = URL.createObjectURL(new Blob([lesson.source], { type: "text/plain;charset=utf-8" }));
+    const link = element("a");
+    link.download = lesson.file;
+    link.href = url;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+};
+choose(0);
+</script>
+</body>
+</html>
