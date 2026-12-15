@@ -108,3 +108,15 @@ class BrowserLabTests(unittest.TestCase):
         self.assertIn("worker-src 'self'", page)
         self.assertIn("lab/worker.mjs?v=", page)
         self.assertNotIn("__LAB_VERSION__", page)
+
+    def test_online_writer_is_linked_and_included_only_in_the_website(self):
+        from src.learn import render
+
+        homepage = (ROOT / "docs/index.html").read_text(encoding="utf8")
+        self.assertIn('href="learn.html?write=1"', homepage)
+        page = (ROOT / "docs/learn.html").read_text(encoding="utf8")
+        writer = (ROOT / "browser_lab/writer.js").read_text(encoding="utf8")
+        self.assertIn(writer, page)
+        offline = render([build_lesson(ROOT / "examples/lesson_expression.y")])
+        self.assertNotIn("sessionStorage", offline)
+        self.assertNotIn("new Worker(", offline)

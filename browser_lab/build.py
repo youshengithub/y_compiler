@@ -62,7 +62,8 @@ def build(tarball=None):
             package.writestr(meta, data, compress_type=ZIP_DEFLATED, compresslevel=9)
     worker = ASSETS / "worker.mjs"
     version = hashlib.sha256(worker.read_bytes() + archive.read_bytes()).hexdigest()[:16]
-    script = (HERE / "lab.js").read_text(encoding="utf8").replace("__LAB_VERSION__", version)
+    script = "\n".join((HERE / name).read_text(encoding="utf8") for name in ("writer.js", "lab.js"))
+    script = script.replace("__LAB_VERSION__", version)
     style = (HERE / "lab.css").read_text(encoding="utf8")
     page = render(bundled_lessons(1000, set()), web_script="\n" + script, web_style="\n" + style)
     (SITE / "learn.html").write_text(page, encoding="utf8", newline="\n")

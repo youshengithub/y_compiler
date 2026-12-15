@@ -20,7 +20,43 @@
 .work.stale #stage-content,.work.stale #info { opacity: .55; }
 .work.stale .bar::after { content: "上次编译结果"; color: #90480d; font-size: 13px; }
 #resume { color: var(--jade); border-color: #7ac5b5; }
+.switch-mode { padding: 7px 15px; background: var(--accent); border: 1px solid var(--accent); color: white; text-decoration: none; font-weight: 600; font-size: 14px; border-radius: 8px; }
+.switch-mode:hover { background: #4532b7; }
+.writing .switch-mode { color: var(--accent); border-color: #d5cfff; background: var(--light); }
+.writing .desk { grid-template-columns: minmax(380px, 43%) minmax(0, 1fr); }
+.writing .editor { --height: clamp(320px, 45vh, 610px); }
+.writing .gutter { height: var(--height); }
+.writing .gutter button[aria-current] { background: var(--light); box-shadow: inset 3px 0 var(--accent); font-weight: 700; }
+.writing-pane { position: relative; min-width: 0; flex: 1; height: var(--height); }
+.writing #program,.highlight-code { position: absolute; inset: 0; margin: 0; white-space: pre; overflow: auto; overflow-wrap: normal; font: 15px/26px var(--code); font-variant-ligatures: none; letter-spacing: normal; tab-size: 4; border: 0; border-left: 1px solid var(--edge); border-radius: 0; width: 100%; height: 100%; padding: 8px 10px; }
+.highlight-code { pointer-events: none; color: var(--ink); }
+.highlight-code .kw,.highlight-code .fn { font-weight: inherit; }
+.writing #program { color: transparent; caret-color: var(--ink); background: transparent; }
+.writing #program::placeholder { color: var(--sub); opacity: .85; }
+.writing #program::selection { background: #aab8ff80; }
+.writing #program:focus-visible { outline: 2px solid #beb4f7; }
+.writing .lab-bar button { padding: 6px 14px; }
+.writing .source-foot { padding: 9px 16px; }
+.before-compile footer { display: none; }
+.before-compile #stages { opacity: .7; }
+.starter { padding: clamp(16px, 3vw, 36px); }
+.starter .row { flex-wrap: wrap; }
+.starter [aria-pressed=true] { color: var(--accent); background: var(--light); border-color: #c3b9f3; }
+.starter pre { color: var(--ink); font: 15px/26px var(--code); padding: 18px; background: #f6f7fc; border: 1px solid var(--edge); border-radius: 10px; margin: 20px 0 10px; overflow: auto; white-space: pre; }
+#insert-example { margin-top: 18px; color: var(--accent); }
+@media (forced-colors: active) {
+    .highlight-code { display: none; }
+    .writing #program { color: CanvasText; }
+}
 @media (max-width: 840px) {
+    .writing .desk { grid-template-columns: minmax(0, 1fr); }
+    .writing .editor { --height: 265px; }
+    .writing #program,.highlight-code { font-size: 16px; }
+    .writing .lab-bar button { padding: 5px 10px; }
+    .head .tools { gap: 6px; }
+    .head .tools > *,#lesson { font-size: 13px; }
+    .head .switch-mode,.head #save,.head #open-source,#lesson { padding: 6px 8px; }
+    .head #chooser { font-size: 0; }
     .lab-preview:not([hidden]) { display: block; }
     #program,.gutter { height: 215px; }
     .lab-bar { padding: 10px 12px 6px; }

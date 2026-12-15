@@ -14,7 +14,7 @@
 python -m http.server 8000 --bind 127.0.0.1 --directory docs
 ```
 
-访问 [本机实验室](http://127.0.0.1:8000/learn.html)，点「编辑源码」，输入 `outnum(6*7);` 并运行，确认输出 42。直接双击 HTML 时只展示课堂记录。部署到其他静态服务器时，保留 `lab/` 目录结构，并为 `.mjs` 和 `.wasm` 设置 JavaScript 和 WebAssembly 对应的 MIME 类型。
+访问 [本机编辑器](http://127.0.0.1:8000/learn.html?write=1)，输入 `outnum(6*7);` 并运行，确认输出 42。点「课堂示例」再回到「自己写代码」，检查同一标签页内的草稿恢复。直接双击 HTML 时只展示课堂记录。部署到其他静态服务器时，保留 `lab/` 目录结构，并为 `.mjs` 和 `.wasm` 设置 JavaScript 和 WebAssembly 对应的 MIME 类型。
 
 示例源码和 VM 输出都在 `index.html` 中。修改示例时，把对应代码复制到一个 `.y` 文件，用 `yc 文件名.y --target vm` 核对输出，再更新网页。浏览器播放预先记录的输出，并提供复制和下载源文件。
 

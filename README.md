@@ -2,7 +2,7 @@
 
 [编译实验室](https://youshengithub.github.io/y_compiler/learn.html) · [项目网站与交互示例](https://youshengithub.github.io/y_compiler/) · [下载预览版](https://github.com/youshengithub/y_compiler/releases)
 
-Y 是一门面向教学的 C 风格实验语言。在编译实验室点「编辑源码」，写入 `outnum(6 * 7);`，再点「运行 VM」就能看到 `42`。点行号设断点，点「调试」逐步观察变量、寄存器和栈内存。点代码还能追到语法规则、类型、IR 指令和生成的 C 代码。编译和运行都在浏览器本地完成，无需安装。
+Y 是一门面向教学的 C 风格实验语言。打开[在线编辑器](https://youshengithub.github.io/y_compiler/learn.html?write=1)，输入 `outnum(6 * 7);`，按 Ctrl + Enter 就能看到 `42`。点行号设断点，点「调试」逐步观察变量、寄存器和栈内存。点代码还能追到语法规则、类型、IR 指令和生成的 C 代码。编译和运行都在浏览器本地完成，无需安装。
 
 从仓库运行 `python main.py learn`，用浏览器打开 `output/learn.html`。也可以用 `python main.py learn 路径/程序.y --run` 给自己的程序录制回放。[课堂实验和命令说明](docs/LEARN.md)
 

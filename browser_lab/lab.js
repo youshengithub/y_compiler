@@ -60,6 +60,12 @@ function enableLab() {
     source.querySelector(".source-foot").after(prefs);
     const draftIndex = lessons.length;
     const breaks = new Set();
+    const writer = createWriter(input, gutter, () => {
+        if (isPaused()) terminate("调试已停止。");
+        breaks.clear();
+        consoleInput.value = "";
+    });
+    if (writer) edit.hidden = true;
     let worker, watchdog, loaded, pending;
     function say(text, kind = "") {
         preview.hidden = true;
@@ -109,6 +115,7 @@ function enableLab() {
             gutter.append(button(n, () => toggleBreak(n)));
         }
         gutter.scrollTop = input.scrollTop;
+        writer?.paint();
         showBreaks();
     }
     function controls() {
@@ -120,9 +127,11 @@ function enableLab() {
         selector.title = dirty() ? "请先编译或撤销编辑，再切换示例" : "切换课堂示例";
         cancel.hidden = !busy && !isPaused();
         experiment.hidden = !editor.hidden || !lessons[Number(selector.value)]?.variant;
-        work.classList.toggle("stale", dirty());
-        work.inert = busy || dirty();
-        byId("stages").inert = byId("prev").inert = byId("next").inert = busy || dirty();
+        const stale = dirty() && !writer?.initial;
+        work.classList.toggle("stale", stale);
+        work.inert = busy || stale;
+        byId("stages").inert = byId("prev").inert = byId("next").inert = busy || stale || !!writer?.initial;
+        if (writer) writer.busy(busy);
     }
     function toggleEditor(visible, focus = true) {
         stop();
@@ -131,9 +140,11 @@ function enableLab() {
         byId("filename").textContent = visible ? "main.y" : lesson.file;
         byId("source-position").hidden = visible;
         if (visible) {
-            input.value = lesson.source;
-            input.scrollTop = 0;
-            input.setSelectionRange(0, 0);
+            if (!writer) {
+                input.value = lesson.source;
+                input.scrollTop = 0;
+                input.setSelectionRange(0, 0);
+            }
             if (focus) input.focus();
             updateLines();
         }
@@ -141,26 +152,40 @@ function enableLab() {
         controls();
         showBreaks();
     }
-    input.onscroll = () => { gutter.scrollTop = input.scrollTop; };
+    input.onscroll = () => {
+        gutter.scrollTop = input.scrollTop;
+        writer?.syncScroll();
+    };
     input.oninput = () => {
         stop();
+        writer?.save();
         updateLines();
         controls();
         edit.textContent = dirty() ? "撤销编辑" : "返回源码";
         byId("diagnostic").hidden = dirty() || !byId("diagnostic").textContent;
-        say(dirty() ? "源码已修改，编译后更新右侧视图。" : "源码与上次编译一致。");
+        if (writer?.initial) say("按 Ctrl + Enter 运行，或点「编译」查看语法树。");
+        else say(dirty() ? "源码已修改，编译后更新右侧视图。" : "源码与上次编译一致。");
     };
     input.onkeydown = event => {
-        if (event.isComposing || pending) return;
+        if (event.isComposing || pending || event.keyCode === 229) return;
         if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
             event.preventDefault();
             send("run");
+        } else if (writer && event.key === "Enter" && !event.shiftKey) {
+            writer.indent(event);
         } else if (event.key === "Tab" && !event.shiftKey) {
             event.preventDefault();
             input.setRangeText("    ", input.selectionStart, input.selectionEnd, "end");
             input.oninput();
         }
     };
+    if (writer) {
+        input.onclick = () => {
+            if (!pending && !writer.initial && !dirty() && input.selectionStart === input.selectionEnd) {
+                selectLine(input.value.slice(0, input.selectionStart).split("\n").length);
+            }
+        };
+    }
     function pausedMessage(vm) {
         const row = lesson.ir[vm.paused];
         const place = row.entry ? "第 " + row.line + " 行" : "PC " + vm.paused;
@@ -216,6 +241,7 @@ function enableLab() {
         const { lesson: result, update } = data.result;
         pending = null;
         if (result) {
+            writer?.compiled();
             if (!lessons[draftIndex]) selector.add(new Option("我的程序", draftIndex));
             lessons[draftIndex] = result;
             selector.value = String(draftIndex);
@@ -228,6 +254,8 @@ function enableLab() {
                     input.setSelectionRange(start, start + (rows[result.focus - 1]?.length || 0));
                     input.scrollTop = (result.focus - 3) * 26;
                 }
+            } else if (writer && !isPaused()) {
+                input.focus({ preventScroll: true });
             }
         } else {
             const events = lesson.vm.steps;
@@ -280,6 +308,7 @@ function enableLab() {
     liveLab = {
         source: currentText,
         editing: () => !editor.hidden,
+        highlight: writer?.highlight,
         resume: send,
         selected(index) {
             if (index !== draftIndex) {
@@ -287,9 +316,13 @@ function enableLab() {
                 consoleInput.value = "";
                 say(loaded ? "编译器已就绪。点击编辑源码，试试自己的程序。" : ready);
             } else finishMessage();
-            toggleEditor(false);
+            toggleEditor(!!writer, false);
             return index === draftIndex ? lesson.vm?.steps.length || 0 : 0;
         }
     };
-    liveLab.selected(Number(selector.value));
+    if (writer) {
+        writer.start();
+        toggleEditor(true);
+        say(ready);
+    } else liveLab.selected(Number(selector.value));
 }

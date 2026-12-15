@@ -79,6 +79,7 @@ function markSource(line) {
     const old = byId("lines").querySelector('[aria-pressed="true"]');
     if (old) old.setAttribute("aria-pressed", "false");
     const active = byId("lines").children[line - 1];
+    liveLab?.highlight?.(line);
     byId("source-position").textContent = active ? "第 " + line + " 行" : "编译器生成";
     if (active) {
         active.setAttribute("aria-pressed", "true");
