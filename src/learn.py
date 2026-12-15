@@ -38,6 +38,84 @@ class _Recorder(Runner):
         self.step_mode = True
         self._cells = []
         self._cells_base = 0
+        self.frame_states = []
+        self._frame_states_index = {}
+        self._activations = {0: 0}
+        self._activation = 0
+        self._frame_observer = self._observe_frame
+
+    def _observe_frame(self, base, entered, pc):
+        if entered:
+            self._activation += 1
+            self._activations[base] = self._activation
+        else:
+            self._activations.pop(base, None)
+
+    def _frame_variable(self, pc, name, base, top, budget, depth=0):
+        budget[0] -= 1
+        selection = self.debug_selection(pc, name, frame_base=base)
+        if selection is None:
+            return {"name": name, "value": "不可用"}
+        variable = selection.variable
+        result = {"name": name, "type": _layout(name, variable)["type"]}
+        try:
+            shape = self._debug_shape(variable, selection.base, name) if isinstance(variable, (DebugArray, DebugObject)) else ()
+            remaining = shape[len(selection.coordinates):]
+            if shape:
+                result["type"] = getattr(variable, "kind", "int") + "".join(f"[{n}]" for n in remaining)
+            storage = selection.base + (variable if isinstance(variable, int) else variable.slot)
+            result["storage"] = storage
+            if remaining:
+                start = self.memory[storage] if variable.indirect else storage
+                result.update(slot=start, shape=list(remaining), value=" × ".join(map(str, remaining)) + " 个元素")
+                count = min(remaining[0], 12, max(0, budget[0])) if depth < 2 else 0
+                result["children"] = [self._frame_variable(pc, f"{name}[{index}]", base, top, budget, depth + 1)
+                                      for index in range(count) if budget[0] > 0]
+                result["more"] = remaining[0] - len(result["children"])
+            else:
+                slot, _, item = self._variable_location(pc, name, frame_base=base)
+                if slot is None or not 0 <= slot < top:
+                    result["value"] = "尚未分配"
+                    return result
+                result.update(slot=slot, value=(self.debug_object_text(item, slot) if isinstance(item, DebugObject)
+                                               else self.debug_value_text(getattr(item, "kind", "int"), self.memory[slot]))[:120])
+                if isinstance(item, DebugObject):
+                    result["children"] = [self._frame_variable(pc, f"{name}.{field}", base, top, budget, depth + 1)
+                                          for field in list(item.fields)[:12] if budget[0] > 0 and depth < 2]
+                    result["more"] = len(item.fields) - len(result["children"])
+        except (ValueError, IndexError):
+            result["value"] = "当前无法读取"
+        return result
+
+    def _record_frames(self, pc, top):
+        base, end = int(self.memory[REGISTERS["EBP"]]), top
+        result, seen = [], set()
+        while 0 <= base <= top and base not in seen and len(result) < 64:
+            seen.add(base)
+            budget = [64]
+            visible = self.debug_scope_variables(pc)
+            variables = [self._frame_variable(pc, name, base, top, budget) for name in list(visible)[:24]
+                         if budget[0] > 0]
+            frame = {"id": self._activations.get(base, -1), "name": self._function_name_at(pc) or "全局",
+                     "base": base, "end": end, "variables": variables, "more": len(visible) - len(variables)}
+            key = repr(frame)
+            index = self._frame_states_index.get(key)
+            if index is None:
+                index = len(self.frame_states)
+                self.frame_states.append(frame)
+                self._frame_states_index[key] = index
+            result.append(index)
+            if base == 0:
+                break
+            caller = self._caller(base)
+            if caller is None:
+                break
+            end = base - 7
+            destination, base = caller
+            pc = destination - 1
+        self.events[-1]["frames"] = result
+        if len(result) == 64 and self._caller(self.frame_states[result[-1]]["base"]) is not None:
+            self.events[-1]["framesTruncated"] = True
 
     def _blocked(self, name, args):
         return name in {"HOST", "NCALL", "FCALL", "IN"}
@@ -110,6 +188,7 @@ class _Recorder(Runner):
         self.events[-1]["cells"] = {"base": start, "size": top - start, "changes": changes, "reset": reset}
         self._cells = cells
         self._cells_base = start
+        self._record_frames(scope_pc, top)
         self.previous_pc = None
 
     def _run(self, lines, instructions, resources, coverage_hits):
@@ -123,9 +202,9 @@ class _Recorder(Runner):
         try:
             status = self.RUN(ir, instructions=instructions)
         except ExecutionError as error:
-            return {"error": str(error), "pc": self._pc, "steps": self.events,
+            return {"error": str(error), "pc": self._pc, "steps": self.events, "frameStates": self.frame_states,
                     "output": self.output.getvalue()[:8192]}
-        return {"steps": self.events, "output": self.output.getvalue()[:8192],
+        return {"steps": self.events, "frameStates": self.frame_states, "output": self.output.getvalue()[:8192],
                 "stopped": self.reason, "exit": None if self.reason else status or 0}
 
 

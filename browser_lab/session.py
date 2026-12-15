@@ -22,6 +22,7 @@ class BrowserVM(_Recorder):
         self.lines = breaks
         self.action = action
         self.targets = set()
+        self._sent_frames = 0
 
     def _blocked(self, name, args):
         return name in {"NCALL", "FCALL"} or (name == "HOST" and args[0] not in _LOCAL)
@@ -68,6 +69,8 @@ class BrowserVM(_Recorder):
             if "paused" not in result:
                 self.close()
         result.update(steps=self.events[start:], output=self.output.getvalue()[:8192])
+        result.update(frameStart=self._sent_frames, frameStates=self.frame_states[self._sent_frames:])
+        self._sent_frames = len(self.frame_states)
         return result
 
     def close(self):

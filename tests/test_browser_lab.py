@@ -138,6 +138,71 @@ class BrowserLabTests(unittest.TestCase):
                 self.assertEqual(cells[event["base"] + offset], value)
         self.assertEqual(cells[1999], "99")
 
+    def test_recursive_frames_keep_callers_and_distinguish_reused_storage(self):
+        source = ("int sum(int n){int local=n*10;if(n<=1){return local;}"
+                  "int part=sum(n-1);return local+part;}"
+                  "int total=sum(3);total=total+sum(2);outnum(total);")
+        vm = self.ask("run", source=source, limit=3000)["lesson"]["vm"]
+        self.assertEqual(vm["output"], "90")
+        event = max(vm["steps"], key=lambda item: len(item["frames"]))
+        frames = [vm["frameStates"][i] for i in event["frames"]]
+        self.assertEqual([frame["name"] for frame in frames], ["sum", "sum", "sum", "全局"])
+        self.assertEqual([next(v["value"] for v in frame["variables"] if v["name"] == "n")
+                          for frame in frames[:-1]], ["1", "2", "3"])
+        self.assertEqual(len({frame["id"] for frame in frames}), 4)
+        for child, parent in zip(frames, frames[1:]):
+            self.assertEqual(parent["end"], child["base"] - 7)
+        by_base = {}
+        for frame in vm["frameStates"]:
+            if frame["name"] == "sum":
+                by_base.setdefault(frame["base"], set()).add(frame["id"])
+        self.assertTrue(any(len(ids) > 1 for ids in by_base.values()))
+        final = [vm["frameStates"][i] for i in vm["steps"][-1]["frames"]]
+        self.assertEqual([frame["id"] for frame in final], [0])
+
+    def test_frame_previews_follow_borrowed_arrays_and_object_fields(self):
+        source = ("struct Point{int x;int y;};Point p;p.x=7;p.y=9;"
+                  "int probe(int input[3],int scale){int local[2];local[0]=scale;"
+                  "local[1]=input[1];return local[0]+local[1];}"
+                  "auto data=[2,5,8];auto result=probe(data,7);outnum(result);")
+        vm = self.ask("run", source=source, limit=3000)["lesson"]["vm"]
+        self.assertEqual(vm["output"], "12")
+        roots = [frame for frame in vm["frameStates"] if frame["id"] == 0]
+        obj = next(v for v in roots[-1]["variables"] if v["name"] == "p")
+        self.assertEqual([v["value"] for v in obj["children"]], ["7", "9"])
+        callee = next(frame for frame in reversed(vm["frameStates"]) if frame["name"] == "probe")
+        array = next(v for v in callee["variables"] if v["name"] == "input")
+        self.assertEqual([v["value"] for v in array["children"]], ["2", "5", "8"])
+        self.assertTrue(all(v["type"] == "int" for v in array["children"]))
+        self.assertNotEqual(array["slot"], array["storage"])
+
+    def test_paused_debugger_appends_frame_states_with_stable_offsets(self):
+        source = "int twice(int n){int value=n*2;return value;}int result=twice(4);outnum(result);"
+        vm = self.ask("debug", source=source, limit=3000)["lesson"]["vm"]
+        states, events = vm["frameStates"], vm["steps"]
+        for action in ["line", "step", "continue"]:
+            update = self.ask(action)["update"]
+            self.assertEqual(update["frameStart"], len(states))
+            states.extend(update["frameStates"])
+            events.extend(update["steps"])
+            if "paused" not in update:
+                break
+        for event in events:
+            self.assertTrue(all(0 <= index < len(states) for index in event["frames"]))
+        expected = self.ask("run", source=source, limit=3000)["lesson"]["vm"]
+        self.assertEqual(events, expected["steps"])
+        self.assertEqual(states, expected["frameStates"])
+
+    def test_deep_recursion_limits_visible_frames_without_changing_execution(self):
+        source = "int recur(int n){if(n==0){return 0;}return recur(n-1);}int result=recur(66);outnum(result);"
+        vm = self.ask("run", source=source, limit=5000)["lesson"]["vm"]
+        self.assertEqual(vm["output"], "0")
+        self.assertTrue(any(event.get("framesTruncated") for event in vm["steps"]))
+        self.assertTrue(all(len(event["frames"]) <= 64 for event in vm["steps"]))
+        for event in vm["steps"]:
+            expected = len(event["frames"]) == 64 and vm["frameStates"][event["frames"][-1]]["base"] != 0
+            self.assertEqual(event.get("framesTruncated", False), expected)
+
     def test_browser_disallows_system_and_external_calls(self):
         from browser_lab.session import BrowserVM
         for opcode, argument in [("HOST", 138), ("HOST", 127), ("NCALL", "fn"), ("FCALL", "fn")]:

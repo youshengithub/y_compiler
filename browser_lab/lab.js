@@ -283,11 +283,13 @@ function enableLab() {
         } else {
             const events = lesson.vm.steps;
             if (events.length !== update.start) return terminate("运行记录不匹配，请重新运行。", true);
+            const frames = lesson.vm.frameStates || [];
+            if (frames.length !== update.frameStart) return terminate("栈帧记录不匹配，请重新运行。", true);
             update.steps.forEach((event, i) => {
                 if (!visits.has(event.pc)) visits.set(event.pc, []);
                 visits.get(event.pc).push(events.length + i + 1);
             });
-            lesson.vm = { ...update, steps: events.concat(update.steps) };
+            lesson.vm = { ...update, steps: events.concat(update.steps), frameStates: frames.concat(update.frameStates || []) };
             step = lesson.vm.steps.length;
             const messages = [...lesson.warnings, update.error, update.stopped].filter(Boolean);
             byId("diagnostic").hidden = !messages.length;

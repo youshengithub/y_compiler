@@ -12,6 +12,8 @@ Y 是一门面向教学的 C 风格实验语言。打开[在线编辑器](https:
 
 点「语法树文件」可查看并下载交互树图、文本树、节点 JSON 和语法原文。点节点对照源码和中文解读，见[表达式树](https://youshengithub.github.io/y_compiler/learn.html#expression/tree)与[冒泡排序树](https://youshengithub.github.io/y_compiler/learn.html#bubble/tree)。
 
+VM 回放支持按实际调用栈分块查看内存，点击递归中的不同调用查看各自变量，展开数组与对象字段。见[栈帧操作说明](docs/LEARN.md#按函数和栈帧查看内存)和[完整示例](examples/stack_frame_inspection.y)。
+
 [易用性更新与可运行示例](docs/USABILITY.md)介绍 `let`、`guard`、可变参数、分块与滑窗、数值与系统库，以及 `yc doc`。
 
 用 `yc parse-tree` 导出可缩放、可搜索的 HTML 节点图，点开每个节点即可查看匹配的语法分支和子节点。[解析树导出说明](docs/PARSE_TREE.md)

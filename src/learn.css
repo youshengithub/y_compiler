@@ -213,6 +213,17 @@ th { background: var(--wash); color: var(--sub); font-weight: 500; font-size: 13
 .vm-grid h3:first-child { margin-top: 0; }
 .registers,.memory { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
 .memory { max-height: 340px; overflow: auto; }
+.frame-explorer { border: 1px solid var(--edge); background: var(--wash); border-radius: 10px; padding: 10px; margin-bottom: 14px; }
+.stack-frames { display: grid; gap: 6px; max-height: 240px; overflow: auto; margin: 8px 0; }
+.stack-frame { display: grid; gap: 4px; text-align: left; width: 100%; min-width: 0; padding: 9px 11px; overflow-wrap: anywhere; border-left: 4px solid var(--jade); }
+.stack-frame span { font-size: 11px; color: var(--sub); }
+.stack-frame[aria-pressed=true], #all-frames[aria-pressed=true] { background: #edeaff; border-color: var(--violet, #5943d8); color: #4932bb; }
+.frame-variable { display: grid; gap: 3px; width: 100%; padding: 6px 0; border-bottom: 1px solid var(--edge); min-width: 0; }
+.frame-variable .frame-variable { padding-left: 10px; border-left: 2px solid var(--edge); }
+.frame-variable details, .frame-header { font-size: 12px; overflow-wrap: anywhere; }
+.frame-variable summary, .frame-header summary { cursor: pointer; padding: 5px 0; }
+.frame-header { padding: 8px 0; }
+.selected-slot { outline: 2px solid #5943d8; outline-offset: -2px; }
 .reg,.slot { flex: 1; background: var(--wash); border: 1px solid var(--edge); border-radius: 6px; color: var(--sub); min-width: 55px; overflow-wrap: anywhere; padding: 6px; text-align: center; font: 12px var(--code); }
 .reg strong,.slot strong { display: block; font-size: 15px; color: var(--ink); margin-top: 5px; }
 .changed,.changed strong { color: var(--jade); background: #e5f7f1; border-color: #91cdbb; }

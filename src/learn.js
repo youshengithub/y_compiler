@@ -53,6 +53,9 @@ let wholeTree = false;
 let allIr = false;
 let speed = 1;
 let playingRounds = false;
+let focusedFrame = null;
+let focusedSlot = null;
+const expandedFrameVariables = new Set();
 let liveLab;
 const folded = new Set();
 
@@ -218,6 +221,8 @@ function choose(index, variant = false, nextStage = null, result = null) {
     compact = true;
     wholeTree = false;
     watched = null;
+    focusedFrame = focusedSlot = null;
+    expandedFrameVariables.clear();
     allIr = false;
     markSource(lesson.focus ?? lesson.types[0]?.line ?? anchors.keys().next().value ?? 1);
     selectedNode = null;
@@ -894,6 +899,82 @@ function memoryAt(events, index) {
     memoryCache.set(events, {index, cells, view, previous: cached && {index: cached.index, view: cached.view}});
     return view;
 }
+function framesAt(vm, event) {
+    return (event?.frames || []).map(index => vm.frameStates?.[index]).filter(Boolean);
+}
+function frameExplorer(vm, event) {
+    const frames = framesAt(vm, event);
+    const panel = element("section", undefined, "frame-explorer");
+    panel.setAttribute("aria-label", "按栈帧查看内存");
+    panel.append(element("h3", "调用栈与内存分块"));
+    if (!frames.length) {
+        panel.append(element("p", event ? "这份旧记录没有栈帧信息，请重新录制。" : "执行后显示实际调用栈。", "hint"));
+        return {panel, frame: null};
+    }
+    if (focusedFrame !== "all" && !frames.some(frame => frame.id === focusedFrame)) focusedFrame = null;
+    const selected = focusedFrame === "all" ? null : frames.find(frame => frame.id === focusedFrame) || frames[0];
+    const all = button("整个栈", () => { stop(); focusedFrame = "all"; focusedSlot = null; showStep(step); }, "mini");
+    all.id = "all-frames";
+    all.setAttribute("aria-pressed", String(focusedFrame === "all"));
+    panel.append(all);
+    const blocks = element("div", undefined, "stack-frames");
+    blocks.setAttribute("role", "group");
+    blocks.setAttribute("aria-label", "选择调用栈帧");
+    for (const frame of [...frames].reverse()) {
+        const item = button(undefined, () => { stop(); focusedFrame = frame.id; focusedSlot = null; showStep(step); }, "stack-frame");
+        item.dataset.frameId = frame.id;
+        item.setAttribute("aria-pressed", String(selected?.id === frame.id));
+        item.append(element("strong", frame.name + " · #" + frame.id + (frame === frames[0] ? " · 当前" : "")),
+            element("span", "[" + frame.base + ", " + frame.end + ") · " + Math.max(0, frame.end - frame.base) + " 个单元", "mono"));
+        blocks.append(item);
+    }
+    panel.append(blocks, element("p", "地址从低到高排列，区间右端不包含在内。点分块查看该次调用的变量。", "hint"));
+    if (event.framesTruncated) panel.append(element("p", "调用过深，只展示最近 64 层栈帧。", "hint"));
+    return {panel, frame: selected};
+}
+function frameVariableView(vm, event, previous, frame, container) {
+    const oldFrame = framesAt(vm, previous).find(old => old.id === frame.id);
+    const render = (variable, oldVariables = oldFrame?.variables || []) => {
+        const old = oldVariables.find(item => item.name === variable.name);
+        const row = element("div", undefined, "frame-variable");
+        const changed = old && old.value !== variable.value;
+        const focus = button(variable.name + " = " + variable.value, () => {
+            stop();
+            focusedSlot = variable.slot;
+            const owner = framesAt(vm, event).find(item => variable.slot >= item.base && variable.slot < item.end);
+            if (owner && owner.id !== frame.id) focusedFrame = owner.id;
+            if (!variable.children && variable.slot !== undefined) {
+                watched = {name: variable.name, slot: variable.slot, frame: frame.name, activation: frame.id};
+                byId("history").replaceChildren();
+            }
+            showStep(step);
+            byId("state").querySelector('[data-address="' + variable.slot + '"]')?.scrollIntoView({block: "nearest"});
+        }, "mini mono" + (changed ? " changed" : ""));
+        row.append(focus, element("small", variable.type + (variable.slot === undefined ? "" : " · [" + variable.slot + "]"), "sub"));
+        if (variable.storage !== undefined && variable.slot !== undefined && variable.storage !== variable.slot) {
+            row.append(element("small", "引用槽 [" + variable.storage + "] → [" + variable.slot + "]", "sub"));
+        }
+        if (variable.children?.length) {
+            const details = element("details");
+            const key = frame.id + ":" + variable.name;
+            details.open = expandedFrameVariables.has(key);
+            details.ontoggle = () => {
+                if (details.isConnected) {
+                    if (details.open) expandedFrameVariables.add(key);
+                    else expandedFrameVariables.delete(key);
+                }
+            };
+            details.append(element("summary", "展开元素 / 字段 · " + variable.children.length + " 项"));
+            variable.children.forEach(child => details.append(render(child, old?.children || [])));
+            row.append(details);
+        }
+        if (variable.more) row.append(element("small", "还有 " + variable.more + " 项未展开；录制只保存有限预览。", "hint"));
+        return row;
+    };
+    frame.variables.forEach(variable => container.append(render(variable)));
+    if (!frame.variables.length) container.append(element("p", "该帧当前没有可展示的变量。", "hint"));
+    if (frame.more) container.append(element("p", "还有 " + frame.more + " 个变量未预览。", "hint"));
+}
 function showStep(index) {
     const vm = lesson.vm;
     step = Math.max(0, Math.min(index, vm.steps.length));
@@ -921,9 +1002,11 @@ function showStep(index) {
     markSource(row.entry ? row.line : null);
     highlightInstructions(byId("trace"));
     const state = byId("state");
-    state.replaceChildren(element("h3", "当前栈帧 · " + (event?.frame || "全局")));
+    const explorer = frameExplorer(vm, event);
+    state.replaceChildren(explorer.panel, element("h3", explorer.frame ? explorer.frame.name + " · 调用 #" + explorer.frame.id : "当前栈帧 · " + (event?.frame || "全局")));
     const variables = element("div", undefined, "values");
-    for (const [name, slot, value] of event?.values || []) {
+    if (explorer.frame) frameVariableView(vm, event, before, explorer.frame, variables);
+    for (const [name, slot, value] of explorer.frame ? [] : event?.values || []) {
         const previous = before?.values.find(item => item[0] === name && item[1] === slot);
         const changed = !previous || previous[2] !== value;
         const chip = button(name + " = " + value + "  [" + slot + "]", () => {
@@ -945,18 +1028,33 @@ function showStep(index) {
         reg.append(element("strong", value));
         registers.append(reg);
     }
-    state.append(variables, element("h3", "寄存器"), registers);
+    state.append(variables, element("h3", "寄存器 · 当前执行状态"), registers);
     const memory = element("div", undefined, "memory");
     const previousMemory = memoryAt(vm.steps, step - 2);
     const currentMemory = memoryAt(vm.steps, step - 1);
+    const frame = explorer.frame;
+    if (frame?.base >= 7) {
+        const header = element("details", undefined, "frame-header");
+        header.append(element("summary", "调用信息 · [" + (frame.base - 7) + ", " + frame.base + ")"));
+        ["调用者栈顶", "调用者帧基址", "保存 EAX", "保存 EBX", "保存 EFG", "保存 ETP", "返回指令地址"].forEach((label, i) => {
+            const address = frame.base - 7 + i;
+            header.append(element("div", label + " [" + address + "] = " + (currentMemory.memory[address - currentMemory.base] ?? "未在内存窗口中录制"), "mono"));
+        });
+        state.append(header);
+    }
     currentMemory.memory.forEach((value, i) => {
         const address = currentMemory.base + i;
+        if (frame && (address < frame.base || address >= frame.end)) return;
         const changed = value !== previousMemory.memory[address - previousMemory.base];
-        const slot = element("div", "[" + address + "]", "slot" + (changed ? " changed" : ""));
+        const slot = element("div", "[" + address + "]", "slot" + (changed ? " changed" : "") + (focusedSlot === address ? " selected-slot" : ""));
+        slot.dataset.address = address;
         slot.append(element("strong", value));
         memory.append(slot);
     });
-    if (memory.childElementCount) state.append(element("h3", "栈内存 · " + memory.childElementCount + " 个单元（最多 1000 个）"), memory);
+    if (memory.childElementCount) state.append(element("h3", (frame ? frame.name + " 的内存" : "栈内存") + " · " + memory.childElementCount + " 个单元（最多 1000 个）"), memory);
+    if (frame && frame.end > frame.base && (frame.base < currentMemory.base || frame.end > currentMemory.base + currentMemory.memory.length)) {
+        state.append(element("p", "该帧部分内存超出已录制的栈顶 1000 单元窗口。变量使用单独的类型化预览；缺失单元不显示为零。", "hint"));
+    }
     const output = Array.from(vm.output).slice(0, event?.written || 0).join("");
     state.append(element("h3", "程序输出"), element("pre", output || "▏", "console"));
     showHistory();
@@ -992,8 +1090,22 @@ function showHistory() {
         watched.active = null;
         watched.changes = [];
         lesson.vm.steps.forEach((snapshot, i) => {
-            if (snapshot.frame !== frame) return;
-            const value = snapshot.values.find(v => v[0] === name && v[1] === slot)?.[2];
+            let value;
+            if (watched.activation !== undefined) {
+                const owner = framesAt(lesson.vm, snapshot).find(item => item.id === watched.activation);
+                if (!owner) return;
+                const find = variables => {
+                    for (const variable of variables) {
+                        if (variable.name === name && variable.slot === slot) return variable.value;
+                        const child = find(variable.children || []);
+                        if (child !== undefined) return child;
+                    }
+                };
+                value = find(owner.variables);
+            } else {
+                if (snapshot.frame !== frame) return;
+                value = snapshot.values.find(v => v[0] === name && v[1] === slot)?.[2];
+            }
             if (value !== undefined && value !== last) {
                 const item = button(undefined, () => { stop(); showStep(i + 1); }, "mini mono");
                 item.append(element("small", "第 " + (i + 1) + " 步"), element("strong", value));
