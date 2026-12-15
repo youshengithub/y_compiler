@@ -1,10 +1,29 @@
 # 用 Y 看懂编译器
 
-[直接进入编译实验室](https://youshengithub.github.io/y_compiler/learn.html)。三个课堂程序各有两种写法，打开页面就能查看预先生成的对照记录。要改程序，点「编辑源码」。第一次编译时，浏览器从同一网站下载约 14 MB 的运行环境和编译器。随后的编译、执行和调试都在本机进行，源码和输入不会发到服务器。
+[直接进入编译实验室](https://youshengithub.github.io/y_compiler/learn.html)。30 课各有两种写法，打开页面就能查看预先生成的对照记录。要改程序，点「编辑源码」。第一次编译时，浏览器从同一网站下载约 14 MB 的运行环境和编译器。随后的编译、执行和调试都在本机进行，源码和输入不会发到服务器。
+
+## 课堂目录
+
+点「课程目录」可以按课名、知识点、代码或编号搜索。每课上方的提示指出要观察的地方。先在「想一想」中预测输出，点「核对」，再点源码下方的实验按钮，只改一处。切换前后可以对照指令、执行步数和结果。点「恢复原例」回到起点。
+
+1. **编译入门**　[表达式与优先级](https://youshengithub.github.io/y_compiler/learn.html#expression) · [循环与跳转](https://youshengithub.github.io/y_compiler/learn.html#loop) · [函数与栈帧](https://youshengithub.github.io/y_compiler/learn.html#function) · [输入与字符编码](https://youshengithub.github.io/y_compiler/learn.html#input) · [推导类型与除法](https://youshengithub.github.io/y_compiler/learn.html#division)
+2. **判断与循环**　[及格线与分支](https://youshengithub.github.io/y_compiler/learn.html#branch) · [逻辑与的短路求值](https://youshengithub.github.io/y_compiler/learn.html#short_circuit) · [跳过与提前结束](https://youshengithub.github.io/y_compiler/learn.html#skip) · [嵌套循环与计数](https://youshengithub.github.io/y_compiler/learn.html#nested) · [guard 与提前返回](https://youshengithub.github.io/y_compiler/learn.html#guard)
+3. **数组与文本**　[数组与逐项遍历](https://youshengithub.github.io/y_compiler/learn.html#array) · [数组切片与共享存储](https://youshengithub.github.io/y_compiler/learn.html#slice) · [二维数组的行列布局](https://youshengithub.github.io/y_compiler/learn.html#matrix) · [文本拼接与顺序](https://youshengithub.github.io/y_compiler/learn.html#join) · [Unicode 与文本切片](https://youshengithub.github.io/y_compiler/learn.html#unicode)
+4. **函数与类型**　[引用与独立副本](https://youshengithub.github.io/y_compiler/learn.html#reference) · [同名函数与重载](https://youshengithub.github.io/y_compiler/learn.html#overload) · [泛型函数的实例化](https://youshengithub.github.io/y_compiler/learn.html#generic) · [可变参数与遍历](https://youshengithub.github.io/y_compiler/learn.html#variadic) · [递归与调用深度](https://youshengithub.github.io/y_compiler/learn.html#recursion)
+5. **对象与算法**　[对象状态与方法](https://youshengithub.github.io/y_compiler/learn.html#method) · [数据类与命名复制](https://youshengithub.github.io/y_compiler/learn.html#copy) · [平行赋值与交换](https://youshengithub.github.io/y_compiler/learn.html#swap) · [线性查找与哨兵值](https://youshengithub.github.io/y_compiler/learn.html#search) · [辗转相除求最大公约数](https://youshengithub.github.io/y_compiler/learn.html#gcd)
+6. **错误与调试**　[defer 与清理顺序](https://youshengithub.github.io/y_compiler/learn.html#defer) · [try、catch 与错误传播](https://youshengithub.github.io/y_compiler/learn.html#catch) · [定位语法错误](https://youshengithub.github.io/y_compiler/learn.html#syntax) · [只读变量与语义错误](https://youshengithub.github.io/y_compiler/learn.html#readonly) · [数组越界与运行错误](https://youshengithub.github.io/y_compiler/learn.html#bounds)
+
+### 三种讲课方法
+
+- **先猜，再验证。** 打开[短路求值](https://youshengithub.github.io/y_compiler/learn.html#short_circuit)，先找源码里的除法。请学生判断分母为 0 会发生什么。到「中间表示」查看 `DIV` 执行了几次，再把组数改成 3，找到让程序跳过除法的那条指令。
+- **跟着值找原因。** 打开[递归](https://youshengithub.github.io/y_compiler/learn.html#recursion)，点「看虚拟机」。依次点击「调用顺序」里的 `n=4`、`n=3`、`n=2`、`n=1`，记录每次的 `EBP` 和参数槽号。点「下一步」看各层如何返回。也可以在第 3 行设断点，点「运行 VM」，反复点「继续」。把参数从 4 改成 5，解释为什么结果从 24 变到 120。
+- **判断错误发生在哪一步。** 分发[语法错误](https://youshengithub.github.io/y_compiler/learn.html#syntax/compare)、[语义错误](https://youshengithub.github.io/y_compiler/learn.html#readonly/compare)和[运行错误](https://youshengithub.github.io/y_compiler/learn.html#bounds/compare)这三个链接。让学生分别确认有没有完整的语法树、有没有生成指令、VM 执行到了哪里。先自行修复，再与原例比较。三个对照版特意触发错误，原例都能正常运行。
+
+在网页上切换示例后，可以直接复制地址栏链接。链接中的 `#recursion` 指向原例，`#recursion/compare` 指向对照版。链接只记录课次和版本，学生自己的编辑、断点和标准输入不会包含在内。
 
 ## 先运行自己的程序
 
-打开[自己写代码](https://youshengithub.github.io/y_compiler/learn.html?write=1)，直接在空白的 `main.y` 里输入下面三行。也可以从「输出」「计算」「循环」「函数」中选一个例子填入空白编辑器。点「编译」，查看语法树和中间表示。此时程序还没有运行。
+打开[自己写代码](https://youshengithub.github.io/y_compiler/learn.html?write=1)，直接在空白的 `main.y` 里输入下面三行。也可以选「输出」「计算」「循环」「函数」，或从「全部课堂示例」选择任意一课，再点「填入空白编辑器」。第 4 课会预填标准输入 `A`，可以换成其他字符。点「编译」，查看语法树和中间表示。此时程序还没有运行。
 
 ```y
 int c;
@@ -68,7 +87,7 @@ outnum(score);
 
 ## 用本机编译器生成离线报告
 
-在仓库根目录运行下面的命令。第一条生成三个课堂示例，第二条只编译，第三条运行并录制虚拟机，第四条读取项目配置。
+在仓库根目录运行下面的命令。第一条把 30 课及对照版放到一个 HTML 文件里，第二条只编译，第三条运行并录制虚拟机，第四条读取项目配置。
 
 ```sh
 python main.py learn
@@ -83,4 +102,6 @@ python main.py learn --project . --build-profile debug
 
 VM 页在第 0 步显示初始状态，每次前进一条指令，展示执行后的寄存器、当前帧中的变量预览和栈顶最多 16 个槽。布局来自调试符号，槽里出现初始值并不表示对应的源码声明已经执行。每个快照最多列出 24 个变量，程序输出和错误输出合并显示。回退和拖动只读取已有记录。报告包含源码与运行结果，分享前请核对内容。
 
-录制默认上限为 1000 步，可指定 1 到 5000 步。教学回放遇到输入、宿主调用、外部函数或输出上限会停止，并显示原因。需要交互输入、多线程和外部库时，使用 [运行检查器](RUNTIME_INSPECTOR.md)。语法错误、语义错误、运行错误或提前停止会让命令返回 1。若已经获得部分数据，HTML 会保留可查看的阶段和诊断。
+录制默认上限为 1000 步，可指定 1 到 5000 步。对自己的源文件使用 `--run` 时，遇到输入、宿主调用、外部函数或输出上限会停止，并显示原因。需要交互输入、多线程和外部库时，使用[运行检查器](RUNTIME_INSPECTOR.md)。语法错误、语义错误、运行错误或提前停止会让命令返回 1。若已经获得部分数据，HTML 会保留可查看的阶段和诊断。
+
+只有生成内置课程时，录制器才会使用课程提供的固定输入并允许 VM 在内存里复制数组。最后三课的对照版会校验预期的报错阶段和内容，匹配成功才视为实验完成。其他错误和步数超限仍会报告失败。

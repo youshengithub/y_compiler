@@ -149,18 +149,34 @@ function createWriter(input, gutter, onReplace) {
         const tabs = element("div", undefined, "row");
         const code = element("pre");
         const hint = element("p", "", "hint");
-        let choice;
+        const more = element("select");
+        more.id = "starter-lessons";
+        more.setAttribute("aria-label", "从课程目录选择起始代码");
+        more.add(new Option("全部课堂示例", ""));
+        for (const group of groups.values()) more.append(group.cloneNode(true));
+        let choice, stdin;
         function selectExample(i) {
-            choice = examples[i][1];
-            Array.from(tabs.children).forEach((tab, j) => tab.setAttribute("aria-pressed", String(i === j)));
+            const course = more.value ? curriculum[Number(more.value)] : null;
+            choice = course ? course.source : examples[i][1];
+            stdin = course?.stdin || "";
+            tabs.querySelectorAll("button").forEach((tab, j) => tab.setAttribute("aria-pressed", String(i === j)));
             code.replaceChildren();
             for (const line of choice.trimEnd().split("\n")) code.append(codeLine(line), "\n");
-            hint.textContent = examples[i][2];
+            hint.textContent = course ? course.hint : examples[i][2];
         }
-        examples.forEach(([label], i) => tabs.append(button(label, () => selectExample(i), "mini")));
+        examples.forEach(([label], i) => tabs.append(button(label, () => {
+            more.value = "";
+            selectExample(i);
+        }, "mini")));
+        more.onchange = () => selectExample(more.value ? -1 : 0);
+        tabs.append(more);
         insert = button("填入空白编辑器", () => {
             if (input.value.trim()) return;
             input.value = choice;
+            if (stdin) {
+                byId("stdin").value = stdin;
+                byId("stdin").closest("details").open = true;
+            }
             input.setSelectionRange(choice.length, choice.length);
             input.dispatchEvent(new Event("input"));
             input.focus();

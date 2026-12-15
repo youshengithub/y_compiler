@@ -130,6 +130,7 @@ function enableLab() {
         const stale = dirty() && !writer?.initial;
         work.classList.toggle("stale", stale);
         work.inert = busy || stale;
+        byId("course").inert = busy || dirty();
         byId("stages").inert = byId("prev").inert = byId("next").inert = busy || stale || !!writer?.initial;
         if (writer) writer.busy(busy);
     }
@@ -205,7 +206,7 @@ function enableLab() {
         }
     }
     function invalidate() {
-        const vm = lessons[draftIndex]?.vm;
+        const vm = isPaused() ? lesson.vm : lessons[draftIndex]?.vm;
         if (vm?.paused !== undefined) {
             delete vm.paused;
             vm.stopped = "调试已结束，保留此前的执行记录。";
@@ -242,10 +243,16 @@ function enableLab() {
         pending = null;
         if (result) {
             writer?.compiled();
-            if (!lessons[draftIndex]) selector.add(new Option("我的程序", draftIndex));
-            lessons[draftIndex] = result;
-            selector.value = String(draftIndex);
-            choose(draftIndex, false, result.vm ? 4 : 1);
+            const index = Number(selector.value);
+            const original = curriculum[index];
+            if (!writer && original && result.source === lesson.source) {
+                choose(index, result.source === original.variant.source, result.vm ? 4 : 1, result);
+            } else {
+                if (!lessons[draftIndex]) selector.add(new Option("我的程序", draftIndex));
+                lessons[draftIndex] = result;
+                if (!writer && location.hash) history.replaceState(null, "", location.pathname + location.search);
+                choose(draftIndex, false, result.vm ? 4 : 1);
+            }
             if (result.error) {
                 toggleEditor(true);
                 if (result.focus) {
@@ -310,14 +317,15 @@ function enableLab() {
         editing: () => !editor.hidden,
         highlight: writer?.highlight,
         resume: send,
-        selected(index) {
-            if (index !== draftIndex) {
+        selected(index, rerun) {
+            if (index !== draftIndex && !rerun) {
                 breaks.clear();
-                consoleInput.value = "";
+                consoleInput.value = lessons[index]?.stdin || "";
+                prefs.open = !!consoleInput.value;
                 say(loaded ? "编译器已就绪。点击编辑源码，试试自己的程序。" : ready);
             } else finishMessage();
             toggleEditor(!!writer, false);
-            return index === draftIndex ? lesson.vm?.steps.length || 0 : 0;
+            return index === draftIndex || rerun ? lesson.vm?.steps.length || 0 : 0;
         }
     };
     if (writer) {

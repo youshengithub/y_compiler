@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+import re
 import unittest
 from zipfile import ZipFile
 
@@ -97,12 +98,36 @@ class BrowserLabTests(unittest.TestCase):
                 self.assertIsNone(result["exit"])
         self.assertEqual(Runner(verbose=False).RUN("EXIT 12"), 12)
 
+    def test_published_lessons_recompile_with_browser_restrictions(self):
+        page = (ROOT / "docs/learn.html").read_text(encoding="utf8")
+        lessons = json.loads(re.search(r'id="lesson-data">(.*?)</script>', page, re.S)[1])
+        from src.lessons import COURSE
+
+        self.assertEqual([item["key"] for item in lessons], [spec.key for _, group in COURSE for spec in group])
+        for item in lessons:
+            source = (ROOT / "examples" / item["file"]).read_text(encoding="utf8")
+            self.assertEqual(source, item["source"])
+            for record in (item, item["variant"]):
+                with self.subTest(file=item["file"], variant=record is not item):
+                    result = self.ask("run", source=record["source"], stdin=item["stdin"])["lesson"]
+                    if record.get("expectedError") == "compile":
+                        self.assertIn("error", result)
+                        self.assertNotIn("vm", result)
+                        continue
+                    expected, actual = record["vm"], result["vm"]
+                    self.assertFalse(actual.get("stopped"))
+                    self.assertEqual(bool(actual.get("error")), record.get("expectedError") == "runtime")
+                    self.assertEqual(actual.get("exit"), expected.get("exit"))
+                    self.assertEqual(actual["output"], expected["output"])
+                    self.assertEqual([s["pc"] for s in actual["steps"]], [s["pc"] for s in expected["steps"]])
+
     def test_published_assets_are_complete(self):
         folder = ROOT / "docs/lab"
         with ZipFile(folder / "compiler.zip") as package:
             self.assertIsNone(package.testzip())
             self.assertTrue({"src/frontend/grammar.txt", "lib/stdio.y", "browser_lab/session.py",
-                             "src/vm/runner.py", "src/learn.py"}.issubset(package.namelist()))
+                             "src/vm/runner.py", "src/vm/handles.py", "src/learn.py"}.issubset(package.namelist()))
+            self.assertNotIn("src/vm/system.py", package.namelist())
         self.assertEqual((folder / "pyodide/pyodide.asm.wasm").read_bytes()[:4], b"\0asm")
         page = (ROOT / "docs/learn.html").read_text(encoding="utf8")
         self.assertIn("worker-src 'self'", page)

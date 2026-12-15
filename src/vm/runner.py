@@ -938,13 +938,13 @@ class Runner(DebugView):
         return self._own_text(TextLiteral(data.decode("utf-8"), data), owners)
 
     def _stdin_read_line_text(self, owners):
-        from .system import _MAX_BUFFER_BYTES
+        from .handles import MAX_BUFFER_BYTES
 
         frame = self.memory[EBP]
         if self._worker_memory is not None or not 0 <= frame < self.max_memory:
             return -1
         maximum = self.memory[frame]
-        if not 0 <= maximum <= _MAX_BUFFER_BYTES:
+        if not 0 <= maximum <= MAX_BUFFER_BYTES:
             return -1
         try:
             self._stream(1).flush()
@@ -1214,7 +1214,7 @@ class Runner(DebugView):
 
     def _get_system_handles(self):
         if self._system_handles is None:
-            from .system import SystemHandles
+            from .handles import SystemHandles
             self._system_handles = SystemHandles()
         return self._system_handles
 

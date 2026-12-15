@@ -10,19 +10,12 @@ from string import Template
 from .cli import ROOT, check_output, compile_source
 from .frontend.modules import ModuleSources
 from .frontend.preprocessor import SourceError, read_utf8_source
-from .ir import REGISTERS, DebugArray, DebugObject, static_target
+from .ir import HOST_SERVICE_IDS, REGISTERS, DebugArray, DebugObject, static_target
 from .native import NativeError, emit_c
 from .parse_tree import _pack_units, _write_report
 from .parse_tree_html import _SCRIPT_TEXT_ESCAPE, _hash
 from .project import find_project, load_project, manifest_path
 from .vm.runner import ExecutionError, Runner
-
-
-LESSONS = (
-    ("lesson_expression.y", "表达式与优先级", "1 + seed * FACTOR", "(1 + seed) * FACTOR", "给加法加括号"),
-    ("lesson_loop.y", "循环与跳转", "i <= 3", "i <= 5", "把上限改成 5"),
-    ("lesson_function.y", "函数与栈帧", "twice(4)", "twice(7)", "把参数改成 7"),
-)
 
 
 def _layout(name, variable):
@@ -209,22 +202,52 @@ def build_lesson(source, *, run=False, max_steps=1000, recorder=None, project=No
     return lesson
 
 
+class _ClassroomRecorder(_Recorder):
+    """Only bundled lessons can use a fixed input and the VM's cell copy operation."""
+
+    def _blocked(self, name, args):
+        if name == "IN" and self.streams[0].getvalue():
+            return False
+        if name == "HOST" and args[0] == HOST_SERVICE_IDS["array_move"]:
+            return False
+        return super()._blocked(name, args)
+
+
+def _lesson_pair(topic, spec, max_steps, inputs):
+    path = ROOT / "examples" / f"lesson_{spec.key}.y"
+    text = read_utf8_source(path)
+    if text.count(spec.before) != 1:
+        raise ValueError(f"{path.name}: expected a single match for {spec.before!r}")
+    focus = text.count("\n", 0, text.index(spec.before)) + 1
+
+    def compile_example(code):
+        recorder = _ClassroomRecorder(max_steps, stdin=spec.stdin)
+        item = build_lesson(path, source_text=code, title=spec.title, focus=focus, run=True,
+                            recorder=recorder, inputs=inputs)
+        for part in (item, item.get("vm", {})):
+            if part.get("error"):
+                part["error"] = part["error"].replace(str(path), path.name)
+        return item
+
+    original = compile_example(text)
+    variant = compile_example(text.replace(spec.before, spec.after, 1))
+    if spec.failure:
+        phase, expected = spec.failure
+        error = variant.get("error") if phase == "compile" else variant.get("vm", {}).get("error")
+        if error and expected in error:
+            variant["expectedError"] = phase
+        elif not variant.get("vm", {}).get("stopped"):
+            raise ValueError(f"{path.name}: expected {phase} diagnostic {expected!r}, got {error!r}")
+    original.update(key=spec.key, topic=topic, experiment=spec.experiment, variant=variant,
+                    hint=spec.hint, question=spec.question, answer=spec.answer, stage=spec.stage,
+                    stdin=spec.stdin, before=spec.before, after=spec.after)
+    return original
+
+
 def bundled_lessons(max_steps, inputs):
-    lessons = []
-    for name, title, original, changed, label in LESSONS:
-        path = ROOT / "examples" / name
-        text = read_utf8_source(path)
-        focus = text.count("\n", 0, text.index(original)) + 1
+    from .lessons import COURSE
 
-        def compile_example(code):
-            return build_lesson(path, source_text=code, title=title, focus=focus, run=True,
-                                max_steps=max_steps, inputs=inputs)
-
-        lesson = compile_example(text)
-        lesson["experiment"] = label
-        lesson["variant"] = compile_example(text.replace(original, changed, 1))
-        lessons.append(lesson)
-    return lessons
+    return [_lesson_pair(topic, spec, max_steps, inputs) for topic, group in COURSE for spec in group]
 
 
 def render(lessons, *, web_script="", web_style=""):
@@ -240,7 +263,7 @@ def render(lessons, *, web_script="", web_style=""):
 
 def main(argv):
     parser = argparse.ArgumentParser(prog="yc learn", description=__doc__)
-    parser.add_argument("source", nargs="?", type=Path, help="Y source (default: three bundled lessons)")
+    parser.add_argument("source", nargs="?", type=Path, help="Y source (default: all classroom lessons)")
     parser.add_argument("--run", action="store_true", help="execute the source in the teaching VM and save a replay")
     parser.add_argument("--max-steps", type=int, default=1000, help="maximum replay instructions, 1–5000")
     parser.add_argument("--project", type=Path, help="project directory or yproject.toml")
@@ -285,7 +308,7 @@ def main(argv):
         for lesson in lessons + [entry["variant"] for entry in lessons if "variant" in entry]:
             vm = lesson.get("vm", {})
             problem = lesson.get("error") or vm.get("error") or vm.get("stopped")
-            if problem:
+            if problem and not lesson.get("expectedError"):
                 print(problem, file=sys.stderr)
                 return 1
         return 0

@@ -1,6 +1,6 @@
 """Host services exposed by HOST in the reference VM."""
 
-from itertools import chain, count
+from itertools import chain
 import os
 import select as socket_select
 import stat
@@ -8,19 +8,18 @@ from select import select
 from struct import pack, unpack_from
 import sys
 import tempfile
-from threading import Lock
 import time
 from zlib import crc32
 
 from ..artifacts import replace_output
 from ..ir import GUI_SERVICES, I64_MAX, I64_MIN, MEMORY_SIZE, NETWORK_SERVICES, REGISTERS, SYSTEM_ARITY
+from .handles import MAX_BUFFER_BYTES as _MAX_BUFFER_BYTES, SystemHandles
 
 
 _TCP_STREAM, _TCP_LISTENER, _UDP = range(3)
 _MAX_DATAGRAM = 65_535
 _NET_READ, _NET_WRITE = 1, 2
 _NET_WAIT_SLOTS = 64
-_MAX_BUFFER_BYTES = 256 * 1024 * 1024
 (_BUFFER_OPEN, _BUFFER_CLOSE, _BUFFER_SIZE, _BUFFER_RESIZE,
  _BUFFER_READ, _BUFFER_WRITE, _BUFFER_APPEND, _BUFFER_CRC32, _BUFFER_APPEND_BUFFER,
  _BUFFER_CRC32_UPDATE, _BUFFER_READ_CELLS, _BUFFER_WRITE_CELLS, _BUFFER_APPEND_CELLS, _BUFFER_COPY,
@@ -123,27 +122,6 @@ class _ByteBuffer:
     def close(self):
         self.data.clear()
         self.size = 0
-
-
-class SystemHandles:
-    def __init__(self):
-        self._files = count(1, 2)
-        self._sockets = count(2, 2)
-        self._lock = Lock()
-
-    def claim(self, *, network=False):
-        with self._lock:
-            handle = next(self._sockets if network else self._files)
-        if handle > I64_MAX - 2:
-            raise OverflowError("host service handles exhausted")
-        return handle
-
-    def allocate(self, resource, *, network=False):
-        try:
-            return self.claim(network=network)
-        except OverflowError:
-            resource.close()
-            raise
 
 
 class SystemServices:

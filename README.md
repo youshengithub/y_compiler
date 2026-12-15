@@ -4,6 +4,8 @@
 
 Y 是一门面向教学的 C 风格实验语言。打开[在线编辑器](https://youshengithub.github.io/y_compiler/learn.html?write=1)，输入 `outnum(6 * 7);`，按 Ctrl + Enter 就能看到 `42`。点行号设断点，点「调试」逐步观察变量、寄存器和栈内存。点代码还能追到语法规则、类型、IR 指令和生成的 C 代码。编译和运行都在浏览器本地完成，无需安装。
 
+[课堂目录](docs/LEARN.md#课堂目录)收录 6 个主题、30 个实验。试试[短路求值](https://youshengithub.github.io/y_compiler/learn.html#short_circuit)、[递归与调用深度](https://youshengithub.github.io/y_compiler/learn.html#recursion)和[数组越界找错练习](https://youshengithub.github.io/y_compiler/learn.html#bounds/compare)。每课都可以预测输出、改一处代码，再比较执行过程。
+
 从仓库运行 `python main.py learn`，用浏览器打开 `output/learn.html`。也可以用 `python main.py learn 路径/程序.y --run` 给自己的程序录制回放。[课堂实验和命令说明](docs/LEARN.md)
 
 [易用性更新与可运行示例](docs/USABILITY.md)介绍 `let`、`guard`、可变参数、分块与滑窗、数值与系统库，以及 `yc doc`。

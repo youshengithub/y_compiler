@@ -19,6 +19,25 @@
 </header>
 <main class="wrap">
   <nav id="stages" aria-label="编译和运行阶段"></nav>
+  <section id="course" hidden aria-label="课堂导航">
+    <button id="open-catalog" aria-haspopup="dialog">课程目录</button>
+    <span id="chapter"></span>
+    <span id="objective"></span>
+    <button id="observe"></button>
+    <div class="course-nav">
+      <button id="prev-lesson" aria-label="上一课">‹</button>
+      <span id="ordinal"></span>
+      <button id="next-lesson" aria-label="下一课">›</button>
+    </div>
+  </section>
+  <dialog id="catalog" aria-labelledby="catalog-title">
+    <div class="bar">
+      <h2 id="catalog-title">课程目录</h2>
+      <input type="search" id="course-search" aria-label="搜索课程" placeholder="搜索课名、知识点或代码">
+      <button id="close-catalog" aria-label="关闭目录">关闭</button>
+    </div>
+    <div id="catalog-results"></div>
+  </dialog>
   <noscript>请启用 JavaScript，离线浏览这份编译记录。</noscript>
   <div id="diagnostic" role="status" hidden></div>
   <div class="desk">

@@ -16,6 +16,8 @@ python -m http.server 8000 --bind 127.0.0.1 --directory docs
 
 访问 [本机编辑器](http://127.0.0.1:8000/learn.html?write=1)，输入 `outnum(6*7);` 并运行，确认输出 42。点「课堂示例」再回到「自己写代码」，检查同一标签页内的草稿恢复。直接双击 HTML 时只展示课堂记录。部署到其他静态服务器时，保留 `lab/` 目录结构，并为 `.mjs` 和 `.wasm` 设置 JavaScript 和 WebAssembly 对应的 MIME 类型。
 
+要增加课堂实验，在 `examples/lesson_<key>.y` 编写原例，在 `src/lessons.py` 登记唯一的替换片段、观察阶段、问题和解答。用 `stdin` 提供固定输入，只有专门讲诊断的对照版才填写 `failure`。把预期输出加入 `tests/test_diagnostics.py` 的课程测试并更新[课堂目录](LEARN.md#课堂目录)。重新构建后执行 `python -m unittest tests.test_diagnostics.CompilerLessonTests tests.test_browser_lab`，再从浏览器实际运行课程，确认 Web Worker 包含所需模块。
+
 示例源码和 VM 输出都在 `index.html` 中。修改示例时，把对应代码复制到一个 `.y` 文件，用 `yc 文件名.y --target vm` 核对输出，再更新网页。浏览器播放预先记录的输出，并提供复制和下载源文件。
 
 首页的安装命令使用 0.1.310 预览版，开发者手册仍链接到附有 PDF 的 0.1.309 预览版。发布新版本后，核对 `index.html` 里的安装命令、课堂功能提示和下载链接。

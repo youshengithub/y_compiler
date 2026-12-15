@@ -36,7 +36,7 @@ def compiler_files():
                  "ir", "learn", "msvc", "native", "parse_tree", "parse_tree_html", "pkg_config", "project",
                  "targets", "text_format"):
         yield ROOT / "src" / (name + ".py")
-    for name in ("__init__", "debug_expression", "debug_view", "float64", "runner"):
+    for name in ("__init__", "debug_expression", "debug_view", "float64", "handles", "runner"):
         yield ROOT / "src/vm" / (name + ".py")
     yield from (ROOT / "src/frontend").glob("*.py")
     yield ROOT / "src/frontend/grammar.txt"

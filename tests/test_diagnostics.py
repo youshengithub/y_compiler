@@ -137,7 +137,7 @@ class CompilerLessonTests(unittest.TestCase):
 
     def test_lessons_connect_real_trees_instructions_and_vm_steps(self):
         with work_directory("yc-learn-") as directory:
-            expression, loop, function = self.export(directory)
+            expression, loop, function = self.export(directory)[:3]
         self.assertEqual([example["vm"]["output"] for example in (expression, loop, function)], ["7", "6", "8"])
         self.assertEqual([example["variant"]["vm"]["output"] for example in (expression, loop, function)],
                          ["9", "15", "14"])
@@ -161,6 +161,69 @@ class CompilerLessonTests(unittest.TestCase):
         self.assertEqual(frames[-1]["frame"], "")
         self.assertEqual(frames[-1]["written"], 1)
         self.assertIsNone(frames[-1]["next"])
+
+    def test_classroom_catalog_and_contrasting_examples(self):
+        expected = {
+            "expression": ("7", "9"),
+            "loop": ("6", "15"),
+            "function": ("8", "14"),
+            "input": ("A", "65"),
+            "division": ("3", "3.5"),
+            "branch": ("1", "0"),
+            "short_circuit": ("0", "1"),
+            "skip": ("8", "4"),
+            "nested": ("6", "9"),
+            "guard": ("0", "15"),
+            "array": ("9", "29"),
+            "slice": ("11", "5"),
+            "matrix": ("3", "2"),
+            "join": ("你好，小梨", "小梨你好，"),
+            "unicode": ("梨🍐", "🍐Z"),
+            "reference": ("8", "4"),
+            "overload": ("1", "2"),
+            "generic": ("3", "3.5"),
+            "variadic": ("9", "2"),
+            "recursion": ("24", "120"),
+            "method": ("7", "10"),
+            "copy": ("5 7", "5 5"),
+            "swap": ("8 3", "8 8"),
+            "search": ("2", "-1"),
+            "gcd": ("4", "5"),
+            "defer": ("321", "231"),
+            "catch": ("4", "-2"),
+            "syntax": ("9", None),
+            "readonly": ("7", None),
+            "bounds": ("7", None),
+        }
+        errors = {
+            "syntax": ("compile", "invalid syntax"),
+            "readonly": ("compile", "cannot assign to a read-only value"),
+            "bounds": ("runtime", "array index out of bounds"),
+        }
+        with work_directory("yc-learn-") as directory:
+            lessons = self.export(directory)
+        self.assertEqual([lesson["key"] for lesson in lessons], list(expected))
+        self.assertEqual(len({lesson["title"] for lesson in lessons}), len(expected))
+        self.assertEqual(len({lesson["topic"] for lesson in lessons}), 6)
+        for lesson in lessons:
+            key = lesson["key"]
+            self.assertIn(lesson["stage"], range(6))
+            self.assertTrue(all(lesson[k] for k in ("hint", "question", "answer", "experiment")))
+            self.assertEqual(lesson["source"].count(lesson["before"]), 1)
+            self.assertEqual(lesson["variant"]["source"], lesson["source"].replace(lesson["before"], lesson["after"]))
+            for i, case in enumerate((lesson, lesson["variant"])):
+                with self.subTest(lesson=key, variant=i):
+                    output = expected[key][i]
+                    if output is None:
+                        phase, message = errors[key]
+                        self.assertEqual(case["expectedError"], phase)
+                        self.assertIn(message, (case if phase == "compile" else case["vm"])["error"])
+                        self.assertEqual("vm" in case, phase == "runtime")
+                        continue
+                    self.assertNotIn("expectedError", case)
+                    self.assertTrue(case["tree"]["nodes"] and case["ir"] and case["c"])
+                    self.assertEqual(case["vm"]["exit"], 0)
+                    self.assertEqual(case["vm"]["output"], output)
 
     def test_custom_source_does_not_execute_by_default_and_escapes_html(self):
         with work_directory("yc-learn-") as directory:

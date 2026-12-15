@@ -13,12 +13,19 @@ const stages = [
     ["虚拟机", "VM 执行回放", "程序运行时发生了什么？", "下一步执行一条指令，走一行停在同一行的最后一条连续指令。绿色标出本条指令后变化或出现的值。点变量追踪它的变化，点指令看下一次执行。"],
     ["原生 C", "IR 到 C 代码", "同一条指令如何生成 C？", "原生后端直接翻译同一份 IR。每块显示该指令实际生成的 C 语句。C 编译器再把生成的代码与 Y 运行库编译、链接为原生程序。"]
 ];
-const challenges = [
-    ["如果把 1 + seed * FACTOR 改成 (1 + seed) * FACTOR，输出会怎样？", "原式先算 2 × 3，再加 1，得到 7。加括号后先算 1 + 2，再乘 3，得到 9。看 IR 中 MUL 和 ADD 的先后顺序。"],
-    ["循环体执行三次，为什么条件判断会执行四次？", "i 依次取 1、2、3、4。最后一次比较结果为假，JPIF 跳到输出指令。到回放里点选 LE，可以逐次查看每次命中。"],
-    ["参数 n 和全局变量 result 的偏移都是 0，会互相覆盖吗？", "它们的基址不同。执行 CALL 后观察 EBP 和 n 的实际槽号，再看 RET 如何恢复原来的基址。返回地址保存在新栈帧基址的前一个槽。"]
-];
 const opNotes = {
+    IN: "读入一个字符的 Unicode 码点，读到输入末尾时得到 -1。",
+    CHECKIDX: "检查下标是否从 0 开始且小于数组长度。越界会停止执行。",
+    SLICE: "验证数组区间。EAX 得到切片的起始地址，EBX 得到元素数，原数组没有被复制。",
+    SEA: "把值写入左侧地址指向的内存槽。通过引用修改变量时，留意原槽的变化。",
+    THOLD: "把新文本交给当前作用域管理，EAX 得到可使用的文本视图。",
+    TDROP: "释放这个槽持有的文本，并把槽清零。",
+    I2F: "把整数转换为双精度实数。", OUTF64: "把双精度实数转换为十进制文本并输出。",
+    AND: "对两个整数按位求与。", RF: "翻转 EFG 的真假状态。例如，等于的判断翻转后就表示不等于。",
+    HOST: "请求指定编号的宿主服务。课堂中的 112 用于在内存中复制数组元素。",
+    FDIV: "执行实数除法，结果可以包含小数。", FGREATER: "比较两个实数。左边较大时 EFG 为 0。",
+    ADDR: "取得变量所在的内存槽地址。", LEA: "读取地址指向的内存槽。", CLEAR: "将连续的内存槽清零。",
+    TLEN: "按 Unicode 码点计算文本长度。", TJOIN: "依次连接左右两段文本。", TSLICE: "按起点和长度截取文本。",
     ALLOC: "为当前栈帧预留空间。观察栈顶 ESP 的变化。",
     MOV: "把右边的值写入左边的寄存器或内存槽。", MUL: "把左边的值乘以右边的值，结果写回左边。",
     ADD: "把两个操作数相加，结果写回左边。", SUB: "从左边减去右边，结果写回左边。",
@@ -135,10 +142,16 @@ function onLine(address) {
     const row = lesson.ir[address];
     return row?.entry && row.line === selectedLine;
 }
-function choose(index, variant = false, nextStage = 1) {
+function choose(index, variant = false, nextStage = 1, result = null) {
     stop();
+    selector.value = String(index);
     const original = lessons[index];
-    lesson = variant ? original.variant : original;
+    const sample = variant ? original.variant : original;
+    lesson = result ?? sample;
+    if (result) {
+        if (!result.error) lesson.focus = sample.focus;
+        if (result.error || result.vm?.error) lesson.expectedError = sample.expectedError;
+    }
     tree = lesson.tree;
     characters = Array.from(tree?.units[0].text || "");
     lines = lesson.source.split("\n");
@@ -171,31 +184,32 @@ function choose(index, variant = false, nextStage = 1) {
     experiment.onclick = () => choose(index, !variant, stage);
     const comparison = byId("comparison");
     comparison.hidden = !variant;
+    if (variant) {
+        comparison.replaceChildren(element("strong", "两次编译的差异"),
+            element("pre", original.before + "  →  " + original.after));
+    }
     if (variant && original.vm && lesson.vm) {
-        comparison.replaceChildren(element("strong", "两次编译的差异"));
         const code = item => item.ir.filter(row => row.entry && row.line === item.focus).map(row => row.code);
         const before = code(original), after = code(lesson);
         for (let i = 0; i < Math.max(before.length, after.length); i++) {
             if (before[i] !== after[i]) comparison.append(element("pre", (before[i] || "∅") + "  →  " + (after[i] || "∅")));
         }
-        if (!original.vm.stopped && !lesson.vm.stopped) {
+        if (!original.vm.stopped && !lesson.vm.stopped && !lesson.vm.error && lesson.vm.paused === undefined) {
             comparison.append(element("p", "执行步数 " + original.vm.steps.length + " → " + lesson.vm.steps.length +
                 "　输出 " + original.vm.output + " → " + lesson.vm.output));
         }
     }
+    if (lesson.expectedError) comparison.append(element("p", lesson.expectedError === "compile"
+        ? "对照实验在编译时停止。请查看上方诊断。" : "对照实验在运行时停止。可以回看出错之前的状态。"));
     const diagnostic = byId("diagnostic");
     const warnings = [lesson.error, ...lesson.warnings, lesson.vm?.error, lesson.vm?.stopped].filter(Boolean);
     diagnostic.hidden = warnings.length === 0;
-    diagnostic.textContent = warnings.join("\n");
+    diagnostic.textContent = (lesson.expectedError ? "找错练习 · 以下是故意触发的诊断\n" : "") + warnings.join("\n");
+    diagnostic.scrollTop = 0;
     byId("challenge").replaceChildren();
-    if (lessons.length > 1 && challenges[index]) {
-        const [prompt, answer] = challenges[index];
-        const details = element("details");
-        details.append(element("summary", "查看答案"), answer);
-        byId("challenge").append(element("strong", variant ? "回看原例" : "想一想"), element("p", prompt), details);
-    }
+    showCourse(index, original, variant);
     folded.clear();
-    step = liveLab?.selected(index) ?? 0;
+    step = liveLab?.selected(index, !!result) ?? 0;
     compact = true;
     wholeTree = false;
     watched = null;
@@ -232,7 +246,8 @@ function draw() {
     byId("question").textContent = question;
     byId("explanation").textContent = explanation;
     if (lesson.error && (stage > 1 || !tree)) {
-        view.append(element("p", "编译在这里之前停止了。根据上方诊断修改源码，再生成一次报告。", "content hint"));
+        view.append(element("p", lesson.expectedError ? "这一阶段没有结果。先读上方的诊断，再点「恢复原例」比较。" :
+            "编译在这里之前停止了。根据上方诊断修改源码，再生成一次报告。", "content hint"));
         return;
     }
     [normalization, syntaxTree, semantics, irView, replay, nativeView][stage]();
@@ -662,7 +677,22 @@ function replay() {
     grid.append(list, state);
     const history = element("div");
     history.id = "history";
-    body.append(controls, grid, history);
+    body.append(controls);
+    if (curriculum[Number(selector.value)]) {
+        const calls = element("div", undefined, "call-trail");
+        calls.append(element("span", "调用顺序", "sub"));
+        lesson.vm.steps.forEach((event, i) => {
+            if (!lesson.ir[event.pc].code.startsWith("CALL ")) return;
+            const first = event.values[0];
+            const value = first ? " · " + first[0] + "=" + first[2] : "";
+            const frame = button(event.frame + value, () => { stop(); showStep(i + 1); }, "mini mono");
+            frame.dataset.step = i + 1;
+            frame.title = "回到第 " + (i + 1) + " 步，查看本次调用的栈帧和参数";
+            calls.append(frame);
+        });
+        if (calls.childElementCount > 2) body.append(calls);
+    }
+    body.append(grid, history);
     view.append(body);
     showStep(step);
 }
@@ -674,6 +704,10 @@ function showStep(index) {
     if (step === vm.steps.length) stop();
     byId("progress").value = step;
     byId("count").textContent = step + " / " + vm.steps.length;
+    view.querySelectorAll(".call-trail button").forEach(item => {
+        if (Number(item.dataset.step) === step) item.setAttribute("aria-current", "step");
+        else item.removeAttribute("aria-current");
+    });
     byId("back").disabled = !step;
     const pending = step === vm.steps.length && vm.paused !== undefined;
     if (vm.paused !== undefined) {
@@ -788,7 +822,99 @@ stages.forEach(([label], i) => {
 byId("prev").onclick = () => go(stage - 1);
 byId("next").onclick = () => go((stage + 1) % stages.length);
 const selector = byId("lesson");
-lessons.forEach((item, i) => selector.add(new Option(item.title, i)));
+const curriculum = lessons.filter(item => item.key);
+const catalog = byId("catalog");
+const search = byId("course-search");
+const groups = new Map();
+lessons.forEach((item, i) => {
+    if (item.topic && !groups.has(item.topic)) {
+        const group = element("optgroup");
+        group.label = item.topic;
+        groups.set(item.topic, group);
+        selector.append(group);
+    }
+    (groups.get(item.topic) || selector).append(new Option(item.title, i));
+});
+const number = n => String(n + 1).padStart(2, "0");
+function showCourse(index, original, variant) {
+    byId("course").hidden = !original.key;
+    if (!original.key) return;
+    byId("chapter").textContent = original.topic;
+    byId("objective").textContent = original.hint;
+    byId("ordinal").textContent = number(index) + " / " + curriculum.length;
+    byId("prev-lesson").disabled = index === 0;
+    byId("next-lesson").disabled = index === curriculum.length - 1;
+    byId("observe").textContent = "看" + stages[original.stage][0] + " →";
+    byId("observe").onclick = () => {
+        if (original.stage === 4 && lesson.vm) step = lesson.vm.steps.length;
+        go(original.stage);
+    };
+    const challenge = byId("challenge");
+    challenge.append(element("strong", "想一想"), element("p", original.question));
+    if (original.stdin) challenge.append(element("p", "本课预置输入为 " + original.stdin, "sub"));
+    const details = element("details");
+    details.append(element("summary", "查看答案与解释"), element("p", original.answer));
+    if (lesson.vm && !lesson.vm.error && !lesson.vm.stopped && lesson.vm.paused === undefined) {
+        const field = element("input");
+        field.placeholder = "预测输出";
+        field.setAttribute("aria-label", "预测当前程序的输出");
+        const feedback = element("span", "", "sub");
+        feedback.setAttribute("role", "status");
+        const check = () => {
+            const value = field.value.trim();
+            feedback.textContent = !value ? "请先填写答案" : value === lesson.vm.output.trim() ?
+                "答对了！" : "再试试，或展开解释";
+        };
+        field.onkeydown = event => { if (!event.isComposing && event.key === "Enter") check(); };
+        const row = element("div", undefined, "prediction");
+        row.append(field, button("核对", check, "mini"), feedback);
+        challenge.append(row);
+        details.append(element("p", "当前程序输出 " + lesson.vm.output, "mono"));
+    }
+    challenge.append(details);
+    if (/^https?:$/.test(location.protocol) && !new URLSearchParams(location.search).has("write")) {
+        const hash = "#" + original.key + (variant ? "/compare" : "");
+        if ((index || variant || location.hash) && location.hash !== hash) history.replaceState(null, "", hash);
+    }
+}
+function filterCatalog() {
+    const container = byId("catalog-results");
+    container.replaceChildren();
+    const query = search.value.trim().toLowerCase();
+    const sections = new Map();
+    curriculum.forEach((item, i) => {
+        const fields = [item.topic, item.title, item.key, item.hint, item.question, item.source, number(i)];
+        if (!fields.some(field => field.toLowerCase().includes(query))) return;
+        if (!sections.has(item.topic)) {
+            const section = element("section");
+            section.append(element("h3", item.topic));
+            sections.set(item.topic, section);
+            container.append(section);
+        }
+        const entry = button(undefined, () => {
+            catalog.close();
+            choose(i);
+        }, "catalog-entry");
+        entry.append(element("span", number(i)), element("strong", item.title));
+        entry.title = item.hint;
+        if (Number(selector.value) === i) entry.setAttribute("aria-current", "page");
+        sections.get(item.topic).append(entry);
+    });
+    if (!sections.size) container.append(element("p", "没有匹配的课程。可以试试「递归」或「数组」。", "hint"));
+    container.scrollTop = 0;
+}
+byId("open-catalog").onclick = () => {
+    stop();
+    search.value = "";
+    byId("catalog-title").textContent = "课程目录 · " + curriculum.length + " 课";
+    filterCatalog();
+    catalog.showModal();
+    search.focus();
+};
+search.oninput = filterCatalog;
+byId("close-catalog").onclick = () => catalog.close();
+byId("prev-lesson").onclick = () => choose(Number(selector.value) - 1);
+byId("next-lesson").onclick = () => choose(Number(selector.value) + 1);
 selector.onchange = () => choose(Number(selector.value));
 byId("chooser").hidden = lessons.length < 2;
 byId("save").onclick = () => {
@@ -799,4 +925,14 @@ byId("save").onclick = () => {
     link.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
 };
-choose(0);
+function openLessonLink() {
+    const [key, mode] = location.hash.slice(1).split("/");
+    const index = curriculum.findIndex(item => item.key === key);
+    if (index < 0) return false;
+    choose(index, mode === "compare");
+    return true;
+}
+if (!openLessonLink()) choose(0);
+window.addEventListener("hashchange", () => {
+    if (!selector.disabled && !byId("chooser").hidden) openLessonLink();
+});
